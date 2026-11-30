@@ -1,0 +1,20 @@
+CHANGELOG.md
+  h_daebd220e3f9d7 15,18
+internal/metrics/collector.go
+  h_daebd220e3f9d7 533,540,547,565-586,588
+internal/metrics/collector_test.go
+  h_daebd220e3f9d7 12,988-1242,1301
+internal/metrics/manager.go
+  h_daebd220e3f9d7 140-150
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "15256de95c6018b24505e15059983f82aa08bf4d",
+  "prompts": {},
+  "humans": {
+    "h_daebd220e3f9d7": {
+      "author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
