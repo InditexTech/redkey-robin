@@ -530,20 +530,21 @@ func (c *Collector) processClusterInfo(info *redis.ClusterInfo) {
 }
 
 // processClusterNodes exposes per-node information from CLUSTER NODES.
-// Only resets the metric when node labels change, avoiding unnecessary
+// Only resets metrics when node labels change, avoiding unnecessary
 // object allocation on stable clusters.
 func (c *Collector) processClusterNodes(nodes []redis.ClusterNode) {
 	// Build a fingerprint of all node label values to detect changes.
 	currentIDs := make([]string, 0, len(nodes))
 	for _, node := range nodes {
 		// Include all label-relevant fields in the fingerprint.
-		currentIDs = append(currentIDs, node.ID+"|"+node.IP+"|"+node.Flags+"|"+node.Slots+"|"+node.Primary+"|"+node.State)
+		currentIDs = append(currentIDs, node.ID+"|"+node.IP+"|"+node.Flags+"|"+node.Primary+"|"+node.State)
 	}
 	slices.Sort(currentIDs)
 
 	if !slices.Equal(c.lastClusterNodeIDs, currentIDs) {
 		// Node labels changed: reset to discard stale entries.
 		c.manager.ResetMetricByName("nodes_metrics")
+		c.manager.ResetMetricByName("node_slots_count")
 		c.lastClusterNodeIDs = currentIDs
 	}
 
@@ -552,7 +553,6 @@ func (c *Collector) processClusterNodes(nodes []redis.ClusterNode) {
 		tags["nodeId"] = node.ID
 		tags["nodeIp"] = node.IP
 		tags["role"] = node.Flags
-		tags["slots"] = node.Slots
 		tags["primaryId"] = node.Primary
 		tags["state"] = node.State
 
@@ -562,7 +562,30 @@ func (c *Collector) processClusterNodes(nodes []redis.ClusterNode) {
 		}
 
 		c.manager.UpdateDynamicMetricWithTime("nodes_metrics", tags, labelKeys)
+
+		slotCount, err := countOwnedSlots(node.Slots)
+		if err != nil {
+			c.manager.DeleteMetricByLabels("node_slots_count", tags)
+			c.logger.Warn("Failed to count node slots", "nodeID", node.ID, "error", err)
+			continue
+		}
+		c.manager.UpdateDynamicMetric("node_slots_count", tags, nil, float64(slotCount))
 	}
+}
+
+func countOwnedSlots(raw string) (int, error) {
+	count := 0
+	for token := range strings.FieldsSeq(raw) {
+		if strings.HasPrefix(token, "[") {
+			continue
+		}
+		ranges, err := redis.ParseSlotRanges(token)
+		if err != nil {
+			return 0, err
+		}
+		count += redis.CountSlots(ranges)
+	}
+	return count, nil
 }
 
 func (c *Collector) processClusterHealthMetrics(report *health.Report) {
