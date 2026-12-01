@@ -137,6 +137,17 @@ func (m *MetricsManager) ResetMetricByName(name string) {
 	}
 }
 
+// DeleteMetricByLabels removes one label combination without resetting other samples.
+func (m *MetricsManager) DeleteMetricByLabels(name string, labels map[string]string) {
+	fullName := metricName(name)
+	m.mu.RLock()
+	metric, exists := m.metrics[fullName]
+	m.mu.RUnlock()
+	if exists {
+		metric.gauge.Delete(labelsForKeys(labels, metric.labelKeys))
+	}
+}
+
 // ResetRegistry resets the underlying registry and clears registered metric
 // descriptors. It returns false when the registerer cannot be reset.
 func (m *MetricsManager) ResetRegistry() bool {

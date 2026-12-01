@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -984,6 +985,261 @@ func (f *fakeHealthChecker) Check(_ context.Context, nodes []health.Node, passwo
 	return f.report, f.err
 }
 
+func TestCollector_ProcessClusterNodes_SlotCounts(t *testing.T) {
+	tests := []struct {
+		name  string
+		slots string
+		want  float64
+	}{
+		{name: "empty replica", want: 0},
+		{name: "single slot", slots: "42", want: 1},
+		{name: "contiguous range", slots: "0-5460", want: 5461},
+		{name: "fragmented ranges", slots: "0-99 200-299 400", want: 201},
+		{name: "boundaries", slots: "0 16383", want: 2},
+		{name: "whitespace", slots: "  0-9\t20  ", want: 11},
+		{name: "migration markers", slots: "0-99 [42->-other] [200-<-other]", want: 100},
+		{name: "markers without ownership", slots: "[42->-other] [200-<-other]", want: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			collector := &Collector{
+				runtimeConfig: config.NewRuntimeConfig(),
+				clusterName:   "test-cluster",
+				namespace:     "default",
+				manager:       NewMetricsManager(reg),
+				logger:        slog.Default(),
+			}
+			collector.processClusterNodes([]redis.ClusterNode{{
+				ID: "node-1", IP: "10.0.0.1", Flags: "slave",
+				Primary: "primary-1", State: "connected", Slots: tt.slots,
+			}})
+
+			families, err := reg.Gather()
+			if err != nil {
+				t.Fatalf("failed to gather metrics: %v", err)
+			}
+			assertGaugeValue(t, families, "redkey_node_slots_count", tt.want)
+		})
+	}
+}
+
+func TestCollector_ProcessClusterNodes_FragmentedLabelsStayBounded(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	rtConfig := config.NewRuntimeConfig()
+	rtConfig.SetFromRobinConfig(&redisv1.RobinConfig{
+		Metrics: &redisv1.RobinConfigMetrics{
+			MetricsLabels: map[string]string{"slot": "blue"},
+		},
+	})
+	collector := &Collector{
+		runtimeConfig: rtConfig,
+		clusterName:   "test-cluster",
+		namespace:     "default",
+		manager:       NewMetricsManager(reg),
+		logger:        slog.Default(),
+	}
+
+	slotLists := make([][]string, 3)
+	for slot := range redis.TotalClusterSlots {
+		index := (slot + 1) % len(slotLists)
+		slotLists[index] = append(slotLists[index], fmt.Sprint(slot))
+	}
+	nodes := make([]redis.ClusterNode, len(slotLists))
+	expectedCounts := map[string]float64{}
+	expectedLabels := map[string]map[string]string{}
+	for i, slots := range slotLists {
+		node := redis.ClusterNode{
+			ID: fmt.Sprintf("%040x", i+1), IP: fmt.Sprintf("10.0.0.%d", i+1),
+			Flags: "master", Primary: "-", State: "connected", Slots: strings.Join(slots, " "),
+		}
+		if len(node.Slots) <= 500 {
+			t.Fatalf("fixture must exceed the backend label limit, got %d characters", len(node.Slots))
+		}
+		nodes[i] = node
+		expectedCounts[node.ID] = float64(len(slots))
+		expectedLabels[node.ID] = map[string]string{
+			"cluster": "test-cluster", "namespace": "default", "slot": "blue",
+			"nodeId": node.ID, "nodeIp": node.IP, "role": node.Flags,
+			"primaryId": node.Primary, "state": node.State,
+		}
+	}
+
+	earliestTimestamp := float64(time.Now().Unix())
+	collector.processClusterNodes(nodes)
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("failed to gather metrics: %v", err)
+	}
+	for _, name := range []string{"redkey_nodes_metrics", "redkey_node_slots_count"} {
+		family := metricFamilyByName(families, name)
+		if family == nil || len(family.GetMetric()) != len(nodes) {
+			t.Fatalf("expected one %s sample per node, got %v", name, family)
+		}
+		for _, metric := range family.GetMetric() {
+			labels := metricLabels(metric)
+			if !maps.Equal(labels, expectedLabels[labels["nodeId"]]) {
+				t.Errorf("unexpected labels for %s node %s", name, labels["nodeId"])
+			}
+			for key, value := range labels {
+				if len(value) > 500 {
+					t.Errorf("%s label %s exceeds 500 characters: %d", name, key, len(value))
+				}
+			}
+			value := metric.GetGauge().GetValue()
+			if name == "redkey_node_slots_count" {
+				if value != expectedCounts[labels["nodeId"]] {
+					t.Errorf("unexpected slot count for %s: %f", labels["nodeId"], value)
+				}
+			} else if value < earliestTimestamp || value > float64(time.Now().Unix()+1) {
+				t.Errorf("metadata value must remain the collection timestamp, got %f", value)
+			}
+		}
+	}
+}
+
+func TestCollector_ProcessClusterNodes_UpdatesAndRemovesSamples(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	collector := &Collector{
+		runtimeConfig: config.NewRuntimeConfig(),
+		clusterName:   "test-cluster",
+		namespace:     "default",
+		manager:       NewMetricsManager(reg),
+		logger:        slog.Default(),
+	}
+	nodeB := redis.ClusterNode{
+		ID: "node-b", IP: "10.0.0.2", Flags: "master", Primary: "-", State: "connected", Slots: "10-19",
+	}
+	steps := []struct {
+		name     string
+		nodeA    redis.ClusterNode
+		includeB bool
+		countA   float64
+	}{
+		{
+			name:     "initial ownership",
+			nodeA:    redis.ClusterNode{ID: "node-a", IP: "10.0.0.1", Flags: "master", Primary: "-", State: "connected", Slots: "0-9"},
+			includeB: true, countA: 10,
+		},
+		{
+			name:     "ownership changes without new series",
+			nodeA:    redis.ClusterNode{ID: "node-a", IP: "10.0.0.1", Flags: "master", Primary: "-", State: "connected", Slots: "0-4"},
+			includeB: true, countA: 5,
+		},
+		{
+			name:     "role primary state and address change",
+			nodeA:    redis.ClusterNode{ID: "node-a", IP: "10.0.0.3", Flags: "slave", Primary: "node-b", State: "disconnected"},
+			includeB: true, countA: 0,
+		},
+		{
+			name:  "node removed",
+			nodeA: redis.ClusterNode{ID: "node-a", IP: "10.0.0.3", Flags: "slave", Primary: "node-b", State: "disconnected"},
+		},
+	}
+
+	for _, step := range steps {
+		t.Run(step.name, func(t *testing.T) {
+			nodes := []redis.ClusterNode{step.nodeA}
+			expectedCounts := map[string]float64{"node-a": step.countA}
+			expectedNodes := map[string]redis.ClusterNode{"node-a": step.nodeA}
+			if step.includeB {
+				nodes = append(nodes, nodeB)
+				expectedCounts[nodeB.ID] = 10
+				expectedNodes[nodeB.ID] = nodeB
+			}
+			collector.processClusterNodes(nodes)
+			families, err := reg.Gather()
+			if err != nil {
+				t.Fatalf("failed to gather metrics: %v", err)
+			}
+			for _, name := range []string{"redkey_nodes_metrics", "redkey_node_slots_count"} {
+				family := metricFamilyByName(families, name)
+				if family == nil || len(family.GetMetric()) != len(nodes) {
+					t.Fatalf("expected %d current %s samples, got %v", len(nodes), name, family)
+				}
+				for _, metric := range family.GetMetric() {
+					labels := metricLabels(metric)
+					node, exists := expectedNodes[labels["nodeId"]]
+					if !exists || labels["nodeIp"] != node.IP || labels["role"] != node.Flags ||
+						labels["primaryId"] != node.Primary || labels["state"] != node.State {
+						t.Errorf("stale or unexpected %s labels: %v", name, labels)
+					}
+					if _, exists := labels["slots"]; exists {
+						t.Errorf("raw slots must not be a label of %s", name)
+					}
+					if name == "redkey_node_slots_count" && metric.GetGauge().GetValue() != expectedCounts[node.ID] {
+						t.Errorf("unexpected slot count for %s: %f", node.ID, metric.GetGauge().GetValue())
+					}
+				}
+			}
+		})
+	}
+
+	collector.processClusterNodes(nil)
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("failed to gather metrics: %v", err)
+	}
+	if len(families) != 0 {
+		t.Fatalf("expected all node samples to be removed, got %v", families)
+	}
+}
+
+func TestCollector_ProcessClusterNodes_InvalidOwnershipRemovesCount(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	var logs strings.Builder
+	collector := &Collector{
+		runtimeConfig: config.NewRuntimeConfig(),
+		clusterName:   "test-cluster",
+		namespace:     "default",
+		manager:       NewMetricsManager(reg),
+		logger:        slog.New(slog.NewTextHandler(&logs, nil)),
+	}
+	nodes := []redis.ClusterNode{
+		{ID: "node-a", IP: "10.0.0.1", Flags: "master", Primary: "-", State: "connected", Slots: "0-4"},
+		{ID: "node-b", IP: "10.0.0.2", Flags: "master", Primary: "-", State: "connected", Slots: "5"},
+	}
+	collector.processClusterNodes(nodes)
+	for _, invalid := range []string{"0-4 invalid", "100-5", "16384"} {
+		nodes[0].Slots = invalid
+		logs.Reset()
+		collector.processClusterNodes(nodes)
+		families, err := reg.Gather()
+		if err != nil {
+			t.Fatalf("failed to gather metrics: %v", err)
+		}
+		metadata := metricFamilyByName(families, "redkey_nodes_metrics")
+		if metadata == nil || len(metadata.GetMetric()) != len(nodes) {
+			t.Fatalf("invalid ownership must not remove node metadata: %v", metadata)
+		}
+		assertGaugeValue(t, families, "redkey_node_slots_count", 1)
+		counts := metricFamilyByName(families, "redkey_node_slots_count")
+		if labels := metricLabels(counts.GetMetric()[0]); labels["nodeId"] != "node-b" {
+			t.Fatalf("invalid node count was not removed: %v", labels)
+		}
+		if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "nodeID=node-a") {
+			t.Errorf("invalid ownership must produce a warning with node context, got %q", logs.String())
+		}
+
+		nodes[0].Slots = "0-4"
+		collector.processClusterNodes(nodes)
+		families, err = reg.Gather()
+		if err != nil {
+			t.Fatalf("failed to gather recovered metrics: %v", err)
+		}
+		counts = metricFamilyByName(families, "redkey_node_slots_count")
+		if counts == nil || len(counts.GetMetric()) != len(nodes) {
+			t.Fatalf("expected both counts after recovery, got %v", counts)
+		}
+		for _, metric := range counts.GetMetric() {
+			if metricLabels(metric)["nodeId"] == "node-a" && metric.GetGauge().GetValue() != 5 {
+				t.Errorf("expected recovered node count 5, got %f", metric.GetGauge().GetValue())
+			}
+		}
+	}
+}
+
 func TestCollector_CollectClusterMetrics_EmitsHealthGauges(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	rtConfig := config.NewRuntimeConfig()
@@ -1042,6 +1298,7 @@ func TestCollector_CollectClusterMetrics_EmitsHealthGauges(t *testing.T) {
 	if metricFamilyByName(families, "redkey_nodes_metrics") == nil {
 		t.Fatal("expected redkey_nodes_metrics to be emitted from cluster node report")
 	}
+	assertGaugeValue(t, families, "redkey_node_slots_count", 5461)
 }
 
 func TestCollector_CollectClusterMetrics_EmitsConservativeValuesOnCheckerError(t *testing.T) {
