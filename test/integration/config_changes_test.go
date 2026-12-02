@@ -114,8 +114,12 @@ func runConfigChange(prefix string, c configChange) *redisv1.RedkeyConfig {
 }
 
 var _ = Describe("Config Changes Detection (integration)", func() {
+	BeforeEach(func() {
+		scalingOwner(3, 0, nil)
+	})
 	AfterEach(func() {
 		cleanup()
+		deleteScalingResources()
 	})
 
 	Describe("Change detection and status transitions", func() {

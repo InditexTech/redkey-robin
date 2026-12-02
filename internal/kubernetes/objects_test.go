@@ -7,6 +7,7 @@ package kubernetes
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -19,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 )
@@ -174,6 +176,65 @@ func TestBuildStatefulSet_Ephemeral(t *testing.T) {
 	}
 }
 
+func TestReconcilePVCRetention_NormalizesWithoutPodTemplateChanges(t *testing.T) {
+	for _, deletePVC := range []*bool{nil, new(false), new(true)} {
+		config := testConfig()
+		config.Spec.Ephemeral = false
+		config.Spec.Storage = "1Gi"
+		owner := testOwner()
+		owner.Spec.Ephemeral = false
+		sts := buildStatefulSet(owner.Name, owner.Namespace, config, owner)
+		if err := controllerutil.SetOwnerReference(owner, sts, testScheme); err != nil {
+			t.Fatal(err)
+		}
+		sts.Spec.PersistentVolumeClaimRetentionPolicy = &appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
+			WhenDeleted: appsv1.DeletePersistentVolumeClaimRetentionPolicyType,
+			WhenScaled:  appsv1.DeletePersistentVolumeClaimRetentionPolicyType,
+		}
+		template := sts.Spec.Template.DeepCopy()
+		c := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(sts).Build()
+		if err := ReconcilePVCRetention(t.Context(), c, owner, deletePVC); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Get(t.Context(), types.NamespacedName{Name: sts.Name, Namespace: sts.Namespace}, sts); err != nil {
+			t.Fatal(err)
+		}
+		policy := sts.Spec.PersistentVolumeClaimRetentionPolicy
+		want := appsv1.RetainPersistentVolumeClaimRetentionPolicyType
+		if deletePVC != nil && *deletePVC {
+			want = appsv1.DeletePersistentVolumeClaimRetentionPolicyType
+		}
+		if policy.WhenDeleted != appsv1.RetainPersistentVolumeClaimRetentionPolicyType || policy.WhenScaled != want {
+			t.Fatalf("unexpected normalized retention policy: %+v", policy)
+		}
+		if !reflect.DeepEqual(template, &sts.Spec.Template) {
+			t.Fatal("retention reconciliation changed pod template")
+		}
+		version := sts.ResourceVersion
+		if err := ReconcilePVCRetention(t.Context(), c, owner, deletePVC); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Get(t.Context(), types.NamespacedName{Name: sts.Name, Namespace: sts.Namespace}, sts); err != nil {
+			t.Fatal(err)
+		}
+		if version != sts.ResourceVersion {
+			t.Fatal("retention normalization is not idempotent")
+		}
+	}
+}
+
+func TestReconcilePVCRetention_RejectsUnrelatedStatefulSet(t *testing.T) {
+	config := testConfig()
+	config.Spec.Ephemeral = false
+	config.Spec.Storage = "1Gi"
+	owner := testOwner()
+	sts := buildStatefulSet(owner.Name, owner.Namespace, config, owner)
+	c := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(sts).Build()
+	if err := ReconcilePVCRetention(t.Context(), c, owner, new(true)); err == nil {
+		t.Fatal("expected ownership error")
+	}
+}
+
 func TestBuildStatefulSet_WithStorage(t *testing.T) {
 	config := testConfig()
 	config.Spec.Ephemeral = false
@@ -211,8 +272,8 @@ func TestBuildStatefulSet_WithStorage(t *testing.T) {
 	if sts.Spec.PersistentVolumeClaimRetentionPolicy == nil {
 		t.Fatal("expected retention policy")
 	}
-	if sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted != appsv1.DeletePersistentVolumeClaimRetentionPolicyType {
-		t.Fatalf("expected WhenDeleted=Delete, got '%s'", sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted)
+	if sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted != appsv1.RetainPersistentVolumeClaimRetentionPolicyType {
+		t.Fatalf("expected WhenDeleted=Retain, got '%s'", sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted)
 	}
 	if sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenScaled != appsv1.DeletePersistentVolumeClaimRetentionPolicyType {
 		t.Fatalf("expected WhenScaled=Delete, got '%s'", sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenScaled)

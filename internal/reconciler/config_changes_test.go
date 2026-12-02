@@ -664,6 +664,11 @@ func TestDetectChanges_DeletePVC_NilToSet(t *testing.T) {
 	previous.DeletePVC = nil
 	target := baseSpec()
 	target.Sequence = 2
+	target.DeletePVC = boolPtr(false)
+	if report := DetectChanges(previous, target); report.RequiresClusterOperation() {
+		t.Errorf("nil and false should not require a cluster operation: %+v", report)
+	}
+
 	target.DeletePVC = boolPtr(true)
 
 	report := DetectChanges(previous, target)

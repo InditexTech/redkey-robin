@@ -152,7 +152,7 @@ func detectKubernetesChanges(previous, target redisv1.RedkeyConfigSpec) bool {
 	if previous.StorageClassName != target.StorageClassName {
 		return true
 	}
-	if !boolPtrEqual(previous.DeletePVC, target.DeletePVC) {
+	if pvcDeletionEnabled(previous.DeletePVC) != pvcDeletionEnabled(target.DeletePVC) {
 		return true
 	}
 	if !labelsPtrEqual(previous.Labels, target.Labels) {

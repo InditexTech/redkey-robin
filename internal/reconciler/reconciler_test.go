@@ -90,6 +90,27 @@ func makeConfigWithLabels(name string, seq int, phase string, primaries, replica
 
 // --- NewReconciler tests ---
 
+func TestReconcile_DeletingParentDoesNotStartOperations(t *testing.T) {
+	owner := testRedkey()
+	owner.Finalizers = []string{"example.test/hold"}
+	target := makeConfigWithLabels("pending", 1, redisv1.ConfigPhasePending, 3, 0)
+	r := newTestReconciler(owner, target)
+	if err := r.client.Delete(t.Context(), owner); err != nil {
+		t.Fatal(err)
+	}
+	schedule, onError := r.reconcile(t.Context())
+	if onError || schedule != reconcileAfterInterval {
+		t.Fatal("deleting parent should pause reconciliation without an error")
+	}
+	stored := &redisv1.RedkeyConfig{}
+	if err := r.client.Get(t.Context(), client.ObjectKeyFromObject(target), stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.ConfigPhase != redisv1.ConfigPhasePending || stored.Status.Status != "" {
+		t.Fatalf("deleting parent started config operation: %+v", stored.Status)
+	}
+}
+
 func TestNewReconciler(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().WithScheme(testScheme).Build()
 	r := NewReconciler(fakeClient, "my-cluster", "ns-1", config.NewRuntimeConfigWithReconcilerIntervals(10*time.Second, 3*time.Second, 7*time.Second))

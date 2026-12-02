@@ -213,6 +213,36 @@ func DeleteStatefulSet(ctx context.Context, c client.Client, clusterName, namesp
 	return nil
 }
 
+// DeleteStatefulSetRetainingPVCs returns pending while Kubernetes is still applying retention.
+func DeleteStatefulSetRetainingPVCs(ctx context.Context, c client.Client, clusterName, namespace string) (bool, error) {
+	sts := &appsv1.StatefulSet{}
+	if err := c.Get(ctx, client.ObjectKey{Name: clusterName, Namespace: namespace}, sts); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	if len(sts.Spec.VolumeClaimTemplates) > 0 {
+		if !reflect.DeepEqual(sts.Spec.PersistentVolumeClaimRetentionPolicy, pvcRetentionPolicy(nil)) {
+			return true, nil
+		}
+		var claims corev1.PersistentVolumeClaimList
+		if err := c.List(ctx, &claims, client.InNamespace(namespace), client.MatchingLabels(clusterLabels(clusterName))); err != nil {
+			return false, fmt.Errorf("checking PVC retention: %w", err)
+		}
+		for _, claim := range claims.Items {
+			if !claim.DeletionTimestamp.IsZero() {
+				continue
+			}
+			for _, ref := range claim.OwnerReferences {
+				if (ref.Kind == "StatefulSet" && ref.UID == sts.UID) ||
+					(ref.Kind == "Pod" && strings.HasPrefix(ref.Name, sts.Name+"-")) {
+					return true, nil
+				}
+			}
+		}
+	}
+	err := c.Delete(ctx, sts, client.Preconditions{UID: &sts.UID, ResourceVersion: &sts.ResourceVersion})
+	return false, client.IgnoreNotFound(err)
+}
+
 // GetPodAddresses returns a map of pod name → IP:port for the cluster's StatefulSet pods.
 // This uses pod IPs directly, which works both in-cluster and out-of-cluster (e.g. kind dev).
 func GetPodAddresses(ctx context.Context, c client.Client, clusterName, namespace string) (map[string]string, error) {
@@ -582,24 +612,55 @@ func addStorage(sts *appsv1.StatefulSet, config *redisv1.RedkeyConfig, owner *re
 
 	sts.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{pvc}
 
-	// PVC retention policy. When deletePVC is true, PVCs are deleted both when the StatefulSet is
-	// deleted (scale-to-zero / cluster deletion) AND when it is scaled DOWN to a smaller size >0,
-	// so the removed ordinals' volumes don't linger with stale, inconsistent slot/node data. When
-	// deletePVC is false, PVCs are retained in both cases to preserve data.
-	retention := appsv1.RetainPersistentVolumeClaimRetentionPolicyType
-	if config.Spec.DeletePVC != nil && *config.Spec.DeletePVC {
-		retention = appsv1.DeletePersistentVolumeClaimRetentionPolicyType
-	}
-	sts.Spec.PersistentVolumeClaimRetentionPolicy = &appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
-		WhenDeleted: retention,
-		WhenScaled:  retention,
-	}
+	sts.Spec.PersistentVolumeClaimRetentionPolicy = pvcRetentionPolicy(config.Spec.DeletePVC)
 
 	// Add data volume mount
 	sts.Spec.Template.Spec.Containers[0].VolumeMounts = append(
 		sts.Spec.Template.Spec.Containers[0].VolumeMounts,
 		corev1.VolumeMount{Name: "data", MountPath: "/data"},
 	)
+}
+
+func pvcRetentionPolicy(deletePVC *bool) *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy {
+	retention := appsv1.RetainPersistentVolumeClaimRetentionPolicyType
+	if deletePVC != nil && *deletePVC {
+		retention = appsv1.DeletePersistentVolumeClaimRetentionPolicyType
+	}
+	return &appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
+		WhenDeleted: appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
+		WhenScaled:  retention,
+	}
+}
+
+// ReconcilePVCRetention normalizes existing StatefulSets without changing their pod template.
+// Scale-to-zero explicitly deletes PVCs; final Redkey deletion belongs to the Operator.
+func ReconcilePVCRetention(ctx context.Context, c client.Client, owner *redisv1.Redkey, deletePVC *bool) error {
+	sts := &appsv1.StatefulSet{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(owner), sts); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if len(sts.Spec.VolumeClaimTemplates) == 0 {
+		return nil
+	}
+	owned := false
+	for _, ref := range sts.OwnerReferences {
+		if ref.Kind == "Redkey" && ref.UID == owner.UID {
+			owned = true
+			break
+		}
+	}
+	if !owned {
+		return fmt.Errorf("refusing to change retention on unrelated StatefulSet %s", sts.Name)
+	}
+	desired := pvcRetentionPolicy(deletePVC)
+	if reflect.DeepEqual(sts.Spec.PersistentVolumeClaimRetentionPolicy, desired) {
+		return nil
+	}
+	sts.Spec.PersistentVolumeClaimRetentionPolicy = desired
+	if err := c.Update(ctx, sts); err != nil {
+		return fmt.Errorf("reconciling StatefulSet PVC retention: %w", err)
+	}
+	return nil
 }
 
 // --- PodDisruptionBudget ---
