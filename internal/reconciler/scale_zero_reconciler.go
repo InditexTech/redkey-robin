@@ -12,6 +12,10 @@ import (
 	"github.com/inditextech/redkey-robin/internal/kubernetes"
 )
 
+func pvcDeletionEnabled(policy *bool) bool {
+	return policy != nil && *policy
+}
+
 // handleScalingToZero deletes all cluster objects managed by Robin (StatefulSet, Service,
 // ConfigMap, PDB, and optionally PVCs) then marks the config as Applied.
 // All deletions are idempotent — missing resources are treated as success.
@@ -19,8 +23,17 @@ func (cr *ClusterReconciler) handleScalingToZero(ctx context.Context, config *re
 	cr.logger.Info("Scaling to zero: deleting cluster objects", "config", config.Name)
 	cr.updateSubstatus(ctx, config, redisv1.SubstatusDeletingResources)
 
-	// Delete StatefulSet first (stops pods)
-	if err := kubernetes.DeleteStatefulSet(ctx, cr.client, cr.clusterName, cr.namespace); err != nil {
+	deletePVC := pvcDeletionEnabled(config.Spec.DeletePVC)
+	if !config.Spec.Ephemeral && !deletePVC {
+		pending, err := kubernetes.DeleteStatefulSetRetainingPVCs(ctx, cr.client, cr.clusterName, cr.namespace)
+		if err != nil {
+			return reconcileAfterInterval, fmt.Errorf("scale-to-zero: %w", err)
+		}
+		if pending {
+			cr.logger.Info("Waiting for Kubernetes to apply PVC retention before scaling to zero")
+			return reconcileAfterWaitInterval, nil
+		}
+	} else if err := kubernetes.DeleteStatefulSet(ctx, cr.client, cr.clusterName, cr.namespace); err != nil {
 		return reconcileAfterInterval, fmt.Errorf("scale-to-zero: %w", err)
 	}
 
@@ -40,7 +53,7 @@ func (cr *ClusterReconciler) handleScalingToZero(ctx context.Context, config *re
 	}
 
 	// Delete PVCs if deletePVC is enabled
-	if config.Spec.DeletePVC != nil && *config.Spec.DeletePVC {
+	if deletePVC {
 		cr.updateSubstatus(ctx, config, redisv1.SubstatusDeletingPVCs)
 		cr.logger.Info("Deleting PVCs for scale-to-zero", "cluster", cr.clusterName)
 		if err := kubernetes.DeletePVCs(ctx, cr.client, cr.clusterName, cr.namespace); err != nil {

@@ -14,6 +14,7 @@ import (
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 	"github.com/inditextech/redkey-robin/internal/config"
+	"github.com/inditextech/redkey-robin/internal/kubernetes"
 )
 
 const (
@@ -129,6 +130,15 @@ func (r *Reconciler) nextWaitDuration(schedule reconcileSchedule, onError bool) 
 // idle/wait configured interval.
 // onError applies the error interval regardless of the returned schedule.
 func (r *Reconciler) reconcile(ctx context.Context) (schedule reconcileSchedule, onError bool) {
+	owner, err := r.clusterReconciler.getOwner(ctx)
+	if err != nil {
+		r.logger.Error("Failed to read owner Redkey", "error", err)
+		return reconcileAfterInterval, true
+	}
+	if !owner.DeletionTimestamp.IsZero() {
+		r.logger.Info("Redkey is terminating; leaving cleanup to the Operator")
+		return reconcileAfterInterval, false
+	}
 	previousConfig, targetConfig, forceScaleToZero, err := r.selectConfig(ctx)
 	if err != nil {
 		r.logger.Error("Failed to select RedkeyConfig", "error", err)
@@ -137,6 +147,10 @@ func (r *Reconciler) reconcile(ctx context.Context) (schedule reconcileSchedule,
 	if targetConfig == nil {
 		r.logger.Info("No actionable RedkeyConfig found")
 		return reconcileAfterInterval, false
+	}
+	if err := kubernetes.ReconcilePVCRetention(ctx, r.client, owner, targetConfig.Spec.DeletePVC); err != nil {
+		r.logger.Error("Failed to reconcile PVC retention", "error", err)
+		return reconcileAfterInterval, true
 	}
 
 	// Remember the phase the target config had when this cycle started so we can

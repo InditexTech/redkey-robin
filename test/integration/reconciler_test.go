@@ -46,8 +46,37 @@ func newIntegrationReconciler(rtConfig *config.RuntimeConfig) *reconciler.Reconc
 }
 
 var _ = Describe("Reconciler (integration)", func() {
+	BeforeEach(func() {
+		scalingOwner(3, 0, nil)
+	})
 	AfterEach(func() {
 		cleanup()
+		deleteScalingResources()
+	})
+
+	It("does not start a pending operation when the parent is terminating", func() {
+		var owner redisv1.Redkey
+		key := client.ObjectKey{Name: clusterName, Namespace: testNamespace}
+		Expect(k8sClient.Get(ctx, key, &owner)).To(Succeed())
+		owner.Finalizers = []string{"example.test/hold"}
+		Expect(k8sClient.Update(ctx, &owner)).To(Succeed())
+		cfg := newConfig("deleting-parent-1", 1, 3, 0)
+		createAndSetPhase(cfg, redisv1.ConfigPhasePending)
+		Expect(k8sClient.Delete(ctx, &owner)).To(Succeed())
+		rec := newIntegrationReconciler(newTestRuntimeConfig())
+		loopCancel, errCh := startReconcilerLoop(rec)
+		DeferCleanup(stopReconcilerLoop, loopCancel, errCh)
+		DeferCleanup(func() {
+			Expect(k8sClient.Get(ctx, key, &owner)).To(Succeed())
+			owner.Finalizers = nil
+			Expect(k8sClient.Update(ctx, &owner)).To(Succeed())
+		})
+		Consistently(func(g Gomega) {
+			var fetched redisv1.RedkeyConfig
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cfg), &fetched)).To(Succeed())
+			g.Expect(fetched.Status.ConfigPhase).To(Equal(redisv1.ConfigPhasePending))
+			g.Expect(fetched.Status.Status).To(BeEmpty())
+		}, 300*time.Millisecond, interval).Should(Succeed())
 	})
 
 	Describe("Start loop processes configs end-to-end", func() {

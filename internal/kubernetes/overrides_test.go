@@ -22,6 +22,31 @@ import (
 
 // --- applyStatefulSetOverride ---
 
+func TestApplyStatefulSetOverride_CannotChangePVCRetention(t *testing.T) {
+	config := testConfig()
+	config.Spec.Ephemeral = false
+	config.Spec.Storage = "1Gi"
+	config.Spec.DeletePVC = new(false)
+	base := buildStatefulSet("test-cluster", "default", config, testOwner())
+	override := &redisv1.PartialStatefulSet{
+		Spec: &redisv1.PartialStatefulSetSpec{
+			PersistentVolumeClaimRetentionPolicy: &appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
+				WhenDeleted: appsv1.DeletePersistentVolumeClaimRetentionPolicyType,
+				WhenScaled:  appsv1.DeletePersistentVolumeClaimRetentionPolicyType,
+			},
+		},
+	}
+	result, err := applyStatefulSetOverride(base, override, "test-cluster", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := result.Spec.PersistentVolumeClaimRetentionPolicy
+	if policy.WhenDeleted != appsv1.RetainPersistentVolumeClaimRetentionPolicyType ||
+		policy.WhenScaled != appsv1.RetainPersistentVolumeClaimRetentionPolicyType {
+		t.Fatalf("override changed PVC retention: %+v", policy)
+	}
+}
+
 func TestApplyStatefulSetOverride_Nil(t *testing.T) {
 	base := buildStatefulSet("test-cluster", "default", testConfig(), testOwner())
 	result, err := applyStatefulSetOverride(base, nil, "test-cluster", nil, nil)

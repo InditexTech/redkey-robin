@@ -221,6 +221,50 @@ func TestHandleScalingToZero_SkipsPVCsWhenDisabled(t *testing.T) {
 	}
 }
 
+func TestHandleScalingToZero_WaitsForPVCReferencesToClear(t *testing.T) {
+	ctx := t.Context()
+	cfg := scaleZeroConfig(new(false))
+	cfg.Spec.Ephemeral = false
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default", UID: "legacy-sts"},
+		Spec: appsv1.StatefulSetSpec{
+			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{}},
+			PersistentVolumeClaimRetentionPolicy: &appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
+				WhenDeleted: appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
+				WhenScaled:  appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
+			},
+		},
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: "data-test-cluster-0", Namespace: "default",
+		Labels: map[string]string{
+			"redkey.inditex.dev/cluster": "test-cluster", "redkey.inditex.dev/component": "redis",
+		},
+		OwnerReferences: []metav1.OwnerReference{{Kind: "StatefulSet", Name: sts.Name, UID: sts.UID}},
+	}}
+	c := fake.NewClientBuilder().WithScheme(clusterTestScheme).WithObjects(cfg, sts, pvc).
+		WithStatusSubresource(&redisv1.RedkeyConfig{}).Build()
+	cr := NewClusterReconciler(c, sts.Name, sts.Namespace, config.NewRuntimeConfig())
+	schedule, err := cr.handleScalingToZero(ctx, cfg)
+	if err != nil || schedule != reconcileAfterWaitInterval || cfg.Status.ConfigPhase != redisv1.ConfigPhaseInProgress {
+		t.Fatalf("expected scale-to-zero to wait for PVC retention; got schedule %v, phase %s, error %v",
+			schedule, cfg.Status.ConfigPhase, err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Name: pvc.Name, Namespace: pvc.Namespace}, pvc); err != nil {
+		t.Fatal(err)
+	}
+	pvc.OwnerReferences = nil
+	if err := c.Update(ctx, pvc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cr.handleScalingToZero(ctx, cfg); err != nil || cfg.Status.ConfigPhase != redisv1.ConfigPhaseApplied {
+		t.Fatalf("expected scale-to-zero to finish after PVC retention; got phase %s, error %v", cfg.Status.ConfigPhase, err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Name: pvc.Name, Namespace: pvc.Namespace}, pvc); err != nil {
+		t.Fatalf("expected retained PVC: %v", err)
+	}
+}
+
 func TestHandleScalingToZero_SkipsPVCsWhenNil(t *testing.T) {
 	cfg := scaleZeroConfig(nil) // deletePVC not set
 	owner := testOwnerCluster()

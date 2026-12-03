@@ -55,6 +55,7 @@ func applyStatefulSetOverride(base *appsv1.StatefulSet, override *redisv1.Partia
 	baseContainers := base.Spec.Template.Spec.Containers
 	baseVolumes := base.Spec.Template.Spec.Volumes
 	baseVCT := base.Spec.VolumeClaimTemplates
+	baseRetention := base.Spec.PersistentVolumeClaimRetentionPolicy
 
 	var overrideSpec *redisv1.PartialStatefulSetSpec
 	if override.Spec != nil {
@@ -78,6 +79,7 @@ func applyStatefulSetOverride(base *appsv1.StatefulSet, override *redisv1.Partia
 	result.Spec.Replicas = baseReplicas
 	result.Spec.ServiceName = baseServiceName
 	result.Spec.Selector = baseSelector
+	result.Spec.PersistentVolumeClaimRetentionPolicy = baseRetention
 
 	restoreRedisContainer(result, baseContainers)
 	restoreRequiredVolumes(result, baseVolumes)

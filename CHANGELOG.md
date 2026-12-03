@@ -15,6 +15,7 @@ Format is based on [Keep a Changelog](http://keepachangelog.com/).
 - `redkey_node_slots_count` gauge with the number of hash slots owned by each node, excluding migration/import markers (#88).
 ### Fixed
 ### Changed
+- Apply the effective `deletePVC` policy only on scale-down, including scale to zero. StatefulSets retain PVCs on deletion so the Redkey operator can apply the separate CR deletion policy (#90).
 - **Breaking:** Remove the raw `slots` label from `redkey_nodes_metrics` to prevent fragmented ownership from exceeding metrics-backend label limits. The metadata metric keeps its timestamp value and remaining labels; consumers needing per-node slot counts should use `redkey_node_slots_count` (#88).
 
 ## [0.2.2] - 26.10.2026
