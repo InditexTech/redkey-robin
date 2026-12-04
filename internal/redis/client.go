@@ -7,6 +7,7 @@ package redis
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -186,6 +187,22 @@ func (c *Client) GetClusterNodes(ctx context.Context) ([]ClusterNode, error) {
 	return ParseClusterNodesOutput(result), nil
 }
 
+// GetMyself returns the node's own entry of CLUSTER NODES (the "myself" line). A node's own view
+// of its role, primary and slots is authoritative and, unlike the view of its peers, never lags
+// behind gossip.
+func (c *Client) GetMyself(ctx context.Context) (ClusterNode, error) {
+	nodes, err := c.GetClusterNodes(ctx)
+	if err != nil {
+		return ClusterNode{}, err
+	}
+	for _, n := range nodes {
+		if slices.Contains(strings.Split(n.Flags, ","), "myself") {
+			return n, nil
+		}
+	}
+	return ClusterNode{}, fmt.Errorf("CLUSTER NODES on %s has no myself entry", c.addr)
+}
+
 // ParseClusterNodesOutput parses the raw text output of CLUSTER NODES into a slice of ClusterNode.
 func ParseClusterNodesOutput(output string) []ClusterNode {
 	var nodes []ClusterNode
@@ -311,6 +328,19 @@ func (c *Client) ClusterReset(ctx context.Context, hard bool) error {
 	err := c.client.Do(ctx, "CLUSTER", "RESET", mode).Err()
 	if err != nil {
 		return fmt.Errorf("CLUSTER RESET %s on %s: %w", mode, c.addr, err)
+	}
+	return nil
+}
+
+// ClusterFailover promotes this replica to a primary with a coordinated manual failover
+// (CLUSTER FAILOVER, default mode): the primary stops accepting writes until the replica has
+// processed its whole replication stream, then the replica takes over with the agreement of the
+// other primaries. No acknowledged write is lost. The command only starts the failover; callers
+// must wait for the node to report the primary role.
+func (c *Client) ClusterFailover(ctx context.Context) error {
+	err := c.client.Do(ctx, "CLUSTER", "FAILOVER").Err()
+	if err != nil {
+		return fmt.Errorf("CLUSTER FAILOVER on %s: %w", c.addr, err)
 	}
 	return nil
 }

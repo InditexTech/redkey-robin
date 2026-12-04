@@ -12,6 +12,7 @@ import (
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 
 	"github.com/inditextech/redkey-robin/internal/kubernetes"
+	"github.com/inditextech/redkey-robin/internal/layout"
 	"github.com/inditextech/redkey-robin/internal/redis"
 )
 
@@ -203,6 +204,12 @@ func (cr *ClusterReconciler) resetExtraNodesForRetention(ctx context.Context, co
 			continue
 		}
 		c := redis.NewClient(addr, password)
+		if self, err := layout.ReadNode(ctx, c); err != nil || self.HoldsSlots() {
+			cr.logger.Warn("Rolling upgrade ending: extra pod may serve slots, not resetting it before scale down",
+				"ordinal", ordinal, "slots", self.Slots, "error", err)
+			_ = c.Close()
+			continue
+		}
 		if _, err := c.ResetToPristine(ctx); err != nil {
 			cr.logger.Warn("Rolling upgrade ending: failed to reset extra pod before scale down", "ordinal", ordinal, "error", err)
 		}
