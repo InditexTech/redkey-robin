@@ -12,6 +12,7 @@ import (
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 	"github.com/inditextech/redkey-robin/internal/kubernetes"
+	"github.com/inditextech/redkey-robin/internal/layout"
 	"github.com/inditextech/redkey-robin/internal/redis"
 )
 
@@ -299,6 +300,18 @@ func (cr *ClusterReconciler) handleUpgradeStart(ctx context.Context, config *red
 
 	password := cr.getPassword(ctx, config)
 
+	// The upgrade picks the node to drain, its replicas and the reshard destination by ordinal, so
+	// a cluster whose roles were swapped by a failover must first get its primaries back to
+	// ordinals 0..P-1. Otherwise the upgrade would skip the reshard of the swapped shard and recycle
+	// the replica ordinal that now serves its slots, losing that data. The restore only uses
+	// coordinated failovers and waits while it cannot be done safely.
+	if ok, err := cr.ensureOrdinalLayout(ctx, config, password); err != nil {
+		cr.logger.Warn("Rolling upgrade: failed to restore the ordinal layout before starting, will retry", "error", err)
+		return reconcileAfterWaitInterval, nil
+	} else if !ok {
+		return reconcileAfterWaitInterval, nil
+	}
+
 	// Update ConfigMap first (all new pods will get the new redis.conf)
 	if err := kubernetes.UpdateConfigMap(ctx, cr.client, cr.clusterName, cr.namespace, config, password); err != nil {
 		return reconcileAfterInterval, fmt.Errorf("updating ConfigMap for rolling upgrade: %w", err)
@@ -463,6 +476,27 @@ func (cr *ClusterReconciler) handleUpgradeResharding(ctx context.Context, config
 		return reconcileImmediately, nil
 	}
 
+	// Undo a failover since the previous cycle that moved the shard of the source, the destination
+	// or the pivot to one of its own replicas (the old primary rejoins as a replica of it, or as an
+	// empty primary on ephemeral clusters): the source would look empty and its reshard would be
+	// skipped, leaving its replica ordinal with the data to be recycled, and ensurePivotReplica
+	// cannot attach replicas to a pivot that does not serve its slots.
+	extraOrdinal := int(config.Spec.Primaries * (1 + config.Spec.ReplicasPerPrimary))
+	if changed, err := cr.restoreSwappedPrimaries(ctx, config, password, partition, destOrdinal, extraOrdinal); err != nil {
+		cr.logger.Warn("Rolling upgrade: failed to restore swapped roles before reshard, will retry",
+			"partition", partition, "error", err)
+		return reconcileAfterWaitInterval, nil
+	} else if changed {
+		return reconcileImmediately, nil
+	}
+	if changed, err := cr.restoreReshardDestination(ctx, password, partition, destOrdinal); err != nil {
+		cr.logger.Warn("Rolling upgrade: failed to restore the reshard destination, will retry",
+			"partition", partition, "error", err)
+		return reconcileAfterWaitInterval, nil
+	} else if changed {
+		return reconcileImmediately, nil
+	}
+
 	// Forget any dead (failed) nodes left over from the previous rolling update cycle.
 	// Without this, redis-cli --cluster reshard/fix tries to contact unreachable nodes
 	// (old pod IPs before recycling) and hangs or fails.
@@ -580,6 +614,7 @@ func (cr *ClusterReconciler) handleUpgradeResharding(ctx context.Context, config
 func (cr *ClusterReconciler) handleUpgradeRollingUpdate(ctx context.Context, config *redisv1.RedkeyConfig) (reconcileSchedule, error) {
 	partition := config.Status.Substatus.UpgradingPartition
 	podName := fmt.Sprintf("%s-%d", cr.clusterName, partition)
+	password := cr.getPassword(ctx, config)
 
 	// Heal membership before touching this partition: reintegrate any OTHER pod recreated by
 	// a concurrent disruption (forget its lingering entry, meet the replacement) so the
@@ -590,6 +625,17 @@ func (cr *ClusterReconciler) handleUpgradeRollingUpdate(ctx context.Context, con
 	if changed, healErr := cr.healTopology(ctx, config, true); healErr != nil {
 		cr.logger.Warn("Rolling upgrade: failed to heal topology before recycling, continuing",
 			"partition", partition, "error", healErr)
+	} else if changed {
+		return reconcileImmediately, nil
+	}
+
+	// The pivot (extra primary) is the seed of this phase and must keep its replicas: undo a
+	// failover that moved its slots to one of its own replicas.
+	extraOrdinal := int(config.Spec.Primaries * (1 + config.Spec.ReplicasPerPrimary))
+	if changed, err := cr.restoreSwappedPrimaries(ctx, config, password, extraOrdinal); err != nil {
+		cr.logger.Warn("Rolling upgrade: failed to restore the pivot's primary role, will retry",
+			"partition", partition, "error", err)
+		return reconcileAfterWaitInterval, nil
 	} else if changed {
 		return reconcileImmediately, nil
 	}
@@ -631,6 +677,10 @@ func (cr *ClusterReconciler) handleUpgradeRollingUpdate(ctx context.Context, con
 	}
 
 	if actualRevision != desiredRevision {
+		if _, schedule, ok := cr.checkDrainedPartition(ctx, config, partition, password); !ok {
+			return schedule, nil
+		}
+
 		// For PERSISTENT clusters, clear and persist the drained node's dataset before
 		// recycling. The drained primary already has 0 slots (migrated away during
 		// resharding), but its on-disk RDB still holds the pre-reshard keyspace. Without
@@ -638,7 +688,6 @@ func (cr *ClusterReconciler) handleUpgradeRollingUpdate(ctx context.Context, con
 		// resurrect keys for slots it no longer owns. Ephemeral clusters have no RDB to
 		// reload, so this is skipped for them.
 		if !config.Spec.Ephemeral {
-			password := cr.getPassword(ctx, config)
 			drainedAddr, addrErr := cr.getPodAddr(ctx, int32(partition))
 			if addrErr != nil {
 				return reconcileAfterInterval, fmt.Errorf("getting drained primary address for flush: %w", addrErr)
@@ -674,8 +723,11 @@ func (cr *ClusterReconciler) handleUpgradeRollingUpdate(ctx context.Context, con
 		return reconcileAfterWaitInterval, nil
 	}
 
+	if schedule, ok := cr.ensureRecycledPartitionIsPrimary(ctx, config, partition, password); !ok {
+		return schedule, nil
+	}
+
 	// Pod is ready with new image. Meet the recycled node back into the cluster.
-	password := cr.getPassword(ctx, config)
 	recycledAddr, err := cr.getPodAddr(ctx, int32(partition))
 	if err != nil {
 		return reconcileAfterInterval, fmt.Errorf("getting recycled pod address: %w", err)
@@ -769,6 +821,53 @@ func (cr *ClusterReconciler) handleUpgradeRollingUpdate(ctx context.Context, con
 	return reconcileAfterWaitInterval, nil
 }
 
+// checkDrainedPartition guards the recycle of the partition node, which the reshard emptied, and
+// returns its own view. A failover since the reshard (its pod is a replica of the destination) can
+// have handed slots back to it: the upgrade goes back to resharding to move them away first. A node
+// importing a slot is left alone until the migration ends. When proceed is false the caller returns
+// schedule.
+func (cr *ClusterReconciler) checkDrainedPartition(ctx context.Context, config *redisv1.RedkeyConfig, partition int, password string) (drained layout.Node, schedule reconcileSchedule, proceed bool) {
+	drained, err := cr.inspectOrdinal(ctx, partition, password)
+	if err != nil {
+		cr.logger.Info("Rolling upgrade: cannot check the drained primary, waiting",
+			"partition", partition, "error", err)
+		return drained, reconcileAfterWaitInterval, false
+	}
+	if drained.ServesSlots() {
+		cr.logger.Warn("Rolling upgrade: drained primary serves slots again, resharding it before recycling",
+			"partition", partition, "slots", truncateOutput(drained.Slots, 200))
+		cr.updateSubstatus(ctx, config, redisv1.SubstatusUpgradeResharding)
+		return drained, reconcileImmediately, false
+	}
+	if drained.HoldsSlots() {
+		cr.logger.Warn("Rolling upgrade: drained primary is importing a slot, waiting before recycling it",
+			"partition", partition, "slots", truncateOutput(drained.Slots, 200))
+		return drained, reconcileAfterWaitInterval, false
+	}
+	return drained, reconcileImmediately, true
+}
+
+// ensureRecycledPartitionIsPrimary checks the partition node once its pod runs the new template. A
+// pod recreated with the new template before its turn (for example by a node drain during the
+// upgrade) is not deleted by the recycle, so it keeps the role Redis gave it when the reshard
+// drained it: a replica of the destination. It is reset to an empty primary, as recycling it would;
+// otherwise its replicas cannot be attached to it and the next reshard cannot target it. When
+// proceed is false the caller returns schedule.
+func (cr *ClusterReconciler) ensureRecycledPartitionIsPrimary(ctx context.Context, config *redisv1.RedkeyConfig, partition int, password string) (schedule reconcileSchedule, proceed bool) {
+	drained, schedule, ok := cr.checkDrainedPartition(ctx, config, partition, password)
+	if !ok || drained.Master {
+		return schedule, ok
+	}
+	cr.logger.Warn("Rolling upgrade: partition pod already runs the new template but is still a replica, resetting it to an empty primary",
+		"partition", partition, "primaryID", drained.MasterID)
+	if err := cr.resetOrdinal(ctx, partition, password); err != nil {
+		cr.logger.Warn("Rolling upgrade: failed to reset the partition node, will retry",
+			"partition", partition, "error", err)
+		return reconcileAfterWaitInterval, false
+	}
+	return reconcileImmediately, false
+}
+
 // handleUpgradeEnding migrates slots from the extra node (which holds the first batch
 // of slots from the very first iteration) back to node 0 (which was just recycled and
 // is empty). Then forgets the extra node and proceeds to scale down.
@@ -783,6 +882,16 @@ func (cr *ClusterReconciler) handleUpgradeEnding(ctx context.Context, config *re
 	// slot move from the extra node runs on a clean, reachable topology.
 	if changed, healErr := cr.healTopology(ctx, config, true); healErr != nil {
 		cr.logger.Warn("Rolling upgrade ending: failed to heal topology before reshard, continuing", "error", healErr)
+	} else if changed {
+		return reconcileImmediately, nil
+	}
+
+	// Undo a failover that moved the extra primary's slots to one of its extra replicas. The extra
+	// would look empty and the extra replica that serves its slots would be forgotten, reset and
+	// scaled away, losing those slots.
+	if changed, err := cr.restoreSwappedPrimaries(ctx, config, password, int(extraOrdinal)); err != nil {
+		cr.logger.Warn("Rolling upgrade ending: failed to restore the extra node's primary role, will retry", "error", err)
+		return reconcileAfterWaitInterval, nil
 	} else if changed {
 		return reconcileImmediately, nil
 	}
@@ -807,6 +916,17 @@ func (cr *ClusterReconciler) handleUpgradeEnding(ctx context.Context, config *re
 	}
 
 	if extraSlots == 0 {
+		// The extra nodes are about to be forgotten, reset and scaled away: none of them may
+		// serve slots, and an extra replica that cannot be checked could.
+		if extraReplicas := ownReplicaOrdinals(config, int(extraOrdinal)); len(extraReplicas) > 0 {
+			holders, unknown := cr.slotHolders(ctx, password, extraReplicas...)
+			if len(holders) > 0 || len(unknown) > 0 {
+				cr.logger.Warn("Rolling upgrade ending: extra replicas may serve slots, not removing the extra nodes yet",
+					"slotHolders", holders, "unreachable", unknown)
+				return reconcileAfterWaitInterval, nil
+			}
+		}
+
 		// All slots already moved — forget the extra node and proceed
 		cr.logger.Info("Rolling upgrade ending: extra has 0 slots, forgetting from cluster", "extraID", extraID)
 		allMembers := int(config.Spec.Primaries + config.Spec.Primaries*config.Spec.ReplicasPerPrimary)
@@ -901,8 +1021,21 @@ func (cr *ClusterReconciler) handleUpgradeEnding(ctx context.Context, config *re
 // the RollingUpdate strategy, runs a health check, and transitions to Ready.
 func (cr *ClusterReconciler) handleUpgradeScalingDown(ctx context.Context, config *redisv1.RedkeyConfig) (reconcileSchedule, error) {
 	originalTotal := config.Spec.Primaries + (config.Spec.Primaries * config.Spec.ReplicasPerPrimary)
+	password := cr.getPassword(ctx, config)
 
 	cr.logger.Info("Rolling upgrade: scaling down to original size", "targetTotal", originalTotal)
+
+	// Never scale away a pod that serves slots. UpgradeEnding emptied and forgot the extra nodes;
+	// this only guards against a failover since then. Extra pods that cannot be reached (already
+	// terminating after a previous pass) are not members anymore and are ignored.
+	extraOrdinals := make([]int, 0, upgradeExtraNodes(config))
+	for i := range upgradeExtraNodes(config) {
+		extraOrdinals = append(extraOrdinals, int(originalTotal+i))
+	}
+	if holders, _ := cr.slotHolders(ctx, password, extraOrdinals...); len(holders) > 0 {
+		cr.logger.Warn("Rolling upgrade: extra pods serve slots, not scaling down", "slotHolders", holders)
+		return reconcileAfterWaitInterval, nil
+	}
 
 	// Restore RollingUpdate strategy with partition=0 (all pods now have the new image,
 	// so no automatic recreation will occur). This returns the StatefulSet to its normal
@@ -941,7 +1074,6 @@ func (cr *ClusterReconciler) handleUpgradeScalingDown(ctx context.Context, confi
 	}
 
 	// Run cluster check to verify health
-	password := cr.getPassword(ctx, config)
 	node0Addr, err := cr.getPodAddr(ctx, 0)
 	if err != nil {
 		return reconcileAfterInterval, fmt.Errorf("getting node 0 for cluster check: %w", err)
@@ -963,7 +1095,19 @@ func (cr *ClusterReconciler) handleUpgradeScalingDown(ctx context.Context, confi
 	// Ensure each primary has exactly its expected replica(s) assigned. Redkey disables
 	// Redis auto-migration (cluster-allow-replica-migration no), but this remains as a
 	// safeguard to repair any replica placement drift introduced during the upgrade.
+	//
+	// rebalanceReplicas attaches replicas by ordinal, so a failover during the upgrade (for
+	// example on the replica of an already upgraded primary) must be undone first: it would
+	// otherwise try to attach the ordinal that now serves the slots and fail on every retry.
 	if config.Spec.ReplicasPerPrimary > 0 {
+		layoutOK, err := cr.ensureOrdinalLayout(ctx, config, password)
+		if err != nil {
+			cr.logger.Warn("Rolling upgrade: failed to restore the ordinal layout while finishing, will retry", "error", err)
+			return reconcileAfterWaitInterval, nil
+		}
+		if !layoutOK {
+			return reconcileAfterWaitInterval, nil
+		}
 		if err := cr.rebalanceReplicas(ctx, config, password); err != nil {
 			cr.logger.Warn("Rolling upgrade: replica rebalance failed, will retry", "error", err)
 			return reconcileAfterWaitInterval, nil
@@ -1126,9 +1270,20 @@ func (cr *ClusterReconciler) waitReplicaSynced(ctx context.Context, replicaAddr,
 // With a fresh ID the recycled node behaves like a brand-new member — exactly what ephemeral
 // clusters get for free (they lose nodes.conf on recycle) — so it is cleanly met back and accepted
 // as a reshard target. The reconciler re-reads the node ID after the pod is recycled.
+//
+// The precondition is enforced: a node that owns slots or takes part in a slot migration is never
+// reset, whatever the caller assumed about its role by ordinal.
 func (cr *ClusterReconciler) flushAndPersistNode(ctx context.Context, addr, password string) error {
 	c := redis.NewClient(addr, password)
 	defer func() { _ = c.Close() }()
+
+	self, err := layout.ReadNode(ctx, c)
+	if err != nil {
+		return fmt.Errorf("reading the state of node %s before resetting it: %w", addr, err)
+	}
+	if self.HoldsSlots() {
+		return fmt.Errorf("node %s serves slots (%s), refusing to reset it", addr, truncateOutput(self.Slots, 200))
+	}
 
 	if _, err := c.ResetToPristine(ctx); err != nil {
 		return fmt.Errorf("resetting node %s before recycle: %w", addr, err)
@@ -1171,6 +1326,10 @@ func (cr *ClusterReconciler) forgetReplicasOfNode(ctx context.Context, primaryID
 // recycleReplicasForPrimary deletes and re-attaches ONLY the replica pods of a specific
 // primary that was just drained and recycled. Unlike the old partition-based approach,
 // this never touches replicas of other primaries that still hold slots, preserving HA.
+//
+// The replicas are found by ordinal (P+primaryOrdinal*R+r). A replica ordinal that serves slots
+// (its shard was swapped by a failover the upgrade did not undo) is never reset nor deleted: the
+// call fails and is retried instead of destroying that data.
 func (cr *ClusterReconciler) recycleReplicasForPrimary(ctx context.Context, config *redisv1.RedkeyConfig, primaryOrdinal int, password string) error {
 	primaries := int(config.Spec.Primaries)
 	replicasPerPrimary := int(config.Spec.ReplicasPerPrimary)
@@ -1214,6 +1373,14 @@ func (cr *ClusterReconciler) recycleReplicasForPrimary(ctx context.Context, conf
 			return fmt.Errorf("replica pod %d not available yet: %w", replicaOrdinal, imgErr)
 		}
 		if actualRevision != desiredRevision {
+			if replica, inspectErr := cr.inspectOrdinal(ctx, int(replicaOrdinal), password); inspectErr != nil {
+				_ = primaryClient.Close()
+				return fmt.Errorf("checking replica %d before recycling it: %w", replicaOrdinal, inspectErr)
+			} else if replica.HoldsSlots() {
+				_ = primaryClient.Close()
+				return fmt.Errorf("replica ordinal %d serves slots, refusing to recycle it", replicaOrdinal)
+			}
+
 			cr.logger.Info("Rolling upgrade: deleting replica pod for recycling",
 				"replicaOrdinal", replicaOrdinal,
 				"primaryOrdinal", primaryOrdinal,
@@ -1392,7 +1559,9 @@ func (cr *ClusterReconciler) ensurePivotReplica(ctx context.Context, config *red
 // rebalanceReplicas ensures each original primary has exactly its expected replica(s).
 // After the upgrade, Redis auto-migration may have redistributed replicas incorrectly.
 // This function forces the correct assignment based on the known ordinal layout:
-// primary P → replica at ordinal (primaries + P*replicasPerPrimary + R).
+// primary P → replica at ordinal (primaries + P*replicasPerPrimary + R). It requires the
+// primaries to be back on ordinals 0..P-1 (ensureOrdinalLayout), because CLUSTER REPLICATE
+// fails on a node that serves slots.
 func (cr *ClusterReconciler) rebalanceReplicas(ctx context.Context, config *redisv1.RedkeyConfig, password string) error {
 	primaries := int(config.Spec.Primaries)
 	replicasPerPrimary := int(config.Spec.ReplicasPerPrimary)

@@ -6,6 +6,7 @@ package redis
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -335,5 +336,33 @@ func TestParseClusterNodesOutput_ExtractsIP(t *testing.T) {
 				t.Errorf("Slots = %q, want %q", nodes[0].Slots, tt.wantSlots)
 			}
 		})
+	}
+}
+
+func TestClusterFailover_FailsOnNonCluster(t *testing.T) {
+	mr := miniredis.RunT(t)
+	c := NewClient(mr.Addr(), "")
+	defer func() { _ = c.Close() }()
+
+	err := c.ClusterFailover(context.Background())
+	if err == nil {
+		t.Fatal("expected error from miniredis which doesn't support CLUSTER FAILOVER")
+	}
+}
+
+func TestGetMyself_ReturnsOwnEntry(t *testing.T) {
+	mr := miniredis.RunT(t)
+	c := NewClient(mr.Addr(), "")
+	defer func() { _ = c.Close() }()
+
+	myself, err := c.GetMyself(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(myself.Flags, "myself") {
+		t.Errorf("Flags = %q, want the myself entry", myself.Flags)
+	}
+	if myself.Slots != "0-16383" {
+		t.Errorf("Slots = %q, want %q", myself.Slots, "0-16383")
 	}
 }

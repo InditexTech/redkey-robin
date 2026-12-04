@@ -20,6 +20,7 @@ import (
 	robinconfig "github.com/inditextech/redkey-robin/internal/config"
 	"github.com/inditextech/redkey-robin/internal/health"
 	"github.com/inditextech/redkey-robin/internal/kubernetes"
+	"github.com/inditextech/redkey-robin/internal/layout"
 	"github.com/inditextech/redkey-robin/internal/redis"
 )
 
@@ -36,6 +37,14 @@ type ClusterReconciler struct {
 	runtimeConfig    *robinconfig.RuntimeConfig
 	logger           *slog.Logger
 	healthReconciler *HealthReconciler
+
+	// inspectOrdinal returns the own view (CLUSTER NODES "myself" entry) of the pod at an ordinal.
+	inspectOrdinal func(ctx context.Context, ordinal int, password string) (layout.Node, error)
+	// applyLayoutAction applies a coordinated failover or a replica attach on the pod at an ordinal.
+	applyLayoutAction func(ctx context.Context, action layout.Action, password string) error
+	// resetOrdinal resets the node in the pod at an ordinal, which must hold no slots, to a
+	// pristine empty primary.
+	resetOrdinal func(ctx context.Context, ordinal int, password string) error
 }
 
 // NewClusterReconciler creates a new ClusterReconciler.
@@ -58,7 +67,7 @@ func NewClusterReconciler(c client.Client, clusterName, namespace string, runtim
 	}
 	healthReconciler := NewHealthReconciler(checker, redisClientFactory, runtimeConfig, logger)
 
-	return &ClusterReconciler{
+	cr := &ClusterReconciler{
 		client:           c,
 		clusterName:      clusterName,
 		namespace:        namespace,
@@ -66,6 +75,10 @@ func NewClusterReconciler(c client.Client, clusterName, namespace string, runtim
 		logger:           logger,
 		healthReconciler: healthReconciler,
 	}
+	cr.inspectOrdinal = cr.inspectPodOrdinal
+	cr.applyLayoutAction = cr.applyLayoutActionOnPod
+	cr.resetOrdinal = cr.resetPodOrdinal
+	return cr
 }
 
 // Close releases resources held by the cluster reconciler, closing all cached

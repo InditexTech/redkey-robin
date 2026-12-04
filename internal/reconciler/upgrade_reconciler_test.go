@@ -11,6 +11,7 @@ import (
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 	"github.com/inditextech/redkey-robin/internal/config"
+	"github.com/inditextech/redkey-robin/internal/layout"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -470,6 +471,8 @@ func TestHandleUpgradeRollingUpdate_DeletesPodWithOldImageOnce(t *testing.T) {
 		Build()
 
 	cr := NewClusterReconciler(fakeClient, "test-cluster", "default", config.NewRuntimeConfig())
+	// The drained primary is a replica of the reshard destination and serves no slots.
+	(&fakeLayout{nodes: map[int]layout.Node{2: {ID: "n2", MasterID: "n3"}}}).install(cr)
 
 	schedule, err := cr.handleUpgradeRollingUpdate(context.Background(), cfg)
 	if err != nil {

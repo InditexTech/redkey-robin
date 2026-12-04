@@ -46,6 +46,7 @@ Key paths to understand before changing code:
 - `internal/config/`: shared runtime configuration consumed by the process.
 - `internal/health/`: health/readiness endpoints and related plumbing.
 - `internal/kubernetes/`: Kubernetes client helpers and cluster interactions.
+- `internal/layout/`: ordinal layout planner and executor (restores primaries to ordinals 0..P-1 after failovers, used by the Rolling N+1 upgrade).
 - `internal/metrics/`: Prometheus collection and export logic.
 - `internal/reconciler/`: config selection, state transitions, and reconciliation loop.
 - `internal/redis/`: Redis connectivity, INFO/CLUSTER parsing, and helpers.
@@ -254,6 +255,11 @@ For `primaries=P`, `replicasPerPrimary=R`:
 
 **Key formula**: `totalMembers = primaries + primaries * replicasPerPrimary`. This is used everywhere — scale calculations, CLUSTER MEET ranges, CLUSTER FORGET iteration. Getting this wrong (e.g., using just `primaries`) was the root cause of 5 bugs fixed in June 2025.
 
+**The layout is only guaranteed during the upgrade.** A failover (node drain, pod kill) promotes a replica ordinal and Robin does not swap the roles back in the steady state. Every upgrade step that picks nodes by ordinal therefore restores the layout first, using the planner in `internal/layout` (coordinated `CLUSTER FAILOVER` and `CLUSTER REPLICATE` on nodes without slots only):
+- `handleUpgradeStart` and `handleUpgradeScalingDown` (before `rebalanceReplicas`): full restore with `ensureOrdinalLayout`, which waits while the plan is blocked (unreachable node, slot migration in progress, not exactly P primaries serving slots). It heals membership but must not remediate the replica spread between plan steps (`ensureReplicaTopology`): a phase-A `replicate` leaves a shard with one replica too many until the failover that follows, and rebalancing in between can undo it.
+- `handleUpgradeResharding` (source, destination and pivot), `handleUpgradeRollingUpdate` (pivot) and `handleUpgradeEnding` (pivot): `restoreSwappedPrimaries`, which only acts when one of the ordinal's own replica ordinals serves slots (`layout.ReclaimAction`): failover if the ordinal replicates it (persistent pods keep their identity), `CLUSTER REPLICATE` to it first if the ordinal rejoined as an empty primary (ephemeral pods get a new ID). `handleUpgradeResharding` also runs `restoreReshardDestination`, which promotes back a destination that a failover left as a replica of the source.
+Read roles from each node's own `myself` entry (`layout.ReadNode`), not from a peer's gossip view.
+
 ### Pivot Pattern (destination logic)
 
 Slots do NOT always go to/from the extra node. Instead:
@@ -280,7 +286,9 @@ This ensures each slot migrates exactly twice and each recycled node is immediat
 
 6. **Only recycle drained pairs**: As per the upgrade design (section 6.2 of the technical analysis), only primaries with 0 slots AND their replicas may be recycled. Replicas of primaries that still hold slots must never be restarted. This is enforced by `recycleReplicasForPrimary(ctx, config, primaryOrdinal, password)` which targets a single shard.
 
-7. **No `defer` in loops for Redis clients**: Functions that iterate over primaries/replicas (like `rebalanceReplicas`, `recycleReplicasForPrimary`) must use explicit `.Close()` calls, not `defer`, to avoid connection accumulation across loop iterations. The same applies to one-shot helpers invoked inside the reconcile loop such as `ensurePivotReplica`, which opens a temporary client and must close it manually before returning.
+7. **A partition pod may already run the new template**: a pod deleted during the upgrade (node drain) before its turn is recreated with the new template, so `handleUpgradeRollingUpdate` does not delete it. After its reshard Redis has made it a replica of the destination; reset it to an empty primary (`resetOrdinal`) before meeting it and attaching its replicas, as a real recycle would.
+
+8. **No `defer` in loops for Redis clients**: Functions that iterate over primaries/replicas (like `rebalanceReplicas`, `recycleReplicasForPrimary`) must use explicit `.Close()` calls, not `defer`, to avoid connection accumulation across loop iterations. The same applies to one-shot helpers invoked inside the reconcile loop such as `ensurePivotReplica`, which opens a temporary client and must close it manually before returning.
 
 ### Recycle Decision: controller-revision-hash, not image
 
@@ -293,6 +301,7 @@ These guard against data loss and split-brain during the rolling phase; never re
 1. **Wait for replica resync before advancing**: After `CLUSTER REPLICATE`, call `waitReplicaSynced` which polls `ReplicaLinkUp` (parses `INFO replication` → `master_link_status:up`). Advancing before the replica is in sync risks promoting an empty replica on failover.
 2. **Cluster check per iteration**: Run `ClusterCheck` before moving to the next partition. A partition must not advance while slots are open/importing or gossip has not converged.
 3. **Flush + persist on persistent clusters**: For non-ephemeral (PVC-backed) clusters, drained nodes are cleaned with `flushAndPersistNode` (`FLUSHALL` then synchronous `SAVE`) so the recycled pod does not reload stale slot data from its RDB on restart. Skipped for ephemeral clusters (nothing on disk).
+4. **Never destroy a node that serves slots**: before resetting, deleting, forgetting or scaling away a node, check its own view with `layout.Node.HoldsSlots` (owned slots, or a slot being imported). A migrating marker on a node that no longer owns the slot is a leftover of an interrupted reshard and does not count; counting it would disagree with `CountSlotsForNode`, which the phases use to decide a node is drained, and bounce the upgrade between phases. `flushAndPersistNode` refuses such nodes, `handleUpgradeRollingUpdate` sends a drained primary that serves slots again back to `UpgradeResharding`, and `recycleReplicasForPrimary`, `handleUpgradeEnding` and `handleUpgradeScalingDown` wait and retry. Do not put this check inside `redis.Client.ResetToPristine`: `sanitizeExtraNodes` legitimately resets stale non-member pods that still believe they own slots.
 
 ### Shutdown / Close Convention
 
