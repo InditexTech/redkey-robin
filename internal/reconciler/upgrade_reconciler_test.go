@@ -11,6 +11,7 @@ import (
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 	"github.com/inditextech/redkey-robin/internal/config"
+	"github.com/inditextech/redkey-robin/internal/upgrade"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -379,10 +380,13 @@ func TestRollingUpgradeSubstatusRouting(t *testing.T) {
 		substatus string
 	}{
 		{"scaling up", redisv1.SubstatusUpgradeScalingUp},
-		{"resharding", redisv1.SubstatusUpgradeResharding},
+		{"syncing replicas", upgrade.SubstatusSyncingReplicas},
+		{"failing over", upgrade.SubstatusFailingOver},
 		{"rolling update", redisv1.SubstatusUpgradeRollingUpdate},
-		{"ending", redisv1.SubstatusUpgradeEnding},
+		{"releasing extra nodes", upgrade.SubstatusReleasingExtraNodes},
 		{"scaling down", redisv1.SubstatusUpgradeScalingDown},
+		{"legacy draining node", redisv1.SubstatusUpgradeResharding},
+		{"legacy moving last slots", redisv1.SubstatusUpgradeEnding},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -418,9 +422,8 @@ func TestRollingUpgradeSubstatusRouting(t *testing.T) {
 	}
 }
 
-// upgradePartitionPod builds a pod at the given ordinal running the given image and
-// carrying the given controller-revision-hash label, marked Ready.
-func upgradePartitionPod(ordinal int, image, revision string) *corev1.Pod {
+// upgradePod builds a Ready pod at the given ordinal carrying the given controller-revision-hash.
+func upgradePod(ordinal int, revision string) *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      fmt.Sprintf("test-cluster-%d", ordinal),
@@ -431,104 +434,135 @@ func upgradePartitionPod(ordinal int, image, revision string) *corev1.Pod {
 				"controller-revision-hash":     revision,
 			},
 		},
-		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "redis", Image: image}},
-		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "redis", Image: "redis:8"}}},
 		Status: corev1.PodStatus{
+			PodIP:      fmt.Sprintf("10.0.0.%d", ordinal+1),
 			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
 		},
 	}
 }
 
-// TestHandleUpgradeRollingUpdate_DeletesPodWithOldImageOnce verifies that a pod whose
-// controller-revision-hash differs from the StatefulSet's UpdateRevision (i.e. it is
-// still running the OLD spec) is deleted exactly once so the OnDelete strategy can
-// recreate it.
-func TestHandleUpgradeRollingUpdate_DeletesPodWithOldImageOnce(t *testing.T) {
-	cfg := testClusterConfig(redisv1.ClusterStatusUpgrading)
-	cfg.Spec.Primaries = 3
-	cfg.Spec.ReplicasPerPrimary = 0
-	cfg.Spec.Image = "redis:8"
-	cfg.Status.Substatus.Status = redisv1.SubstatusUpgradeRollingUpdate
-	cfg.Status.Substatus.UpgradingPartition = 2
-	owner := testOwnerCluster()
+// TestRollingUpgradeLegacySubstatusStops verifies that an upgrade left by an older Robin, which
+// migrates slots and keeps no step record, is not touched: no pod is deleted and the substatus is
+// kept so the previous Robin can finish it.
+func TestRollingUpgradeLegacySubstatusStops(t *testing.T) {
+	for _, substatus := range []string{
+		redisv1.SubstatusUpgradeResharding, redisv1.SubstatusUpgradeEnding, redisv1.SubstatusUpgradeRollingUpdate,
+	} {
+		t.Run(substatus, func(t *testing.T) {
+			cfg := testClusterConfig(redisv1.ClusterStatusUpgrading)
+			cfg.Spec.PurgeKeysOnRebalance = boolPtr(false)
+			cfg.Spec.Primaries = 3
+			cfg.Status.Substatus.Status = substatus
+			cfg.Status.Substatus.UpgradingPartition = 1
+			oldPod := upgradePod(1, "test-cluster-old")
+			replicas := int32(4)
+			sts := &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
+				Spec:       appsv1.StatefulSetSpec{Replicas: &replicas},
+				Status:     appsv1.StatefulSetStatus{UpdateRevision: "test-cluster-new"},
+			}
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(clusterTestScheme).
+				WithObjects(testOwnerCluster(), cfg, sts, oldPod).
+				WithStatusSubresource(&redisv1.RedkeyConfig{}).
+				Build()
+			cr := NewClusterReconciler(fakeClient, "test-cluster", "default", config.NewRuntimeConfig())
 
-	replicas := int32(3)
-	sts := &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
-		Spec:       appsv1.StatefulSetSpec{Replicas: &replicas},
-		Status:     appsv1.StatefulSetStatus{UpdateRevision: "test-cluster-new"},
-	}
-
-	// Pod 2 still carries the OLD revision — it must be deleted to be recycled.
-	oldPod := upgradePartitionPod(2, "redis:7", "test-cluster-old")
-
-	fakeClient := fake.NewClientBuilder().
-		WithScheme(clusterTestScheme).
-		WithObjects(owner, cfg, sts, oldPod).
-		WithStatusSubresource(&redisv1.RedkeyConfig{}).
-		Build()
-
-	cr := NewClusterReconciler(fakeClient, "test-cluster", "default", config.NewRuntimeConfig())
-
-	schedule, err := cr.handleUpgradeRollingUpdate(context.Background(), cfg)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if schedule != reconcileAfterWaitInterval {
-		t.Fatalf("expected reconcileAfterWaitInterval after deleting old pod, got %v", schedule)
-	}
-
-	// The old pod must have been deleted.
-	var fetched corev1.Pod
-	err = fakeClient.Get(context.Background(),
-		types.NamespacedName{Name: "test-cluster-2", Namespace: "default"}, &fetched)
-	if err == nil {
-		t.Fatalf("expected pod test-cluster-2 to be deleted, but it still exists")
+			schedule, err := cr.handleRollingUpgrade(context.Background(), cfg)
+			if err != nil || schedule != reconcileAfterInterval {
+				t.Fatalf("expected a stop with reconcileAfterInterval, got %v, %v", schedule, err)
+			}
+			var fetched corev1.Pod
+			if err := fakeClient.Get(context.Background(),
+				types.NamespacedName{Name: "test-cluster-1", Namespace: "default"}, &fetched); err != nil {
+				t.Fatalf("legacy upgrade must not delete pods: %v", err)
+			}
+			if cfg.Status.Substatus.Status != substatus {
+				t.Fatalf("substatus changed to %q", cfg.Status.Substatus.Status)
+			}
+		})
 	}
 }
 
-// TestHandleUpgradeRollingUpdate_DoesNotDeletePodWithNewImage is a regression test for the
-// upgrade deadlock bug: a pod already running the NEW image must NOT be deleted again on
-// retry. Re-deleting an already-recycled (and possibly slot-owning) pod orphans its slots
-// under a dead node ID and permanently blocks the reshard.
-func TestHandleUpgradeRollingUpdate_DoesNotDeletePodWithNewImage(t *testing.T) {
+// TestUpgradeEnvPods verifies the Kubernetes view the engine receives: every ordinal of the upgrade
+// is listed, missing pods are reported as such and the revision decides whether a pod is current.
+func TestUpgradeEnvPods(t *testing.T) {
 	cfg := testClusterConfig(redisv1.ClusterStatusUpgrading)
-	cfg.Spec.Primaries = 3
-	cfg.Spec.ReplicasPerPrimary = 0
-	cfg.Spec.Image = "redis:8"
-	cfg.Status.Substatus.Status = redisv1.SubstatusUpgradeRollingUpdate
-	cfg.Status.Substatus.UpgradingPartition = 2
-	owner := testOwnerCluster()
-
-	// Pod 2 already carries the NEW revision — it must be preserved across retries.
-	newPod := upgradePartitionPod(2, "redis:8", "test-cluster-new")
-
-	replicas := int32(3)
+	cfg.Spec.Primaries = 2
+	cfg.Spec.ReplicasPerPrimary = 1
+	replicas := int32(6)
 	sts := &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default", Generation: 2},
 		Spec:       appsv1.StatefulSetSpec{Replicas: &replicas},
-		Status:     appsv1.StatefulSetStatus{UpdateRevision: "test-cluster-new"},
+		Status:     appsv1.StatefulSetStatus{UpdateRevision: "test-cluster-new", ObservedGeneration: 2},
 	}
-
+	oom := upgradePod(1, "test-cluster-old")
+	oom.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "redis", LastTerminationState: corev1.ContainerState{
+		Terminated: &corev1.ContainerStateTerminated{Reason: "OOMKilled"}}}}
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(clusterTestScheme).
-		WithObjects(owner, cfg, sts, newPod).
-		WithStatusSubresource(&redisv1.RedkeyConfig{}).
+		WithObjects(testOwnerCluster(), cfg, sts, upgradePod(0, "test-cluster-old"), oom, upgradePod(4, "test-cluster-new")).
 		Build()
-
 	cr := NewClusterReconciler(fakeClient, "test-cluster", "default", config.NewRuntimeConfig())
 
-	// No real Redis backing the pod, so the handler will fail/wait when meeting the node —
-	// but it must NOT delete the pod, which is the behavior under test.
-	_, _ = cr.handleUpgradeRollingUpdate(context.Background(), cfg)
-
-	var fetched corev1.Pod
-	if err := fakeClient.Get(context.Background(),
-		types.NamespacedName{Name: "test-cluster-2", Namespace: "default"}, &fetched); err != nil {
-		t.Fatalf("pod running the new image must not be deleted, but Get failed: %v", err)
+	pods, err := (&upgradeEnv{cr: cr, config: cfg}).Pods(context.Background())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if fetched.DeletionTimestamp != nil {
-		t.Fatalf("pod running the new image must not be marked for deletion")
+	if len(pods) != 6 {
+		t.Fatalf("got %d pods, want 6 (4 regular + 2 extra)", len(pods))
+	}
+	if !pods[0].Exists || pods[0].Current || pods[0].Addr != "10.0.0.1:6379" {
+		t.Errorf("pod 0: %+v", pods[0])
+	}
+	if !pods[1].OOMKilled {
+		t.Errorf("pod 1 should report the OOM kill: %+v", pods[1])
+	}
+	if !pods[4].Current {
+		t.Errorf("pod 4 runs the update revision: %+v", pods[4])
+	}
+	if pods[5].Exists {
+		t.Errorf("pod 5 does not exist: %+v", pods[5])
+	}
+}
+
+// TestUpgradeEnvRecord verifies the record round trip through the ConfigMap, owned by the Redkey.
+func TestUpgradeEnvRecord(t *testing.T) {
+	cfg := testClusterConfig(redisv1.ClusterStatusUpgrading)
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(clusterTestScheme).
+		WithObjects(testOwnerCluster(), cfg).
+		Build()
+	cr := NewClusterReconciler(fakeClient, "test-cluster", "default", config.NewRuntimeConfig())
+	env := &upgradeEnv{cr: cr, config: cfg}
+	ctx := context.Background()
+
+	if rec, err := env.LoadRecord(ctx); err != nil || rec != nil {
+		t.Fatalf("expected no record, got %+v, %v", rec, err)
+	}
+	for _, step := range []int{2, 1} {
+		rec := &upgrade.Record{Version: upgrade.RecordVersion, Config: cfg.Name, ConfigUID: "uid",
+			Phase: upgrade.PhaseTransfer, Step: step, Source: []int{step}, Destination: []int{6}}
+		if err := env.SaveRecord(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+		got, err := env.LoadRecord(ctx)
+		if err != nil || got == nil || got.Step != step || got.Source[0] != step {
+			t.Fatalf("loaded %+v, %v", got, err)
+		}
+	}
+	var cm corev1.ConfigMap
+	if err := fakeClient.Get(ctx, types.NamespacedName{Name: "test-cluster-upgrade-state", Namespace: "default"}, &cm); err != nil {
+		t.Fatal(err)
+	}
+	if len(cm.OwnerReferences) != 1 || cm.OwnerReferences[0].Kind != "Redkey" {
+		t.Fatalf("record must be owned by the Redkey: %+v", cm.OwnerReferences)
+	}
+	if err := env.DeleteRecord(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := env.LoadRecord(ctx); err != nil || rec != nil {
+		t.Fatalf("expected the record to be deleted, got %+v, %v", rec, err)
 	}
 }

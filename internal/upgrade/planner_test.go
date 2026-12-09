@@ -1,0 +1,702 @@
+// SPDX-FileCopyrightText: 2026 INDUSTRIA DE DISEÑO TEXTIL, S.A. (INDITEX, S.A.)
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package upgrade
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// The simulator models how Redis reacts to the planner's actions, so Plan can be driven end to end:
+// a full sync takes one tick, a coordinated failover moves the shard and its replicas to the
+// promoted pod, a deleted pod comes back one tick later running the new template, and Redis
+// promotes a synced replica when a primary dies. After every tick it checks that each shard still
+// has at least one copy of its data.
+
+type simPod struct {
+	ordinal  int
+	exists   bool
+	current  bool
+	id       string
+	master   bool
+	masterID string
+	shard    int // shard owned (slots), -1 when none
+	data     int // shard whose data the pod holds, -1 when none
+	syncing  bool
+	syncLeft int
+	oom      bool
+}
+
+type sim struct {
+	t           *testing.T
+	p, r        int
+	ephemeral   bool
+	pods        []*simPod
+	nextID      int
+	rec         *Record
+	failovers   int
+	disruptions int
+	steps       []string
+	shards      int
+}
+
+const simConfig, simUID = "cfg-2", "uid-2"
+
+// newSim builds a cluster where shard i is served by pods layout[i] (owner first) and every extra
+// pod is a fresh empty primary running the new template. Regular pods run the previous template.
+func newSim(t *testing.T, p, r int, ephemeral bool, layout [][]int) *sim {
+	s := &sim{t: t, p: p, r: r, ephemeral: ephemeral, shards: len(layout)}
+	total := p*(1+r) + 1 + r
+	for o := range total {
+		s.pods = append(s.pods, &simPod{ordinal: o, exists: true, current: o >= p*(1+r), shard: -1, data: -1, master: true})
+		s.pods[o].id = s.newID()
+	}
+	for sh, members := range layout {
+		owner := s.pods[members[0]]
+		owner.shard, owner.data = sh, sh
+		for _, m := range members[1:] {
+			rp := s.pods[m]
+			rp.master, rp.masterID, rp.data = false, owner.id, sh
+		}
+	}
+	return s
+}
+
+// canonical returns the canonical layout: primary i on ordinal i, its replicas on P+i*R+j.
+func canonical(p, r int) [][]int {
+	out := make([][]int, 0, p)
+	for i := range p {
+		m := make([]int, 0, 1+r)
+		m = append(m, i)
+		for j := range r {
+			m = append(m, p+i*r+j)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func (s *sim) newID() string {
+	s.nextID++
+	return fmt.Sprintf("id-%03d", s.nextID)
+}
+
+func (s *sim) byID(id string) *simPod {
+	for _, p := range s.pods {
+		if p.id == id && p.exists {
+			return p
+		}
+	}
+	return nil
+}
+
+func (s *sim) snapshot() Snapshot {
+	snap := Snapshot{Primaries: s.p, ReplicasPerPrimary: s.r}
+	for _, p := range s.pods {
+		pod := Pod{Ordinal: p.ordinal, Exists: p.exists, Ready: p.exists, Current: p.current, OOMKilled: p.oom,
+			Addr: fmt.Sprintf("pod-%d:6379", p.ordinal), Reachable: p.exists}
+		if p.exists {
+			pod.ID, pod.Master, pod.MasterID = p.id, p.master, p.masterID
+			if p.shard >= 0 {
+				pod.Slots = 100
+			}
+			if p.data >= 0 {
+				pod.Keys = 10
+			}
+			if !p.master {
+				m := s.byID(p.masterID)
+				pod.LinkUp = m != nil && !p.syncing
+				pod.Syncing = p.syncing
+			}
+		}
+		snap.Pods = append(snap.Pods, pod)
+	}
+	return snap
+}
+
+// recreate models a pod deleted and recreated by the StatefulSet with the new template.
+func (s *sim) recreate(p *simPod, keepState bool) {
+	p.current = true
+	if keepState {
+		return
+	}
+	p.id, p.master, p.masterID, p.shard, p.data, p.syncing = s.newID(), true, "", -1, -1, false
+}
+
+// kill deletes a pod outside the planner (node drain, crash). An ephemeral pod comes back empty; a
+// persistent pod keeps its identity and data. Redis promotes a synced replica of a dead primary.
+func (s *sim) kill(ordinal int) {
+	s.disruptions++
+	p := s.pods[ordinal]
+	if p.shard >= 0 {
+		s.autoFailover(p)
+	}
+	if s.ephemeral {
+		s.recreate(p, false)
+		return
+	}
+	p.current = true
+	if p.shard < 0 && p.master && p.data >= 0 {
+		// A persistent primary that lost its slots to a promoted replica rejoins as its replica.
+		if np := s.ownerOf(p.data); np != nil {
+			p.master, p.masterID = false, np.id
+		}
+	}
+}
+
+func (s *sim) ownerOf(shard int) *simPod {
+	for _, p := range s.pods {
+		if p.exists && p.shard == shard {
+			return p
+		}
+	}
+	return nil
+}
+
+func (s *sim) autoFailover(dead *simPod) {
+	for _, p := range s.pods {
+		if p.exists && p != dead && !p.master && p.masterID == dead.id && !p.syncing && p.data == dead.shard {
+			s.promote(p, dead)
+			return
+		}
+	}
+	s.t.Fatalf("shard %d lost: pod %d died without a synced replica", dead.shard, dead.ordinal)
+}
+
+// promote moves the shard of old to p and makes old's replicas (and old) follow p.
+func (s *sim) promote(p, old *simPod) {
+	oldID := old.id
+	p.master, p.masterID, p.shard = true, "", old.shard
+	old.shard = -1
+	for _, q := range s.pods {
+		if q.exists && q != p && !q.master && q.masterID == oldID {
+			q.masterID = p.id
+		}
+	}
+	old.master, old.masterID = false, p.id
+}
+
+func (s *sim) apply(a Action) {
+	s.t.Helper()
+	p := s.pods[a.Pod]
+	switch a.Kind {
+	case ActionAttach:
+		target := s.pods[a.Target]
+		if target.shard < 0 || (p.master && (p.shard >= 0 || p.data >= 0)) {
+			s.t.Fatalf("invalid %s", a)
+		}
+		p.master, p.masterID, p.syncing, p.syncLeft, p.data = false, target.id, true, 2, -1
+	case ActionFailover:
+		target := s.pods[a.Target]
+		if p.master || p.masterID != target.id || p.syncing || target.shard < 0 {
+			s.t.Fatalf("invalid %s", a)
+		}
+		s.promote(p, target)
+		s.failovers++
+	case ActionRecycle, ActionReset:
+		s.checkGuard(a)
+		if a.Kind == ActionReset {
+			p.id, p.master, p.masterID, p.shard, p.data, p.syncing = s.newID(), true, "", -1, -1, false
+			return
+		}
+		p.exists = false
+	default:
+		s.t.Fatalf("unknown action %s", a)
+	}
+}
+
+// checkGuard mirrors the executor's guard: never touch a slot owner, and the protected shard must
+// be served by its owner with every protector as a synced replica.
+func (s *sim) checkGuard(a Action) {
+	s.t.Helper()
+	p := s.pods[a.Pod]
+	if p.shard >= 0 {
+		s.t.Fatalf("%s on a slot owner", a)
+	}
+	if a.Owner < 0 {
+		if !p.master && s.byID(p.masterID) != nil && s.byID(p.masterID).shard >= 0 {
+			s.t.Fatalf("%s without protection on a replica of shard %d", a, s.byID(p.masterID).shard)
+		}
+		return
+	}
+	owner := s.pods[a.Owner]
+	if owner.shard < 0 {
+		s.t.Fatalf("%s: owner %d serves no shard", a, a.Owner)
+	}
+	for _, x := range a.Protectors {
+		q := s.pods[x]
+		if q.master || q.masterID != owner.id || q.syncing {
+			s.t.Fatalf("%s: protector %d is not a synced replica of %d", a, x, a.Owner)
+		}
+	}
+	if len(a.Protectors) != s.r {
+		s.t.Fatalf("%s: %d protectors, want %d", a, len(a.Protectors), s.r)
+	}
+}
+
+// tick finishes syncs and brings recreated pods back.
+func (s *sim) tick() {
+	for _, p := range s.pods {
+		if !p.exists {
+			p.exists = true
+			s.recreate(p, false)
+			continue
+		}
+		if p.syncing {
+			if m := s.byID(p.masterID); m != nil && m.shard >= 0 {
+				if p.syncLeft--; p.syncLeft <= 0 {
+					p.syncing, p.data = false, m.shard
+				}
+			}
+		}
+	}
+	s.checkData()
+}
+
+func (s *sim) checkData() {
+	s.t.Helper()
+	for sh := range s.shards {
+		owners := 0
+		copies := 0
+		for _, p := range s.pods {
+			if !p.exists {
+				continue
+			}
+			if p.shard == sh {
+				owners++
+			}
+			if p.data == sh && (p.shard == sh || (!p.master && !p.syncing)) {
+				copies++
+			}
+		}
+		if owners != 1 || copies == 0 {
+			s.t.Fatalf("shard %d: %d owners, %d copies\n%s", sh, owners, copies, s.dump())
+		}
+	}
+}
+
+func (s *sim) dump() string {
+	var b strings.Builder
+	for _, p := range s.pods {
+		fmt.Fprintf(&b, "pod %d exists=%v current=%v id=%s master=%v masterID=%s shard=%d data=%d syncing=%v\n",
+			p.ordinal, p.exists, p.current, p.id, p.master, p.masterID, p.shard, p.data, p.syncing)
+	}
+	return b.String()
+}
+
+// step plans once, persists the record and applies the actions. It returns the decision.
+func (s *sim) step() Decision {
+	s.t.Helper()
+	d := Plan(Input{Snapshot: s.snapshot(), Record: s.rec, Config: simConfig, ConfigUID: simUID})
+	if d.Blocked != "" {
+		s.t.Fatalf("blocked: %s\n%s", d.Blocked, s.dump())
+	}
+	if d.Record != nil {
+		s.rec = d.Record
+		s.steps = append(s.steps, fmt.Sprintf("%s final=%v step=%d %v->%v", d.Record.Phase, d.Record.Final,
+			d.Record.Step, d.Record.Source, d.Record.Destination))
+	}
+	for _, a := range d.Actions {
+		s.apply(a)
+	}
+	s.tick()
+	return d
+}
+
+// run drives the upgrade to completion, calling hook before every step.
+func (s *sim) run(hook func(iteration int, rec *Record)) {
+	s.t.Helper()
+	for i := range 500 {
+		if hook != nil {
+			hook(i, s.rec)
+		}
+		if d := s.step(); d.Done {
+			s.checkFinal()
+			return
+		}
+	}
+	s.t.Fatalf("upgrade did not finish\nsteps: %v\n%s", s.steps, s.dump())
+}
+
+// checkFinal asserts the target layout: every regular pod runs the new template, P shards on
+// regular pods each with R synced replicas, and the extra pods hold nothing.
+func (s *sim) checkFinal() {
+	s.t.Helper()
+	regular := s.p * (1 + s.r)
+	for _, p := range s.pods {
+		if !p.current {
+			s.t.Fatalf("pod %d still runs the previous template\n%s", p.ordinal, s.dump())
+		}
+		if p.ordinal >= regular && (p.shard >= 0 || p.data >= 0 || !p.master) {
+			s.t.Fatalf("extra pod %d still holds shard data\n%s", p.ordinal, s.dump())
+		}
+	}
+	for sh := range s.shards {
+		owner := s.ownerOf(sh)
+		if owner == nil || owner.ordinal >= regular {
+			s.t.Fatalf("shard %d not served by a regular pod\n%s", sh, s.dump())
+		}
+		replicas := 0
+		for _, p := range s.pods {
+			if !p.master && p.masterID == owner.id && !p.syncing && p.ordinal < regular {
+				replicas++
+			}
+		}
+		if replicas != s.r {
+			s.t.Fatalf("shard %d has %d replicas, want %d\n%s", sh, replicas, s.r, s.dump())
+		}
+	}
+}
+
+func TestPlanCanonicalLayout(t *testing.T) {
+	for _, p := range []int{1, 3} {
+		for _, ephemeral := range []bool{true, false} {
+			for _, r := range []int{0, 1, 2} {
+				t.Run(fmt.Sprintf("P=%d/ephemeral=%v/R=%d", p, ephemeral, r), func(t *testing.T) {
+					s := newSim(t, p, r, ephemeral, canonical(p, r))
+					s.run(nil)
+					if s.failovers != p+1 {
+						t.Fatalf("failovers = %d, want %d (one per shard plus the extra pods)", s.failovers, p+1)
+					}
+					var transfers []string
+					for _, st := range s.steps {
+						if strings.HasPrefix(st, "Transfer") {
+							transfers = append(transfers, st)
+						}
+					}
+					if !slices.Equal(transfers, canonicalTransfers(p, r)) {
+						t.Fatalf("transfers:\n%v\nwant:\n%v", strings.Join(transfers, "\n"),
+							strings.Join(canonicalTransfers(p, r), "\n"))
+					}
+				})
+			}
+		}
+	}
+}
+
+// canonicalTransfers lists the transfers expected on a canonical layout: shards P-1..0, each to the
+// pods freed by the previous one (the extra pods first), then the extra pods to the pods of shard 0.
+func canonicalTransfers(p, r int) []string {
+	extra := p * (1 + r)
+	want := make([]string, 0, p+1)
+	dest := seq(extra, 1+r)
+	for i := p - 1; i >= 0; i-- {
+		want = append(want, fmt.Sprintf("Transfer final=false step=%d %v->%v", i, members(i, p, r), dest))
+		dest = members(i, p, r)
+	}
+	return append(want, fmt.Sprintf("Transfer final=true step=0 %v->%v", seq(extra, 1+r), members(0, p, r)))
+}
+
+func members(i, p, r int) []int {
+	m := make([]int, 0, 1+r)
+	m = append(m, i)
+	for j := range r {
+		m = append(m, p+i*r+j)
+	}
+	return m
+}
+
+func seq(start, n int) []int {
+	out := make([]int, n)
+	for i := range out {
+		out[i] = start + i
+	}
+	return out
+}
+
+func TestPlanNonCanonicalLayouts(t *testing.T) {
+	cases := []struct {
+		name   string
+		p, r   int
+		layout [][]int
+	}{
+		{"failover swapped shard 0", 3, 1, [][]int{{3, 0}, {1, 4}, {2, 5}}},
+		{"every shard swapped", 3, 1, [][]int{{3, 0}, {4, 1}, {5, 2}}},
+		{"scaled up: new primary on pod 6", 4, 1, [][]int{{0, 3}, {1, 4}, {2, 5}, {6, 7}}},
+		{"R=2 failover to first and second replica", 3, 2, [][]int{{3, 0, 4}, {1, 5, 6}, {8, 2, 7}}},
+		{"replicas crossed between shards", 3, 1, [][]int{{0, 4}, {1, 3}, {2, 5}}},
+	}
+	for _, tc := range cases {
+		for _, ephemeral := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/ephemeral=%v", tc.name, ephemeral), func(t *testing.T) {
+				s := newSim(t, tc.p, tc.r, ephemeral, tc.layout)
+				s.run(nil)
+				if s.failovers != tc.p+1 {
+					t.Fatalf("failovers = %d, want %d", s.failovers, tc.p+1)
+				}
+			})
+		}
+	}
+}
+
+type hook func(s *sim, i int, rec *Record)
+
+// once runs fn the first time cond holds.
+func once(cond func(s *sim, rec *Record) bool, fn func(s *sim, rec *Record)) hook {
+	done := false
+	return func(s *sim, _ int, rec *Record) {
+		if !done && cond(s, rec) {
+			done = true
+			fn(s, rec)
+		}
+	}
+}
+
+// syncing holds while a destination pod of a regular step is still syncing.
+func syncing(s *sim, rec *Record) bool {
+	if rec == nil || rec.Final || rec.Phase != PhaseTransfer {
+		return false
+	}
+	for _, x := range rec.Destination {
+		if s.pods[x].syncing {
+			return true
+		}
+	}
+	return false
+}
+
+// recycling holds while the source pods of a regular step are freed.
+func recycling(_ *sim, rec *Record) bool {
+	return rec != nil && rec.Phase == PhaseRecycle && !rec.Final
+}
+func sourceOwner(s *sim, rec *Record) int {
+	for _, x := range rec.Source {
+		if s.pods[x].shard >= 0 {
+			return x
+		}
+	}
+	return -1
+}
+func destOwner(s *sim, rec *Record) int {
+	for _, x := range rec.Destination {
+		if s.pods[x].shard >= 0 {
+			return x
+		}
+	}
+	return -1
+}
+
+type disruptionCase struct {
+	name string
+	r    int
+	hook func() hook
+}
+
+func runDisruptions(t *testing.T, cases []disruptionCase) {
+	for _, tc := range cases {
+		for _, ephemeral := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/ephemeral=%v", tc.name, ephemeral), func(t *testing.T) {
+				s := newSim(t, 3, tc.r, ephemeral, canonical(3, tc.r))
+				h := tc.hook()
+				s.run(func(i int, rec *Record) { h(s, i, rec) })
+				if s.disruptions == 0 {
+					t.Fatal("the disruption was never injected")
+				}
+			})
+		}
+	}
+}
+
+func TestPlanDisruptionsDuringTransfer(t *testing.T) {
+	runDisruptions(t, []disruptionCase{
+		{"source primary dies while the reserve syncs", 1, func() hook {
+			return once(syncing, func(s *sim, rec *Record) {
+				s.kill(sourceOwner(s, rec))
+			})
+		}},
+		{"new primary dies right after the failover", 1, func() hook {
+			return once(recycling, func(s *sim, rec *Record) {
+				s.kill(destOwner(s, rec))
+			})
+		}},
+		{"R=2 new primary dies right after the failover", 2, func() hook {
+			return once(recycling, func(s *sim, rec *Record) {
+				s.kill(destOwner(s, rec))
+			})
+		}},
+		{"destination replica recreated while syncing", 1, func() hook {
+			return once(syncing, func(s *sim, rec *Record) {
+				for _, x := range rec.Destination {
+					if s.pods[x].syncing {
+						s.kill(x)
+						return
+					}
+				}
+			})
+		}},
+	})
+}
+
+func TestPlanDisruptionsOutsideTransfer(t *testing.T) {
+	runDisruptions(t, []disruptionCase{
+		{"pending shard replica and then its primary recreated before their turn", 1, func() hook {
+			replicaKilled, primaryKilled := false, false
+			return func(s *sim, _ int, rec *Record) {
+				switch {
+				case !replicaKilled && rec != nil && rec.Step == 1:
+					replicaKilled = true
+					s.kill(3)
+				case replicaKilled && !primaryKilled && s.pods[3].data == 0 && !s.pods[3].syncing && !s.pods[3].master:
+					primaryKilled = true
+					s.kill(0)
+				}
+			}
+		}},
+		{"pending shard primary recreated before its turn", 1, func() hook {
+			return once(func(s *sim, rec *Record) bool {
+				return rec != nil && rec.Step == 1
+			}, func(s *sim, _ *Record) {
+				s.kill(0)
+			})
+		}},
+		{"extra replica recreated while serving a shard", 1, func() hook {
+			return once(func(s *sim, rec *Record) bool {
+				return rec != nil && rec.Step == 1
+			}, func(s *sim, _ *Record) {
+				s.kill(7)
+			})
+		}},
+		{"upgraded shard fails over", 1, func() hook {
+			return once(func(s *sim, rec *Record) bool {
+				return rec != nil && rec.Step == 0 && rec.Phase == PhaseTransfer
+			}, func(s *sim, _ *Record) {
+				// The shard moved to pods {2,5} in the second step; promote its replica.
+				owner := s.pods[2]
+				for _, p := range s.pods {
+					if !p.master && p.masterID == owner.id {
+						s.disruptions++
+						s.promote(p, owner)
+						return
+					}
+				}
+			})
+		}},
+	})
+}
+
+func TestPlanResumesFromEveryPersistedStep(t *testing.T) {
+	// Robin keeps no state between steps: restarting it is replanning from the same record and
+	// topology, so a decision must not depend on how the planner got there. Replanning twice from
+	// the same state must give the same decision.
+	s := newSim(t, 3, 1, false, [][]int{{3, 0}, {1, 4}, {2, 5}})
+	for range 500 {
+		snap := s.snapshot()
+		d1 := Plan(Input{Snapshot: snap, Record: s.rec, Config: simConfig, ConfigUID: simUID})
+		d2 := Plan(Input{Snapshot: snap, Record: s.rec, Config: simConfig, ConfigUID: simUID})
+		if describe(d1) != describe(d2) {
+			t.Fatalf("non-deterministic decision:\n%v\n%v", describe(d1), describe(d2))
+		}
+		if d := s.step(); d.Done {
+			s.checkFinal()
+			return
+		}
+	}
+	t.Fatal("upgrade did not finish")
+}
+
+func describe(d Decision) string {
+	rec := "<nil>"
+	if d.Record != nil {
+		rec = fmt.Sprintf("%+v", *d.Record)
+	}
+	return fmt.Sprintf("record=%s actions=%v substatus=%s partition=%d wait=%q blocked=%q done=%v",
+		rec, d.Actions, d.Substatus, d.Partition, d.Wait, d.Blocked, d.Done)
+}
+
+func TestPlanRecordOfAnotherConfigIsIgnored(t *testing.T) {
+	s := newSim(t, 3, 1, true, canonical(3, 1))
+	stale := &Record{Version: RecordVersion, Config: "cfg-1", ConfigUID: "uid-1", Phase: PhaseRecycle,
+		Source: []int{0, 3}, Destination: []int{6, 7}}
+	d := Plan(Input{Snapshot: s.snapshot(), Record: stale, Config: simConfig, ConfigUID: simUID})
+	if d.Record == nil || d.Record.Config != simConfig || !slices.Equal(d.Record.Source, []int{2, 5}) {
+		t.Fatalf("expected a fresh first step, got %+v", d)
+	}
+}
+
+func TestPlanBlocksWhenRecordLostDuringTransfer(t *testing.T) {
+	s := newSim(t, 3, 1, true, canonical(3, 1))
+	// Run until the reserve is attached to the first shard, then lose the record.
+	for s.rec == nil || s.rec.Phase != PhaseTransfer || s.pods[6].master {
+		s.step()
+	}
+	d := Plan(Input{Snapshot: s.snapshot(), Config: simConfig, ConfigUID: simUID})
+	if d.Blocked == "" || len(d.Actions) > 0 {
+		t.Fatalf("expected the planner to stop, got %+v", d)
+	}
+}
+
+func TestPlanResumesWhenRecordLostBetweenSteps(t *testing.T) {
+	s := newSim(t, 3, 1, true, canonical(3, 1))
+	// Run until the first shard's previous pods are recycled and clean, then lose the record.
+	for s.rec == nil || s.rec.Step != 1 {
+		s.step()
+	}
+	s.rec = nil
+	s.run(nil)
+}
+
+func TestPlanWaitsForNotReadyPods(t *testing.T) {
+	s := newSim(t, 3, 1, true, canonical(3, 1))
+	s.pods[4].exists = false
+	d := Plan(Input{Snapshot: s.snapshot(), Config: simConfig, ConfigUID: simUID})
+	if d.Wait == "" || d.Record != nil || len(d.Actions) > 0 {
+		t.Fatalf("expected a wait, got %+v", d)
+	}
+}
+
+func TestPlanWaitsForOOMKilledDestination(t *testing.T) {
+	s := newSim(t, 3, 1, true, canonical(3, 1))
+	s.step() // record the first step
+	s.pods[6].oom = true
+	d := Plan(Input{Snapshot: s.snapshot(), Record: s.rec, Config: simConfig, ConfigUID: simUID})
+	if !strings.Contains(d.Wait, "OOM") || len(d.Actions) > 0 {
+		t.Fatalf("expected an OOM wait, got %+v", d)
+	}
+}
+
+func TestPlanMirrorsSubstatus(t *testing.T) {
+	s := newSim(t, 3, 1, true, canonical(3, 1))
+	seen := map[string]bool{}
+	var partitions []int
+	for range 500 {
+		d := s.step()
+		if d.Substatus != "" {
+			seen[d.Substatus] = true
+			if len(partitions) == 0 || partitions[len(partitions)-1] != d.Partition {
+				partitions = append(partitions, d.Partition)
+			}
+		}
+		if d.Done {
+			break
+		}
+	}
+	for _, sub := range []string{SubstatusSyncingReplicas, SubstatusFailingOver, SubstatusRollingUpdate,
+		SubstatusReleasingExtraNodes, SubstatusRemovingExtraNode} {
+		if !seen[sub] {
+			t.Errorf("substatus %s never mirrored", sub)
+		}
+	}
+	if !slices.Equal(partitions, []int{2, 1, 0}) {
+		t.Errorf("partitions = %v, want [2 1 0]", partitions)
+	}
+}
+
+func TestRecordRoundTrip(t *testing.T) {
+	rec := &Record{Version: RecordVersion, Config: "c", ConfigUID: "u", Phase: PhaseTransfer, Final: true,
+		Step: 2, Source: []int{2, 5}, Destination: []int{6, 7}}
+	enc, err := rec.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeRecord(enc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprintf("%+v", *got) != fmt.Sprintf("%+v", *rec) || !got.Matches("c", "u") || got.Matches("c", "other") {
+		t.Fatalf("round trip mismatch: %+v", got)
+	}
+}

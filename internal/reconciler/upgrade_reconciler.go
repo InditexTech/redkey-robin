@@ -13,11 +13,12 @@ import (
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 	"github.com/inditextech/redkey-robin/internal/kubernetes"
 	"github.com/inditextech/redkey-robin/internal/redis"
+	"github.com/inditextech/redkey-robin/internal/upgrade"
 )
 
 // handleUpgrading is the entry point for the Upgrading status. It decides between
-// Fast Upgrade (delete and recreate cluster) and Rolling N+1 (partition-by-partition
-// slot migration) based on the cluster configuration.
+// Fast Upgrade (delete and recreate cluster) and Rolling N+1 (shard by shard, by replication
+// and coordinated failover) based on the cluster configuration.
 //
 // IMPORTANT: This upgrade mechanism assumes compatible images (same major version).
 // For incompatible major version upgrades, the side-by-side strategy (Phase 13) must
@@ -252,28 +253,30 @@ func (cr *ClusterReconciler) handleFastUpgradeFormCluster(ctx context.Context, c
 
 // --- Rolling N+1 Upgrade ---
 
-// handleRollingUpgrade orchestrates a zero-downtime upgrade by iterating partition-by-partition:
-// scale up by 1 (or 1+replicas), migrate slots from victim → destination, recycle the victim
-// pod (which gets the new image), and repeat until all nodes run the new image.
+// handleRollingUpgrade orchestrates the zero-downtime Rolling N+1 upgrade. Each shard is moved to
+// pods that already run the new template by replication and a coordinated failover (see package
+// upgrade); no slot is migrated.
 //
 // Substatus lifecycle:
-//   - SubstatusUpgradeScalingUp: scale StatefulSet +1(+replicas), meet extra nodes
-//   - SubstatusUpgradeResharding: migrate slots from partition N to N+1 (pivot pattern)
-//   - SubstatusUpgradeRollingUpdate: set partition, wait for pod recreation with new image
-//   - SubstatusUpgradeEnding: migrate slots from extra node back to node 0
-//   - SubstatusUpgradeScalingDown: scale down, verify, set Ready
+//   - (default): update the template (OnDelete) and scale the StatefulSet up by 1 primary + R replicas
+//   - AddingExtraNode: wait for the extra pods, reset stale ones and meet them into the cluster
+//   - SyncingReplicas / FailingOver / RollingUpdate / ReleasingExtraNodes: move the shards one by
+//     one, driven by the step record persisted in the <cluster>-upgrade-state ConfigMap
+//   - RemovingExtraNode: scale down, verify the topology and set Ready
+//
+// DrainingNode and MovingLastSlots are only written by Robin 0.2.x and earlier (slot-migration
+// upgrade); an upgrade left in those substatus cannot be resumed by this version.
 func (cr *ClusterReconciler) handleRollingUpgrade(ctx context.Context, config *redisv1.RedkeyConfig) (reconcileSchedule, error) {
 	switch config.Status.Substatus.Status {
 	case redisv1.SubstatusUpgradeScalingUp:
 		return cr.handleUpgradeScalingUp(ctx, config)
-	case redisv1.SubstatusUpgradeResharding:
-		return cr.handleUpgradeResharding(ctx, config)
-	case redisv1.SubstatusUpgradeRollingUpdate:
-		return cr.handleUpgradeRollingUpdate(ctx, config)
-	case redisv1.SubstatusUpgradeEnding:
-		return cr.handleUpgradeEnding(ctx, config)
+	case upgrade.SubstatusSyncingReplicas, upgrade.SubstatusFailingOver,
+		upgrade.SubstatusRollingUpdate, upgrade.SubstatusReleasingExtraNodes:
+		return cr.handleUpgradeShards(ctx, config)
 	case redisv1.SubstatusUpgradeScalingDown:
 		return cr.handleUpgradeScalingDown(ctx, config)
+	case redisv1.SubstatusUpgradeResharding, redisv1.SubstatusUpgradeEnding:
+		return cr.handleLegacyUpgrade(config, "")
 	default:
 		return cr.handleUpgradeStart(ctx, config)
 	}
@@ -287,6 +290,19 @@ func originalPrimaries(config *redisv1.RedkeyConfig) int32 {
 // upgradeExtraNodes returns how many extra nodes are added during upgrade (1 primary + replicas).
 func upgradeExtraNodes(config *redisv1.RedkeyConfig) int32 {
 	return 1 + config.Spec.ReplicasPerPrimary
+}
+
+// handleLegacyUpgrade stops on an upgrade that this version cannot resume safely: one started by
+// Robin 0.2.x or earlier, which migrates slots and keeps no step record.
+func (cr *ClusterReconciler) handleLegacyUpgrade(config *redisv1.RedkeyConfig, detail string) (reconcileSchedule, error) {
+	cr.logger.Error("Rolling upgrade: cannot resume an upgrade started by an older Robin (slot migration). "+
+		"Restore the previous Robin image until this upgrade finishes, then update Robin again; "+
+		"do not change robin.image while an upgrade is in progress",
+		"config", config.Name,
+		"substatus", config.Status.Substatus.Status,
+		"partition", config.Status.Substatus.UpgradingPartition,
+		"detail", detail)
+	return reconcileAfterInterval, nil
 }
 
 // handleUpgradeStart initiates the Rolling N+1 upgrade by scaling up the StatefulSet.
@@ -343,7 +359,8 @@ func (cr *ClusterReconciler) handleUpgradeStart(ctx context.Context, config *red
 	return reconcileAfterWaitInterval, nil
 }
 
-// handleUpgradeScalingUp waits for the extra pods to be ready, then meets them into the cluster.
+// handleUpgradeScalingUp waits for the extra pods to be ready, then meets them into the cluster as
+// empty primaries: they are the reserve that receives the first shard.
 func (cr *ClusterReconciler) handleUpgradeScalingUp(ctx context.Context, config *redisv1.RedkeyConfig) (reconcileSchedule, error) {
 	currentTotal := config.Spec.Primaries + (config.Spec.Primaries * config.Spec.ReplicasPerPrimary)
 	extra := upgradeExtraNodes(config)
@@ -373,24 +390,20 @@ func (cr *ClusterReconciler) handleUpgradeScalingUp(ctx context.Context, config 
 	}
 
 	// Heal membership before meeting the extra nodes: reintegrate any pod recreated by a
-	// concurrent disruption (forget its lingering entry, meet the replacement) so the meet
-	// and replica configuration below operate on a clean topology. meetMissing=true is safe
-	// here because this phase performs no empty-masters rebalance — the extra replicas are
-	// attached explicitly with CLUSTER REPLICATE and slot movement is an explicit reshard.
+	// concurrent disruption (forget its lingering entry, meet the replacement). meetMissing=true
+	// is safe here because this phase moves no slots.
 	if changed, healErr := cr.healTopology(ctx, config, true); healErr != nil {
 		cr.logger.Warn("Rolling upgrade: failed to heal topology during scale up, continuing", "error", healErr)
 	} else if changed {
 		return reconcileImmediately, nil
 	}
 
-	// Initialize all nodes (including the new ones)
 	nodes, err := cr.initNodesWithCount(ctx, int(targetTotal), password)
 	if err != nil {
 		return reconcileAfterInterval, fmt.Errorf("initializing nodes for upgrade: %w", err)
 	}
 	defer closeNodes(nodes)
 
-	// Meet new nodes into the cluster
 	if err := cr.meetNodes(ctx, nodes); err != nil {
 		return reconcileAfterInterval, fmt.Errorf("meeting nodes during upgrade scale up: %w", err)
 	}
@@ -401,508 +414,160 @@ func (cr *ClusterReconciler) handleUpgradeScalingUp(ctx context.Context, config 
 		return reconcileAfterWaitInterval, nil
 	}
 
-	// If replicas: configure extra replica(s) to replicate the extra primary
-	if config.Spec.ReplicasPerPrimary > 0 {
-		extraPrimaryIdx := int(currentTotal) // first extra pod = extra primary
-		extraPrimaryNode := nodes[extraPrimaryIdx]
-		for r := range int(config.Spec.ReplicasPerPrimary) {
-			extraReplicaIdx := extraPrimaryIdx + 1 + r
-			extraReplicaNode := nodes[extraReplicaIdx]
-			if err := extraReplicaNode.Client().ClusterReplicate(ctx, extraPrimaryNode.ID); err != nil {
-				return reconcileAfterInterval, fmt.Errorf("replicating extra replica %d to extra primary: %w", extraReplicaIdx, err)
-			}
-			cr.logger.Info("Rolling upgrade: extra replica attached to extra primary",
-				"extraReplicaOrdinal", extraReplicaIdx,
-				"extraPrimaryOrdinal", extraPrimaryIdx)
-		}
-	}
-
-	// Set starting partition = primaries - 1 (last original primary, working backwards to 0)
-	startPartition := int(config.Spec.Primaries) - 1
-	cr.logger.Info("Rolling upgrade: scale up complete, starting resharding",
-		"startPartition", startPartition)
-
-	config.Status.Substatus.UpgradingPartition = startPartition
-	cr.updateSubstatus(ctx, config, redisv1.SubstatusUpgradeResharding)
+	cr.logger.Info("Rolling upgrade: extra pods met, starting to move the shards")
+	config.Status.Substatus.UpgradingPartition = int(config.Spec.Primaries) - 1
+	cr.updateSubstatus(ctx, config, upgrade.SubstatusSyncingReplicas)
 	return reconcileImmediately, nil
 }
 
-// handleUpgradeResharding migrates all slots from the node at current partition to the
-// destination node. The destination is partition+1: for the first iteration (partition=N-1)
-// that equals N (the extra node); for subsequent iterations it's the previously recycled node
-// which already runs the new image.
-func (cr *ClusterReconciler) handleUpgradeResharding(ctx context.Context, config *redisv1.RedkeyConfig) (reconcileSchedule, error) {
-	partition := config.Status.Substatus.UpgradingPartition
-
-	// Determine destination ordinal:
-	// - First iteration (partition == primaries-1): destination is the extra primary,
-	//   which sits after all original pods (primaries + replicas).
-	// - Subsequent iterations: destination is partition+1 (previously recycled primary).
-	var destOrdinal int
-	if partition == int(config.Spec.Primaries)-1 {
-		destOrdinal = int(config.Spec.Primaries + config.Spec.Primaries*config.Spec.ReplicasPerPrimary)
-	} else {
-		destOrdinal = partition + 1
+// handleUpgradeShards runs one step of the shard-by-shard upgrade engine.
+func (cr *ClusterReconciler) handleUpgradeShards(ctx context.Context, config *redisv1.RedkeyConfig) (reconcileSchedule, error) {
+	if config.Status.Substatus.Status == redisv1.SubstatusUpgradeRollingUpdate {
+		// This version always records a step before entering RollingUpdate; without a record the
+		// upgrade was started by an older Robin, which recycles pods after migrating their slots.
+		state, err := kubernetes.GetUpgradeState(ctx, cr.client, cr.clusterName, cr.namespace)
+		if err != nil {
+			return reconcileAfterInterval, err
+		}
+		if state == "" {
+			return cr.handleLegacyUpgrade(config, "RollingUpdate without an upgrade record")
+		}
 	}
 
-	cr.logger.Info("Rolling upgrade: resharding slots from partition to destination",
-		"partition", partition,
-		"destOrdinal", destOrdinal)
+	engine := upgrade.NewEngine(upgrade.Config{
+		Primaries:          int(config.Spec.Primaries),
+		ReplicasPerPrimary: int(config.Spec.ReplicasPerPrimary),
+		Ephemeral:          config.Spec.Ephemeral,
+		Password:           cr.getPassword(ctx, config),
+		ConfigName:         config.Name,
+		ConfigUID:          string(config.UID),
+		Logger:             cr.logger,
+	}, &upgradeEnv{cr: cr, config: config})
 
-	password := cr.getPassword(ctx, config)
-
-	// Heal the topology before resharding: forget the lingering entries of any pod
-	// recreated since the last cycle (Kubernetes may move pods between nodes during the
-	// upgrade, so a replacement returns with a new IP while the old entry lingers, often
-	// still owning slots) and reintegrate the replacement. This runs before every reshard
-	// so the operation always operates on a clean, reachable topology.
-	if changed, healErr := cr.healTopology(ctx, config, true); healErr != nil {
-		cr.logger.Warn("Rolling upgrade: failed to heal topology before reshard, continuing",
-			"partition", partition, "error", healErr)
-	} else if changed {
+	res, err := engine.Step(ctx)
+	switch {
+	case err != nil:
+		cr.logger.Warn("Rolling upgrade: step failed, will retry", "error", err)
+		return reconcileAfterWaitInterval, nil
+	case res.Blocked != "":
+		cr.logger.Error("Rolling upgrade: blocked, the upgrade cannot continue safely", "reason", res.Blocked)
+		return reconcileAfterInterval, nil
+	case res.Done:
+		cr.logger.Info("Rolling upgrade: every shard upgraded, removing the extra pods")
+		cr.updateSubstatus(ctx, config, upgrade.SubstatusRemovingExtraNode)
+		return reconcileImmediately, nil
+	case res.Progress:
 		return reconcileImmediately, nil
 	}
-
-	// Forget any dead (failed) nodes left over from the previous rolling update cycle.
-	// Without this, redis-cli --cluster reshard/fix tries to contact unreachable nodes
-	// (old pod IPs before recycling) and hangs or fails.
-	seedAddr, err := cr.getPodAddr(ctx, int32(destOrdinal))
-	if err == nil {
-		seedClient := redis.NewClient(seedAddr, password)
-		if err := cr.forgetFailedNodes(ctx, seedClient, password, config); err != nil {
-			cr.logger.Warn("Rolling upgrade: failed to forget dead nodes before reshard, continuing",
-				"partition", partition, "error", err)
-		}
-		_ = seedClient.Close()
-	}
-
-	// Before each reshard, ensure the pivot has its replica for HA.
-	// Redis auto-migration can steal the pivot's replica when other nodes become orphaned.
-	if config.Spec.ReplicasPerPrimary > 0 {
-		if err := cr.ensurePivotReplica(ctx, config, password); err != nil {
-			cr.logger.Warn("Rolling upgrade: failed to ensure pivot replica before reshard, will retry",
-				"partition", partition, "error", err)
-			return reconcileAfterWaitInterval, nil
-		}
-	}
-
-	// Get node info for source (victim) and destination
-	sourceAddr, err := cr.getPodAddr(ctx, int32(partition))
-	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("getting source pod address: %w", err)
-	}
-	destAddr, err := cr.getPodAddr(ctx, int32(destOrdinal))
-	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("getting destination pod address: %w", err)
-	}
-
-	sourceClient := redis.NewClient(sourceAddr, password)
-	defer func() { _ = sourceClient.Close() }()
-	destClient := redis.NewClient(destAddr, password)
-	defer func() { _ = destClient.Close() }()
-
-	sourceID, err := sourceClient.ClusterMyID(ctx)
-	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("getting source node ID at partition %d: %w", partition, err)
-	}
-	destID, err := destClient.ClusterMyID(ctx)
-	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("getting destination node ID: %w", err)
-	}
-
-	// Count slots on source
-	sourceSlots, err := sourceClient.CountSlotsForNode(ctx, sourceID)
-	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("counting source slots: %w", err)
-	}
-
-	if sourceSlots == 0 {
-		cr.logger.Info("Rolling upgrade: source already has 0 slots, proceeding to rolling update",
-			"partition", partition)
-		cr.updateSubstatus(ctx, config, redisv1.SubstatusUpgradeRollingUpdate)
-		return reconcileImmediately, nil
-	}
-
-	cr.logger.Info("Rolling upgrade: migrating slots",
-		"partition", partition,
-		"sourceID", sourceID,
-		"destID", destID,
-		"slots", sourceSlots)
-
-	// Run cluster fix to resolve any open/stuck slots from a previous partial reshard.
-	// This is more comprehensive than manually stabilizing individual slots.
-	if _, err := sourceClient.ClusterFix(ctx); err != nil {
-		cr.logger.Warn("Rolling upgrade: cluster fix before reshard failed, continuing",
-			"partition", partition, "error", err)
-	}
-
-	// Execute reshard: move ALL slots from source to destination
-	result, err := sourceClient.ClusterReshard(ctx, sourceID, destID, sourceSlots)
-	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("resharding from partition %d to destination: %w", partition, err)
-	}
-
-	cr.logger.Info("Rolling upgrade: reshard completed",
-		"partition", partition,
-		"output", truncateOutput(result.Output, 200))
-
-	// Verify source has 0 slots now
-	remainingSlots, err := sourceClient.CountSlotsForNode(ctx, sourceID)
-	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("verifying source empty after reshard: %w", err)
-	}
-	if remainingSlots > 0 {
-		cr.logger.Warn("Rolling upgrade: source still has slots after reshard, retrying",
-			"partition", partition, "remaining", remainingSlots)
-		return reconcileAfterWaitInterval, nil
-	}
-
-	// If replicas exist, detach replicas of the source before recycling
-	if config.Spec.ReplicasPerPrimary > 0 {
-		if err := cr.forgetReplicasOfNode(ctx, sourceID, password, config); err != nil {
-			cr.logger.Warn("Rolling upgrade: failed to forget replicas of source, will retry",
-				"partition", partition, "error", err)
-			return reconcileAfterWaitInterval, nil
-		}
-	}
-
-	cr.logger.Info("Rolling upgrade: slots migrated successfully, proceeding to rolling update",
-		"partition", partition)
-	cr.updateSubstatus(ctx, config, redisv1.SubstatusUpgradeRollingUpdate)
-	return reconcileImmediately, nil
-}
-
-// handleUpgradeRollingUpdate recycles ONLY the drained primary and its replica(s).
-// Uses OnDelete strategy with manual pod deletion instead of the partition mechanism,
-// ensuring that replicas of active (non-drained) primaries are never restarted.
-// This preserves HA throughout the entire upgrade process as described in section 6.2:
-// "Solo se reciclan los pares que ya están vacíos."
-func (cr *ClusterReconciler) handleUpgradeRollingUpdate(ctx context.Context, config *redisv1.RedkeyConfig) (reconcileSchedule, error) {
-	partition := config.Status.Substatus.UpgradingPartition
-	podName := fmt.Sprintf("%s-%d", cr.clusterName, partition)
-
-	// Heal membership before touching this partition: reintegrate any OTHER pod recreated by
-	// a concurrent disruption (forget its lingering entry, meet the replacement) so the
-	// recycle and the cluster check below run on a clean topology. This does not interfere
-	// with the intentional recycle of the partition pod: on the entry that deletes it the
-	// pod is still live (its IP is a live pod, so it is never forgotten here), and its
-	// identity is managed explicitly by the flush/reset + meet steps that follow.
-	if changed, healErr := cr.healTopology(ctx, config, true); healErr != nil {
-		cr.logger.Warn("Rolling upgrade: failed to heal topology before recycling, continuing",
-			"partition", partition, "error", healErr)
-	} else if changed {
-		return reconcileImmediately, nil
-	}
-
-	// Determine whether this pod still runs an OUTDATED pod template by comparing its native
-	// controller-revision-hash label against the StatefulSet's UpdateRevision. This detects
-	// ANY pod-template change (image, resources, labels, annotations, redis.conf checksum),
-	// not just image changes, and is robust to label/annotation ordering — unlike comparing
-	// a single field or an ad-hoc checksum.
-	desiredRevision, revErr := kubernetes.GetStatefulSetUpdateRevision(ctx, cr.client, cr.clusterName, cr.namespace)
-	if revErr != nil {
-		return reconcileAfterInterval, fmt.Errorf("getting StatefulSet update revision: %w", revErr)
-	}
-	if desiredRevision == "" {
-		// The StatefulSet controller has not yet computed the update revision for the new
-		// template. Wait rather than risk a false "already up to date" decision that would
-		// skip recycling the pod.
-		cr.logger.Info("Rolling upgrade: StatefulSet update revision not yet available, waiting",
-			"partition", partition)
-		return reconcileAfterWaitInterval, nil
-	}
-
-	// Decide whether the pod still needs recycling by inspecting its current revision.
-	//
-	// CRITICAL: the pod must be deleted at most ONCE per partition. This handler returns
-	// reconcileAfterWaitInterval while waiting for the pod to be recreated and ready, so it
-	// re-enters on every retry. Deleting unconditionally on each entry would repeatedly
-	// destroy the freshly-recreated pod, preventing it from ever stabilizing — and if the
-	// pod had already been met and received migrated slots, the re-deletion orphans those
-	// slots under a now-dead node ID, permanently deadlocking the upgrade (redis-cli reshard
-	// refuses to run while an unreachable master still owns slots).
-	actualRevision, revErr := kubernetes.GetPodControllerRevisionHash(ctx, cr.client, cr.clusterName, cr.namespace, int32(partition))
-	if revErr != nil {
-		// Pod is most likely mid-recreation (not yet present). Wait for it to come back
-		// rather than treating this as a fatal error or re-issuing a delete.
-		cr.logger.Info("Rolling upgrade: pod not available yet, waiting for recreation",
-			"partition", partition, "error", revErr)
-		return reconcileAfterWaitInterval, nil
-	}
-
-	if actualRevision != desiredRevision {
-		// For PERSISTENT clusters, clear and persist the drained node's dataset before
-		// recycling. The drained primary already has 0 slots (migrated away during
-		// resharding), but its on-disk RDB still holds the pre-reshard keyspace. Without
-		// flushing + persisting, the restarted pod would reload that stale snapshot and
-		// resurrect keys for slots it no longer owns. Ephemeral clusters have no RDB to
-		// reload, so this is skipped for them.
-		if !config.Spec.Ephemeral {
-			password := cr.getPassword(ctx, config)
-			drainedAddr, addrErr := cr.getPodAddr(ctx, int32(partition))
-			if addrErr != nil {
-				return reconcileAfterInterval, fmt.Errorf("getting drained primary address for flush: %w", addrErr)
-			}
-			if err := cr.flushAndPersistNode(ctx, drainedAddr, password); err != nil {
-				cr.logger.Warn("Rolling upgrade: failed to flush/persist drained primary before recycle, will retry",
-					"partition", partition, "error", err)
-				return reconcileAfterWaitInterval, nil
-			}
-		}
-
-		// Pod still runs an OUTDATED template: delete it once so the OnDelete strategy
-		// recreates it with the current template (new configuration).
-		cr.logger.Info("Rolling upgrade: deleting drained primary pod for recycling",
-			"partition", partition, "pod", podName,
-			"actualRevision", actualRevision, "desiredRevision", desiredRevision)
-		if err := kubernetes.DeletePod(ctx, cr.client, podName, cr.namespace); err != nil {
-			return reconcileAfterInterval, fmt.Errorf("deleting pod %s: %w", podName, err)
-		}
-		cr.logger.Info("Rolling upgrade: waiting for pod to be recreated with new template",
-			"partition", partition)
-		return reconcileAfterWaitInterval, nil
-	}
-
-	// Pod already runs the new template. Ensure it is Ready before meeting it back.
-	ready, err := kubernetes.IsPodOrdinalReady(ctx, cr.client, cr.clusterName, cr.namespace, int32(partition))
-	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("checking pod %d readiness: %w", partition, err)
-	}
-	if !ready {
-		cr.logger.Info("Rolling upgrade: waiting for recycled pod to be ready",
-			"partition", partition)
-		return reconcileAfterWaitInterval, nil
-	}
-
-	// Pod is ready with new image. Meet the recycled node back into the cluster.
-	password := cr.getPassword(ctx, config)
-	recycledAddr, err := cr.getPodAddr(ctx, int32(partition))
-	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("getting recycled pod address: %w", err)
-	}
-	recycledNode := redis.NewNode(fmt.Sprintf("%s-%d", cr.clusterName, partition), recycledAddr, password)
-	defer func() { _ = recycledNode.Close() }()
-
-	clusterCfg := cr.runtimeConfig.ClusterConfig()
-	if err := recycledNode.Init(ctx, clusterCfg.ConnectionMaxRetries, time.Duration(clusterCfg.ConnectionBackOffSeconds)*time.Second); err != nil {
-		cr.logger.Info("Rolling upgrade: recycled pod not yet initialized, retrying",
-			"partition", partition, "error", err)
-		return reconcileAfterWaitInterval, nil
-	}
-
-	// Get another node to help meet — use the extra primary which is always up
-	seedOrdinal := config.Spec.Primaries + config.Spec.Primaries*config.Spec.ReplicasPerPrimary
-	seedAddr, err := cr.getPodAddr(ctx, seedOrdinal)
-	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("getting seed pod address: %w", err)
-	}
-	seedClient := redis.NewClient(seedAddr, password)
-	defer func() { _ = seedClient.Close() }()
-
-	// Meet the recycled node
-	if err := seedClient.ClusterMeet(ctx, recycledNode.IP, redis.DefaultPort); err != nil {
-		return reconcileAfterInterval, fmt.Errorf("meeting recycled node %d: %w", partition, err)
-	}
-
-	cr.logger.Info("Rolling upgrade: pod recycled and met into cluster",
-		"partition", partition,
-		"newNodeID", recycledNode.ID)
-
-	// Forget any dead (failed) nodes left over from previous recycles.
-	// Without this, redis-cli reshard would try to send SETSLOT to unreachable nodes,
-	// making each slot migration extremely slow.
-	if err := cr.forgetFailedNodes(ctx, seedClient, password, config); err != nil {
-		cr.logger.Warn("Rolling upgrade: failed to forget dead nodes, continuing",
-			"partition", partition, "error", err)
-	}
-
-	// If replicas: recycle ONLY the replica pods of this specific drained primary.
-	// Other replicas (for primaries that still hold slots) are left untouched.
-	if config.Spec.ReplicasPerPrimary > 0 {
-		if err := cr.recycleReplicasForPrimary(ctx, config, partition, password); err != nil {
-			cr.logger.Warn("Rolling upgrade: failed to recycle replicas, will retry",
-				"partition", partition, "error", err)
-			return reconcileAfterWaitInterval, nil
-		}
-
-		// Ensure the pivot (extra primary) still has its replica — it may have been
-		// disrupted by Redis auto-migration or gossip delays during pod recreation.
-		if err := cr.ensurePivotReplica(ctx, config, password); err != nil {
-			cr.logger.Warn("Rolling upgrade: failed to ensure pivot replica, will retry",
-				"partition", partition, "error", err)
-			return reconcileAfterWaitInterval, nil
-		}
-	}
-
-	// Validate cluster health before advancing to the next partition. redis-cli
-	// --cluster check verifies slot coverage, topology agreement (gossip convergence)
-	// and the absence of open/stuck slots. Advancing while the cluster is inconsistent
-	// could leave slots orphaned and deadlock the upgrade, so we retry instead.
-	checkResult, checkErr := seedClient.ClusterCheck(ctx)
-	if checkErr != nil {
-		cr.logger.Warn("Rolling upgrade: cluster check failed before advancing, will retry",
-			"partition", partition, "error", checkErr)
-		return reconcileAfterWaitInterval, nil
-	}
-	if checkResult.CommandCodeOutput != 0 || len(checkResult.Errors) > 0 {
-		cr.logger.Warn("Rolling upgrade: cluster not healthy yet, delaying advance",
-			"partition", partition,
-			"exitCode", checkResult.CommandCodeOutput,
-			"errors", checkResult.Errors)
-		return reconcileAfterWaitInterval, nil
-	}
-
-	// Advance to next partition or proceed to ending
-	if partition > 0 {
-		nextPartition := partition - 1
-		cr.logger.Info("Rolling upgrade: advancing to next partition",
-			"currentPartition", partition,
-			"nextPartition", nextPartition)
-		config.Status.Substatus.UpgradingPartition = nextPartition
-		cr.updateSubstatus(ctx, config, redisv1.SubstatusUpgradeResharding)
-		return reconcileAfterWaitInterval, nil
-	}
-
-	// partition == 0: all original nodes have been upgraded, move to ending
-	cr.logger.Info("Rolling upgrade: all partitions upgraded, proceeding to ending phase")
-	cr.updateSubstatus(ctx, config, redisv1.SubstatusUpgradeEnding)
+	cr.logger.Info("Rolling upgrade: waiting", "reason", res.Wait)
 	return reconcileAfterWaitInterval, nil
 }
 
-// handleUpgradeEnding migrates slots from the extra node (which holds the first batch
-// of slots from the very first iteration) back to node 0 (which was just recycled and
-// is empty). Then forgets the extra node and proceeds to scale down.
-func (cr *ClusterReconciler) handleUpgradeEnding(ctx context.Context, config *redisv1.RedkeyConfig) (reconcileSchedule, error) {
-	// The extra primary sits right after all original pods (primaries + replicas)
-	extraOrdinal := config.Spec.Primaries + config.Spec.Primaries*config.Spec.ReplicasPerPrimary
+// upgradeEnv is the Kubernetes environment of the upgrade engine.
+type upgradeEnv struct {
+	cr     *ClusterReconciler
+	config *redisv1.RedkeyConfig
+}
 
-	password := cr.getPassword(ctx, config)
+func (e *upgradeEnv) total() int {
+	return int(e.config.Spec.Primaries*(1+e.config.Spec.ReplicasPerPrimary) + upgradeExtraNodes(e.config))
+}
 
-	// Heal the topology before the final reshard: forget the lingering entries of any pod
-	// recreated during the last recycle cycle and reintegrate its replacement, so the
-	// slot move from the extra node runs on a clean, reachable topology.
-	if changed, healErr := cr.healTopology(ctx, config, true); healErr != nil {
-		cr.logger.Warn("Rolling upgrade ending: failed to heal topology before reshard, continuing", "error", healErr)
-	} else if changed {
-		return reconcileImmediately, nil
-	}
-
-	// Get extra node info
-	extraAddr, err := cr.getPodAddr(ctx, extraOrdinal)
+func (e *upgradeEnv) Pods(ctx context.Context) ([]upgrade.PodInput, error) {
+	cr := e.cr
+	revision, observed, err := kubernetes.GetStatefulSetUpdateRevisionObserved(ctx, cr.client, cr.clusterName, cr.namespace)
 	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("getting extra pod address: %w", err)
+		return nil, err
 	}
-	extraClient := redis.NewClient(extraAddr, password)
-	defer func() { _ = extraClient.Close() }()
-
-	extraID, err := extraClient.ClusterMyID(ctx)
+	if !observed || revision == "" {
+		return nil, fmt.Errorf("StatefulSet update revision not observed yet")
+	}
+	pods, err := kubernetes.ListRedisPods(ctx, cr.client, cr.clusterName, cr.namespace)
 	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("getting extra node ID: %w", err)
+		return nil, err
 	}
-
-	// Count slots on extra node
-	extraSlots, err := extraClient.CountSlotsForNode(ctx, extraID)
-	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("counting extra node slots: %w", err)
-	}
-
-	if extraSlots == 0 {
-		// All slots already moved — forget the extra node and proceed
-		cr.logger.Info("Rolling upgrade ending: extra has 0 slots, forgetting from cluster", "extraID", extraID)
-		allMembers := int(config.Spec.Primaries + config.Spec.Primaries*config.Spec.ReplicasPerPrimary)
-		if err := cr.forgetNodeFromAll(ctx, extraID, password, allMembers); err != nil {
-			return reconcileAfterInterval, fmt.Errorf("forgetting extra node: %w", err)
+	out := make([]upgrade.PodInput, 0, e.total())
+	for o := range e.total() {
+		st, ok := pods[o]
+		in := upgrade.PodInput{Ordinal: o, Exists: ok}
+		if ok {
+			in.Ready, in.Terminating, in.OOMKilled, in.Addr = st.Ready, st.Terminating, st.OOMKilled, st.Addr
+			in.Current = st.Revision == revision
 		}
-
-		// If replicas: also forget extra replicas
-		if config.Spec.ReplicasPerPrimary > 0 {
-			if err := cr.forgetExtraReplicas(ctx, config, password); err != nil {
-				cr.logger.Warn("Rolling upgrade ending: failed to forget extra replicas", "error", err)
-				return reconcileAfterWaitInterval, nil
-			}
-		}
-
-		cr.resetExtraNodesForRetention(ctx, config, password)
-		cr.updateSubstatus(ctx, config, redisv1.SubstatusUpgradeScalingDown)
-		return reconcileImmediately, nil
+		out = append(out, in)
 	}
+	return out, nil
+}
 
-	// Move all slots from extra to node 0 (which was just recycled and is empty).
-	// With the pivot algorithm, the extra only holds ~1/N of total slots.
-	destAddr, err := cr.getPodAddr(ctx, 0)
+func (e *upgradeEnv) DeletePod(ctx context.Context, ordinal int) error {
+	return kubernetes.DeletePod(ctx, e.cr.client, fmt.Sprintf("%s-%d", e.cr.clusterName, ordinal), e.cr.namespace)
+}
+
+func (e *upgradeEnv) HealMembership(ctx context.Context) (bool, error) {
+	return e.cr.healTopology(ctx, e.config, true)
+}
+
+func (e *upgradeEnv) LoadRecord(ctx context.Context) (*upgrade.Record, error) {
+	state, err := kubernetes.GetUpgradeState(ctx, e.cr.client, e.cr.clusterName, e.cr.namespace)
+	if err != nil || state == "" {
+		return nil, err
+	}
+	return upgrade.DecodeRecord(state)
+}
+
+func (e *upgradeEnv) SaveRecord(ctx context.Context, rec *upgrade.Record) error {
+	owner, err := e.cr.getOwner(ctx)
 	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("getting pod 0 address: %w", err)
+		return fmt.Errorf("getting owner for the upgrade record: %w", err)
 	}
-	destClient := redis.NewClient(destAddr, password)
-	destID, err := destClient.ClusterMyID(ctx)
-	_ = destClient.Close()
+	state, err := rec.Encode()
 	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("getting node 0 ID: %w", err)
+		return err
 	}
+	return kubernetes.SaveUpgradeState(ctx, e.cr.client, e.cr.clusterName, e.cr.namespace, owner, state)
+}
 
-	cr.logger.Info("Rolling upgrade ending: moving slots from extra to node 0",
-		"extraID", extraID, "destID", destID, "slots", extraSlots)
+func (e *upgradeEnv) DeleteRecord(ctx context.Context) error {
+	return kubernetes.DeleteUpgradeState(ctx, e.cr.client, e.cr.clusterName, e.cr.namespace)
+}
 
-	// Forget any dead (failed) nodes before resharding. The last recycled partition's
-	// replicas (recycled after the previous forgetFailedNodes pass) leave stale FAIL
-	// entries in the topology. Without this cleanup, redis-cli --cluster reshard tries
-	// to send SETSLOT to those unreachable nodes on every slot migration, making the
-	// reshard of all slots extremely slow and stalling the upgrade.
-	if err := cr.forgetFailedNodes(ctx, extraClient, password, config); err != nil {
-		cr.logger.Warn("Rolling upgrade ending: failed to forget dead nodes, continuing", "error", err)
+func (e *upgradeEnv) SetStatus(ctx context.Context, substatus string, partition int) {
+	sub := &e.config.Status.Substatus
+	if sub.Status == substatus && sub.UpgradingPartition == partition {
+		return
 	}
-
-	// Run cluster fix to resolve any open/stuck slots before reshard
-	if _, err := extraClient.ClusterFix(ctx); err != nil {
-		cr.logger.Warn("Rolling upgrade ending: cluster fix failed, continuing", "error", err)
+	sub.Status, sub.UpgradingPartition = substatus, partition
+	if err := e.cr.client.Status().Update(ctx, e.config); err != nil {
+		e.cr.logger.Warn("Failed to update upgrade substatus (non-critical)", "substatus", substatus, "error", err)
 	}
-
-	result, err := extraClient.ClusterReshard(ctx, extraID, destID, extraSlots)
-	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("resharding from extra to node 0: %w", err)
-	}
-	cr.logger.Info("Rolling upgrade ending: reshard to node 0 completed",
-		"output", truncateOutput(result.Output, 200))
-
-	// Verify extra has 0 slots now
-	remaining, err := extraClient.CountSlotsForNode(ctx, extraID)
-	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("verifying extra empty: %w", err)
-	}
-	if remaining > 0 {
-		cr.logger.Warn("Rolling upgrade ending: extra still has slots, retrying", "remaining", remaining)
-		return reconcileAfterWaitInterval, nil
-	}
-
-	// Forget extra from cluster
-	cr.logger.Info("Rolling upgrade ending: forgetting extra node", "extraID", extraID)
-	allMembers := int(config.Spec.Primaries + config.Spec.Primaries*config.Spec.ReplicasPerPrimary)
-	if err := cr.forgetNodeFromAll(ctx, extraID, password, allMembers); err != nil {
-		return reconcileAfterInterval, fmt.Errorf("forgetting extra node: %w", err)
-	}
-
-	// If replicas: also forget extra replicas
-	if config.Spec.ReplicasPerPrimary > 0 {
-		if err := cr.forgetExtraReplicas(ctx, config, password); err != nil {
-			cr.logger.Warn("Rolling upgrade ending: failed to forget extra replicas", "error", err)
-			return reconcileAfterWaitInterval, nil
-		}
-	}
-
-	// The drained extra was demoted by Redis to a replica of node 0 and its replicas still hold
-	// their old identity: leave every extra pod pristine so the PVCs retained after the scale-down
-	// (deletePVC=false) do not resurrect that state in the next upgrade.
-	cr.resetExtraNodesForRetention(ctx, config, password)
-	cr.updateSubstatus(ctx, config, redisv1.SubstatusUpgradeScalingDown)
-	return reconcileImmediately, nil
 }
 
 // handleUpgradeScalingDown scales the StatefulSet back to the original size, restores
 // the RollingUpdate strategy, runs a health check, and transitions to Ready.
 func (cr *ClusterReconciler) handleUpgradeScalingDown(ctx context.Context, config *redisv1.RedkeyConfig) (reconcileSchedule, error) {
 	originalTotal := config.Spec.Primaries + (config.Spec.Primaries * config.Spec.ReplicasPerPrimary)
+	password := cr.getPassword(ctx, config)
+
+	// The extra pods are only removed once they serve no slots. The step record guarantees it;
+	// re-check right before the scale-down, which is the one step that cannot be undone.
+	if owner, err := cr.extraPodOwningSlots(ctx, config, password); err != nil {
+		cr.logger.Warn("Rolling upgrade: cannot inspect the extra pods before scaling down, will retry", "error", err)
+		return reconcileAfterWaitInterval, nil
+	} else if owner >= 0 {
+		cr.logger.Error("Rolling upgrade: extra pod still serves slots, refusing to scale down", "ordinal", owner)
+		return reconcileAfterInterval, nil
+	}
 
 	cr.logger.Info("Rolling upgrade: scaling down to original size", "targetTotal", originalTotal)
+
+	// Leave the extra pods pristine before they go, so the PVCs a persistent cluster retains
+	// (deletePVC=false) hold no stale identity or keys for the next upgrade. Only before the scale
+	// down: once it is issued the extra pods may already be terminating.
+	if replicas, err := kubernetes.GetStatefulSetReplicas(ctx, cr.client, cr.clusterName, cr.namespace); err != nil {
+		return reconcileAfterInterval, fmt.Errorf("getting StatefulSet replicas before scale down: %w", err)
+	} else if replicas > originalTotal {
+		cr.resetExtraNodesForRetention(ctx, config, password)
+	}
 
 	// Restore RollingUpdate strategy with partition=0 (all pods now have the new image,
 	// so no automatic recreation will occur). This returns the StatefulSet to its normal
@@ -911,12 +576,10 @@ func (cr *ClusterReconciler) handleUpgradeScalingDown(ctx context.Context, confi
 		return reconcileAfterInterval, fmt.Errorf("restoring RollingUpdate strategy: %w", err)
 	}
 
-	// Scale down
 	if err := kubernetes.ScaleStatefulSet(ctx, cr.client, cr.clusterName, cr.namespace, originalTotal); err != nil {
 		return reconcileAfterInterval, fmt.Errorf("scaling down after upgrade: %w", err)
 	}
 
-	// Wait for correct number of ready pods
 	ready, err := kubernetes.AllPodsReady(ctx, cr.client, cr.clusterName, cr.namespace, originalTotal)
 	if err != nil {
 		return reconcileAfterInterval, fmt.Errorf("checking readiness after upgrade scale down: %w", err)
@@ -925,23 +588,27 @@ func (cr *ClusterReconciler) handleUpgradeScalingDown(ctx context.Context, confi
 		cr.logger.Info("Rolling upgrade: waiting for pods after scale down", "expected", originalTotal)
 		return reconcileAfterWaitInterval, nil
 	}
+	// Wait for the extra pods to be gone, so the membership healing below does not meet them back.
+	pods, err := kubernetes.ListRedisPods(ctx, cr.client, cr.clusterName, cr.namespace)
+	if err != nil {
+		return reconcileAfterInterval, err
+	}
+	for o := range pods {
+		if o >= int(originalTotal) {
+			cr.logger.Info("Rolling upgrade: waiting for the extra pods to terminate", "ordinal", o)
+			return reconcileAfterWaitInterval, nil
+		}
+	}
 
-	// Heal the topology before the health check: a pod killed during this final phase
-	// (e.g. a chaos pod kill) is recreated empty with a new IP/ID while its old entry
-	// lingers in the gossip table, often still owning slots and unreachable. The cluster
-	// check below would then report errors forever and the healing performed later by
-	// ensureReplicaTopology — gated behind that very check — would never run, leaving the
-	// config stuck InProgress. Healing here forgets the ghost, re-covers its orphaned slots
-	// and reintegrates the replacement so the check can pass. meetMissing=true is safe:
-	// this phase runs no empty-masters rebalance.
+	// Heal the topology before the health check: a pod killed during this final phase is recreated
+	// empty with a new IP/ID while its old entry lingers in the gossip table, and the extra pods'
+	// entries must be forgotten. meetMissing=true is safe: this phase moves no slots.
 	if changed, healErr := cr.healTopology(ctx, config, true); healErr != nil {
 		cr.logger.Warn("Rolling upgrade: failed to heal topology before final health check, continuing", "error", healErr)
 	} else if changed {
 		return reconcileImmediately, nil
 	}
 
-	// Run cluster check to verify health
-	password := cr.getPassword(ctx, config)
 	node0Addr, err := cr.getPodAddr(ctx, 0)
 	if err != nil {
 		return reconcileAfterInterval, fmt.Errorf("getting node 0 for cluster check: %w", err)
@@ -960,20 +627,9 @@ func (cr *ClusterReconciler) handleUpgradeScalingDown(ctx context.Context, confi
 		return reconcileAfterWaitInterval, nil
 	}
 
-	// Ensure each primary has exactly its expected replica(s) assigned. Redkey disables
-	// Redis auto-migration (cluster-allow-replica-migration no), but this remains as a
-	// safeguard to repair any replica placement drift introduced during the upgrade.
-	if config.Spec.ReplicasPerPrimary > 0 {
-		if err := cr.rebalanceReplicas(ctx, config, password); err != nil {
-			cr.logger.Warn("Rolling upgrade: replica rebalance failed, will retry", "error", err)
-			return reconcileAfterWaitInterval, nil
-		}
-	}
-
-	// Ensure the primary/replica distribution matches the spec before completing. A pod
-	// recreated during the upgrade can rejoin with the wrong role; remediate and requeue
-	// until the topology is correct so we never mark Ready with the wrong number of
-	// primaries or replicas.
+	// Ensure the primary/replica distribution matches the spec before completing, by role. A pod
+	// recreated during the upgrade can rejoin with the wrong role; remediate and requeue until the
+	// topology is correct so we never mark Ready with the wrong number of primaries or replicas.
 	topologyOK, err := cr.ensureReplicaTopology(ctx, config)
 	if err != nil {
 		cr.logger.Warn("Rolling upgrade: replica topology check failed while finishing, will retry", "error", err)
@@ -984,7 +640,6 @@ func (cr *ClusterReconciler) handleUpgradeScalingDown(ctx context.Context, confi
 		return reconcileAfterWaitInterval, nil
 	}
 
-	// Upgrade complete!
 	cr.logger.Info("Rolling N+1 upgrade completed successfully",
 		"image", config.Spec.Image,
 		"primaries", config.Spec.Primaries)
@@ -997,11 +652,39 @@ func (cr *ClusterReconciler) handleUpgradeScalingDown(ctx context.Context, confi
 	if err := cr.setConfigPhaseApplied(ctx, config); err != nil {
 		return reconcileAfterInterval, err
 	}
+	if err := kubernetes.DeleteUpgradeState(ctx, cr.client, cr.clusterName, cr.namespace); err != nil {
+		// A leftover record belongs to this configuration only and is discarded by the next upgrade.
+		cr.logger.Warn("Rolling upgrade: failed to delete the upgrade record", "error", err)
+	}
 
 	// Populate the data-plane health conditions now so reaching Ready reflects health immediately.
 	cr.refreshHealthConditions(ctx, config, cr.getPassword(ctx, config))
 
 	return reconcileAfterInterval, nil
+}
+
+// extraPodOwningSlots returns the ordinal of a live extra pod that owns slots, or -1.
+func (cr *ClusterReconciler) extraPodOwningSlots(ctx context.Context, config *redisv1.RedkeyConfig, password string) (int, error) {
+	originalTotal := int(config.Spec.Primaries * (1 + config.Spec.ReplicasPerPrimary))
+	pods, err := kubernetes.ListRedisPods(ctx, cr.client, cr.clusterName, cr.namespace)
+	if err != nil {
+		return -1, err
+	}
+	for o, st := range pods {
+		if o < originalTotal || st.Addr == "" || !st.Ready || st.Terminating {
+			continue
+		}
+		c := redis.NewClient(st.Addr, password)
+		self, err := c.GetSelfState(ctx)
+		_ = c.Close()
+		if err != nil {
+			return -1, fmt.Errorf("inspecting extra pod %d: %w", o, err)
+		}
+		if self.Master && self.Slots > 0 {
+			return o, nil
+		}
+	}
+	return -1, nil
 }
 
 // --- Upgrade helper methods ---
@@ -1078,449 +761,6 @@ func (cr *ClusterReconciler) forgetNodeFromAll(ctx context.Context, nodeID, pass
 			}
 		}
 		_ = c.Close()
-	}
-	return nil
-}
-
-// waitReplicaSynced waits until the node at replicaAddr reports master_link_status:up,
-// confirming its replication link to the primary is established. This preserves HA: a
-// replica that has not finished its initial sync cannot safely fail over. It polls a
-// bounded number of times and returns an error if the link never comes up, so callers
-// can retry on the next reconcile cycle rather than proceeding with an unsynced replica.
-func (cr *ClusterReconciler) waitReplicaSynced(ctx context.Context, replicaAddr, password string) error {
-	const maxAttempts = 10
-	c := redis.NewClient(replicaAddr, password)
-	defer func() { _ = c.Close() }()
-	for attempt := range maxAttempts {
-		up, err := c.ReplicaLinkUp(ctx)
-		if err == nil && up {
-			return nil
-		}
-		if attempt < maxAttempts-1 {
-			time.Sleep(1 * time.Second)
-		}
-	}
-	return fmt.Errorf("replica %s did not reach master_link_status:up", replicaAddr)
-}
-
-// flushAndPersistNode clears the dataset and cluster identity of the node at addr and persists
-// that empty state to disk. It is invoked before recycling a drained node in a PERSISTENT cluster
-// so the restarted pod reloads neither a stale dataset with keys for slots already migrated away
-// nor a stale nodes.conf. It must not be used on nodes that still own slots.
-//
-// The node is reset with CLUSTER RESET HARD (see redis.Client.ResetToPristine), which forgets all
-// other nodes, drops every slot, resets the config epoch AND generates a brand-new node ID,
-// rewriting nodes.conf on disk. Without a HARD reset the recycled pod reloads its stale persistent
-// nodes.conf and rejoins under its OLD node ID with an outdated epoch/topology. The live cluster
-// still remembers that ID as the node it just emptied, so the conflicting rejoin is flagged as
-// "fail" by gossip; forgetFailedNodes then evicts it, and the following reshard aims at a
-// destination the cluster no longer knows ("node is not known or not a master"), deadlocking the
-// upgrade. A SOFT reset is not enough because it preserves the node ID and config epoch.
-//
-// A drained primary is often a read-only replica by now: Redis demotes an emptied primary into a
-// replica of the node that absorbed ALL its slots, even with cluster-allow-replica-migration no.
-// Resetting a replica empties its dataset in memory only (not recorded in the AOF), so the dataset
-// is flushed again once the node is a writable master; otherwise, with appendonly enabled, the
-// recycled pod would reload the stale keys from the AOF and claim their slots on startup.
-//
-// With a fresh ID the recycled node behaves like a brand-new member — exactly what ephemeral
-// clusters get for free (they lose nodes.conf on recycle) — so it is cleanly met back and accepted
-// as a reshard target. The reconciler re-reads the node ID after the pod is recycled.
-func (cr *ClusterReconciler) flushAndPersistNode(ctx context.Context, addr, password string) error {
-	c := redis.NewClient(addr, password)
-	defer func() { _ = c.Close() }()
-
-	if _, err := c.ResetToPristine(ctx); err != nil {
-		return fmt.Errorf("resetting node %s before recycle: %w", addr, err)
-	}
-	return nil
-}
-
-// forgetReplicasOfNode forgets all replicas of a given primary node ID from the cluster.
-// This removes the replica nodes from cluster topology so they can be safely recycled.
-func (cr *ClusterReconciler) forgetReplicasOfNode(ctx context.Context, primaryID, password string, config *redisv1.RedkeyConfig) error {
-	// Get cluster topology from any node
-	node0Addr, err := cr.getPodAddr(ctx, 0)
-	if err != nil {
-		return err
-	}
-	c := redis.NewClient(node0Addr, password)
-	defer func() { _ = c.Close() }()
-
-	nodes, err := c.GetClusterNodes(ctx)
-	if err != nil {
-		return fmt.Errorf("getting cluster nodes to find replicas: %w", err)
-	}
-
-	totalPods := int(config.Spec.Primaries+config.Spec.Primaries*config.Spec.ReplicasPerPrimary) + int(upgradeExtraNodes(config))
-
-	for _, node := range nodes {
-		if node.Primary == primaryID && strings.Contains(node.Flags, "slave") {
-			cr.logger.Info("Rolling upgrade: forgetting replica of source node",
-				"replicaID", node.ID, "primaryID", primaryID)
-			if err := cr.forgetNodeFromAll(ctx, node.ID, password, totalPods); err != nil {
-				if !strings.Contains(err.Error(), "Unknown node") {
-					return fmt.Errorf("forgetting replica %s of primary %s: %w", node.ID, primaryID, err)
-				}
-			}
-		}
-	}
-	return nil
-}
-
-// recycleReplicasForPrimary deletes and re-attaches ONLY the replica pods of a specific
-// primary that was just drained and recycled. Unlike the old partition-based approach,
-// this never touches replicas of other primaries that still hold slots, preserving HA.
-func (cr *ClusterReconciler) recycleReplicasForPrimary(ctx context.Context, config *redisv1.RedkeyConfig, primaryOrdinal int, password string) error {
-	primaries := int(config.Spec.Primaries)
-	replicasPerPrimary := int(config.Spec.ReplicasPerPrimary)
-
-	// Get the primary's current ID (it was just recycled and met back)
-	primaryAddr, err := cr.getPodAddr(ctx, int32(primaryOrdinal))
-	if err != nil {
-		return fmt.Errorf("getting primary %d address: %w", primaryOrdinal, err)
-	}
-	primaryClient := redis.NewClient(primaryAddr, password)
-	primaryID, err := primaryClient.ClusterMyID(ctx)
-	if err != nil {
-		_ = primaryClient.Close()
-		return fmt.Errorf("getting primary %d ID: %w", primaryOrdinal, err)
-	}
-
-	// Desired pod-template revision: replicas whose controller-revision-hash differs from
-	// this value still run an outdated template (any config change, not just image) and
-	// must be recycled.
-	desiredRevision, revErr := kubernetes.GetStatefulSetUpdateRevision(ctx, cr.client, cr.clusterName, cr.namespace)
-	if revErr != nil {
-		_ = primaryClient.Close()
-		return fmt.Errorf("getting StatefulSet update revision: %w", revErr)
-	}
-	if desiredRevision == "" {
-		_ = primaryClient.Close()
-		return fmt.Errorf("StatefulSet update revision not yet available")
-	}
-
-	for r := range replicasPerPrimary {
-		replicaOrdinal := int32(primaries + primaryOrdinal*replicasPerPrimary + r)
-		podName := fmt.Sprintf("%s-%d", cr.clusterName, replicaOrdinal)
-
-		// Delete the replica pod at most ONCE: only when it still runs an OUTDATED template.
-		// This handler is re-entered on every retry, so deleting unconditionally would
-		// repeatedly destroy the freshly-recreated replica and prevent it from stabilizing.
-		actualRevision, imgErr := kubernetes.GetPodControllerRevisionHash(ctx, cr.client, cr.clusterName, cr.namespace, replicaOrdinal)
-		if imgErr != nil {
-			// Replica is most likely mid-recreation (not yet present). Signal a retry.
-			_ = primaryClient.Close()
-			return fmt.Errorf("replica pod %d not available yet: %w", replicaOrdinal, imgErr)
-		}
-		if actualRevision != desiredRevision {
-			cr.logger.Info("Rolling upgrade: deleting replica pod for recycling",
-				"replicaOrdinal", replicaOrdinal,
-				"primaryOrdinal", primaryOrdinal,
-				"actualRevision", actualRevision,
-				"desiredRevision", desiredRevision)
-
-			// For PERSISTENT clusters, clear and persist the replica's dataset before
-			// recycling so the restarted pod does not briefly load a stale pre-reshard RDB
-			// before it re-syncs from its primary. Ephemeral clusters have no RDB to reload.
-			if !config.Spec.Ephemeral {
-				replicaAddr, addrErr := cr.getPodAddr(ctx, replicaOrdinal)
-				if addrErr != nil {
-					_ = primaryClient.Close()
-					return fmt.Errorf("getting replica %d address for flush: %w", replicaOrdinal, addrErr)
-				}
-				if err := cr.flushAndPersistNode(ctx, replicaAddr, password); err != nil {
-					_ = primaryClient.Close()
-					return fmt.Errorf("flushing replica %d before recycle: %w", replicaOrdinal, err)
-				}
-			}
-
-			// Delete the replica pod — it will be recreated with the new template
-			// (OnDelete strategy: new pods always use the current template)
-			if err := kubernetes.DeletePod(ctx, cr.client, podName, cr.namespace); err != nil {
-				_ = primaryClient.Close()
-				return fmt.Errorf("deleting replica pod %d: %w", replicaOrdinal, err)
-			}
-			_ = primaryClient.Close()
-			return fmt.Errorf("replica pod %d deleted, waiting for recreation with new template", replicaOrdinal)
-		}
-
-		// Wait for the replica pod to be ready
-		ready, err := kubernetes.IsPodOrdinalReady(ctx, cr.client, cr.clusterName, cr.namespace, replicaOrdinal)
-		if err != nil {
-			_ = primaryClient.Close()
-			return fmt.Errorf("checking replica pod %d readiness: %w", replicaOrdinal, err)
-		}
-		if !ready {
-			_ = primaryClient.Close()
-			return fmt.Errorf("replica pod %d not ready yet", replicaOrdinal)
-		}
-
-		// Meet and replicate
-		replicaAddr, err := cr.getPodAddr(ctx, replicaOrdinal)
-		if err != nil {
-			_ = primaryClient.Close()
-			return fmt.Errorf("getting replica %d address: %w", replicaOrdinal, err)
-		}
-		replicaClient := redis.NewClient(replicaAddr, password)
-
-		// Meet the replica into the cluster
-		if err := primaryClient.ClusterMeet(ctx, strings.Split(replicaAddr, ":")[0], redis.DefaultPort); err != nil {
-			_ = replicaClient.Close()
-			_ = primaryClient.Close()
-			return fmt.Errorf("meeting replica %d: %w", replicaOrdinal, err)
-		}
-
-		// Short wait for gossip propagation
-		time.Sleep(2 * time.Second)
-
-		// Set up replication
-		if err := replicaClient.ClusterReplicate(ctx, primaryID); err != nil {
-			_ = replicaClient.Close()
-			_ = primaryClient.Close()
-			return fmt.Errorf("replicating %d to primary %d: %w", replicaOrdinal, primaryOrdinal, err)
-		}
-		_ = replicaClient.Close()
-
-		// Wait for the replica to finish syncing with its primary before moving on, so the
-		// primary regains real HA coverage before the upgrade advances to the next partition.
-		if err := cr.waitReplicaSynced(ctx, replicaAddr, password); err != nil {
-			_ = primaryClient.Close()
-			return fmt.Errorf("waiting for replica %d to sync with primary %d: %w", replicaOrdinal, primaryOrdinal, err)
-		}
-
-		cr.logger.Info("Rolling upgrade: replica recycled and attached",
-			"replicaOrdinal", replicaOrdinal,
-			"primaryOrdinal", primaryOrdinal)
-	}
-	_ = primaryClient.Close()
-	return nil
-}
-
-// ensurePivotReplica verifies that the extra primary (pivot) has its expected replica
-// attached. If the replica was lost (due to Redis auto-migration, timing issues, or pod
-// recreation), it re-meets and re-attaches it.
-func (cr *ClusterReconciler) ensurePivotReplica(ctx context.Context, config *redisv1.RedkeyConfig, password string) error {
-	primaries := int(config.Spec.Primaries)
-	replicasPerPrimary := int(config.Spec.ReplicasPerPrimary)
-
-	// Extra primary is at ordinal: primaries + primaries*replicasPerPrimary
-	extraPrimaryOrdinal := int32(primaries + primaries*replicasPerPrimary)
-	extraPrimaryAddr, err := cr.getPodAddr(ctx, extraPrimaryOrdinal)
-	if err != nil {
-		return fmt.Errorf("getting extra primary address: %w", err)
-	}
-	extraPrimaryClient := redis.NewClient(extraPrimaryAddr, password)
-	defer func() { _ = extraPrimaryClient.Close() }()
-
-	extraPrimaryID, err := extraPrimaryClient.ClusterMyID(ctx)
-	if err != nil {
-		return fmt.Errorf("getting extra primary ID: %w", err)
-	}
-
-	// Check if the extra primary already has its replica(s) attached
-	nodes, err := extraPrimaryClient.GetClusterNodes(ctx)
-	if err != nil {
-		return fmt.Errorf("getting cluster nodes from pivot: %w", err)
-	}
-
-	existingReplicas := 0
-	for _, node := range nodes {
-		if node.Primary == extraPrimaryID && strings.Contains(node.Flags, "slave") &&
-			!strings.Contains(node.Flags, "fail") {
-			existingReplicas++
-		}
-	}
-
-	if existingReplicas >= replicasPerPrimary {
-		return nil // Pivot already has enough replicas
-	}
-
-	cr.logger.Info("Rolling upgrade: pivot missing replica(s), re-attaching",
-		"existingReplicas", existingReplicas,
-		"expected", replicasPerPrimary)
-
-	// Re-attach each extra replica
-	for r := range replicasPerPrimary {
-		extraReplicaOrdinal := extraPrimaryOrdinal + 1 + int32(r)
-
-		// Verify the extra replica pod is ready
-		ready, err := kubernetes.IsPodOrdinalReady(ctx, cr.client, cr.clusterName, cr.namespace, extraReplicaOrdinal)
-		if err != nil {
-			return fmt.Errorf("checking extra replica pod %d readiness: %w", extraReplicaOrdinal, err)
-		}
-		if !ready {
-			return fmt.Errorf("extra replica pod %d not ready", extraReplicaOrdinal)
-		}
-
-		extraReplicaAddr, err := cr.getPodAddr(ctx, extraReplicaOrdinal)
-		if err != nil {
-			return fmt.Errorf("getting extra replica %d address: %w", extraReplicaOrdinal, err)
-		}
-
-		// Meet the replica (idempotent if already known)
-		if err := extraPrimaryClient.ClusterMeet(ctx, strings.Split(extraReplicaAddr, ":")[0], redis.DefaultPort); err != nil {
-			return fmt.Errorf("meeting extra replica %d: %w", extraReplicaOrdinal, err)
-		}
-
-		time.Sleep(2 * time.Second)
-
-		// Force replication to the pivot.
-		// Close the client immediately after use (no defer inside loops) to avoid
-		// accumulating open Redis connections until the function returns.
-		extraReplicaClient := redis.NewClient(extraReplicaAddr, password)
-
-		if err := extraReplicaClient.ClusterReplicate(ctx, extraPrimaryID); err != nil {
-			_ = extraReplicaClient.Close()
-			return fmt.Errorf("replicating extra replica %d to pivot: %w", extraReplicaOrdinal, err)
-		}
-		_ = extraReplicaClient.Close()
-
-		// Wait for the replica's link to the pivot to come up before proceeding, so the
-		// pivot keeps real HA coverage during the next reshard instead of an unsynced replica.
-		if err := cr.waitReplicaSynced(ctx, extraReplicaAddr, password); err != nil {
-			return fmt.Errorf("waiting for pivot replica %d to sync: %w", extraReplicaOrdinal, err)
-		}
-
-		cr.logger.Info("Rolling upgrade: pivot replica re-attached",
-			"extraReplicaOrdinal", extraReplicaOrdinal,
-			"pivotOrdinal", extraPrimaryOrdinal)
-	}
-	return nil
-}
-
-// rebalanceReplicas ensures each original primary has exactly its expected replica(s).
-// After the upgrade, Redis auto-migration may have redistributed replicas incorrectly.
-// This function forces the correct assignment based on the known ordinal layout:
-// primary P → replica at ordinal (primaries + P*replicasPerPrimary + R).
-func (cr *ClusterReconciler) rebalanceReplicas(ctx context.Context, config *redisv1.RedkeyConfig, password string) error {
-	primaries := int(config.Spec.Primaries)
-	replicasPerPrimary := int(config.Spec.ReplicasPerPrimary)
-
-	for p := range primaries {
-		primaryAddr, err := cr.getPodAddr(ctx, int32(p))
-		if err != nil {
-			return fmt.Errorf("getting primary %d address for rebalance: %w", p, err)
-		}
-		primaryClient := redis.NewClient(primaryAddr, password)
-
-		primaryID, err := primaryClient.ClusterMyID(ctx)
-		if err != nil {
-			_ = primaryClient.Close()
-			return fmt.Errorf("getting primary %d ID for rebalance: %w", p, err)
-		}
-
-		for r := range replicasPerPrimary {
-			replicaOrdinal := int32(primaries + p*replicasPerPrimary + r)
-			replicaAddr, err := cr.getPodAddr(ctx, replicaOrdinal)
-			if err != nil {
-				_ = primaryClient.Close()
-				return fmt.Errorf("getting replica %d address for rebalance: %w", replicaOrdinal, err)
-			}
-			replicaClient := redis.NewClient(replicaAddr, password)
-
-			// Meet (idempotent) and replicate
-			if err := primaryClient.ClusterMeet(ctx, strings.Split(replicaAddr, ":")[0], redis.DefaultPort); err != nil {
-				_ = replicaClient.Close()
-				_ = primaryClient.Close()
-				return fmt.Errorf("meeting replica %d during rebalance: %w", replicaOrdinal, err)
-			}
-
-			time.Sleep(2 * time.Second)
-
-			if err := replicaClient.ClusterReplicate(ctx, primaryID); err != nil {
-				_ = replicaClient.Close()
-				_ = primaryClient.Close()
-				return fmt.Errorf("replicating %d to primary %d during rebalance: %w", replicaOrdinal, p, err)
-			}
-
-			cr.logger.Info("Rolling upgrade: replica rebalanced",
-				"replicaOrdinal", replicaOrdinal,
-				"primaryOrdinal", p)
-			_ = replicaClient.Close()
-		}
-		_ = primaryClient.Close()
-	}
-	return nil
-}
-
-// forgetExtraReplicas forgets extra replica nodes that were part of the upgrade scale-up.
-func (cr *ClusterReconciler) forgetExtraReplicas(ctx context.Context, config *redisv1.RedkeyConfig, password string) error {
-	extraPrimaryOrdinal := config.Spec.Primaries + config.Spec.Primaries*config.Spec.ReplicasPerPrimary
-	allMembers := int(config.Spec.Primaries + config.Spec.Primaries*config.Spec.ReplicasPerPrimary)
-
-	// Get the extra primary's ID
-	extraAddr, err := cr.getPodAddr(ctx, extraPrimaryOrdinal)
-	if err != nil {
-		return err
-	}
-	extraClient := redis.NewClient(extraAddr, password)
-	defer func() { _ = extraClient.Close() }()
-
-	extraID, err := extraClient.ClusterMyID(ctx)
-	if err != nil {
-		return err
-	}
-
-	// Find and forget replicas of the extra primary
-	node0Addr, err := cr.getPodAddr(ctx, 0)
-	if err != nil {
-		return err
-	}
-	node0Client := redis.NewClient(node0Addr, password)
-	defer func() { _ = node0Client.Close() }()
-
-	clusterNodes, err := node0Client.GetClusterNodes(ctx)
-	if err != nil {
-		return err
-	}
-
-	for _, node := range clusterNodes {
-		if node.Primary == extraID && strings.Contains(node.Flags, "slave") {
-			cr.logger.Info("Rolling upgrade ending: forgetting extra replica", "replicaID", node.ID)
-			if err := cr.forgetNodeFromAll(ctx, node.ID, password, allMembers); err != nil {
-				return fmt.Errorf("forgetting extra replica %s: %w", node.ID, err)
-			}
-		}
-	}
-	return nil
-}
-
-// forgetFailedNodes finds any nodes in FAIL state (dead nodes from previous recycles)
-// and removes them from all cluster members. This is critical for performance: without
-// this cleanup, redis-cli --cluster reshard attempts to send SETSLOT to unreachable
-// nodes on every slot migration, making each reshard extremely slow.
-func (cr *ClusterReconciler) forgetFailedNodes(ctx context.Context, seedClient *redis.Client, password string, config *redisv1.RedkeyConfig) error {
-	nodes, err := seedClient.GetClusterNodes(ctx)
-	if err != nil {
-		return fmt.Errorf("getting cluster nodes to find failed entries: %w", err)
-	}
-
-	// Total alive pods: primaries + replicas + extra(s)
-	totalPods := int(config.Spec.Primaries+config.Spec.Primaries*config.Spec.ReplicasPerPrimary) + int(upgradeExtraNodes(config))
-
-	for _, node := range nodes {
-		if !isConfirmedFail(node.Flags) {
-			continue
-		}
-		// Skip "myself" (should never be "myself,fail" but just in case)
-		if strings.Contains(node.Flags, "myself") {
-			continue
-		}
-		// NEVER forget a node that still owns slots — doing so would leave those
-		// slots unassigned and corrupt the cluster topology.
-		if redis.OwnsSlots(node.Slots) {
-			cr.logger.Info("Rolling upgrade: skipping forget of failed node that still owns slots",
-				"nodeID", node.ID, "flags", node.Flags, "addr", node.Addr, "slots", node.Slots)
-			continue
-		}
-		cr.logger.Info("Rolling upgrade: forgetting dead node",
-			"deadNodeID", node.ID, "flags", node.Flags, "addr", node.Addr)
-		if err := cr.forgetNodeFromAll(ctx, node.ID, password, totalPods); err != nil {
-			// Non-fatal: log and continue with other dead nodes
-			cr.logger.Warn("Rolling upgrade: could not forget dead node from all members",
-				"deadNodeID", node.ID, "error", err)
-		}
 	}
 	return nil
 }

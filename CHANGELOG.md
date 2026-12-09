@@ -14,7 +14,11 @@ Format is based on [Keep a Changelog](http://keepachangelog.com/).
 ### Added
 - `redkey_node_slots_count` gauge with the number of hash slots owned by each node, excluding migration/import markers (#88).
 ### Fixed
+- Rolling N+1 upgrades no longer lose data when the primaries are not on ordinals `0..P-1`, as happens after a failover or after scaling up primaries with replicas. The upgrade inferred roles from StatefulSet ordinals, so it skipped the shard's migration and recycled the pods that held its data. It now works shard by shard from the live topology: pods already running the new template replicate the shard's primary and take it over with a coordinated `CLUSTER FAILOVER`, so no slot is migrated, and only then are the shard's previous pods recycled. Progress is recorded in the `<cluster>-upgrade-state` ConfigMap, so the upgrade resumes the same step after Robin or any pod restarts (#92).
+- Scale-down no longer deletes a primary that should be kept because it sits on an ordinal the StatefulSet shrink removes. Kept shards are moved first to surviving pods with a coordinated failover, and only pods the shrink deletes are removed from the cluster (#92).
+- Membership healing no longer force-promotes (`CLUSTER FAILOVER TAKEOVER`) a replica that has not completed its full synchronization; it promotes the synced replica with the highest replication offset (#92).
 ### Changed
+- **Breaking:** Rolling N+1 substatus values are now `AddingExtraNode`, `SyncingReplicas`, `FailingOver`, `RollingUpdate`, `ReleasingExtraNodes` and `RemovingExtraNode`; `DrainingNode` and `MovingLastSlots` are no longer written. `status.substatus.upgradingPartition` counts down the shards still to upgrade. An upgrade started by Robin 0.2.x is not resumed: finish it with that version before updating Robin (#92).
 - Apply the effective `deletePVC` policy only on scale-down, including scale to zero. StatefulSets retain PVCs on deletion so the Redkey operator can apply the separate CR deletion policy (#90).
 - **Breaking:** Remove the raw `slots` label from `redkey_nodes_metrics` to prevent fragmented ownership from exceeding metrics-backend label limits. The metadata metric keeps its timestamp value and remaining labels; consumers needing per-node slot counts should use `redkey_node_slots_count` (#88).
 

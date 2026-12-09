@@ -275,13 +275,19 @@ func (hr *HealthReconciler) meetFromAllPeers(ctx context.Context, nodes []health
 	wg.Wait()
 }
 
-// promoteReplicaOfDeadMaster force-promotes the first reachable replica of the given (dead) master to
-// a primary via CLUSTER FAILOVER TAKEOVER, so the master's slots stay served by the replica's data
+// promoteReplicaOfDeadMaster force-promotes the most up-to-date replica of the given (dead) master
+// to a primary via CLUSTER FAILOVER TAKEOVER, so the master's slots stay served by the replica's data
 // copy and the dead master — no longer anyone's master — can then be forgotten without a replica
 // refusing with "Can't forget my master". It is the failover Robin performs when Redis' own
 // auto-failover is stuck (e.g. the replica exceeded cluster-replica-validity-factor after a long
-// disconnect). Only one replica is promoted; any others re-replicate the new primary via gossip.
+// disconnect). Only replicas that completed their full synchronization are candidates, and the one
+// with the highest replication offset wins, as in Redis' own election: a replica attached moments
+// ago (for instance a pod receiving a shard during a Rolling N+1 upgrade) holds no data yet, and
+// TAKEOVER ignores the validity checks that keep Redis from electing it. Only one replica is
+// promoted; any others re-replicate the new primary via gossip.
 func (hr *HealthReconciler) promoteReplicaOfDeadMaster(ctx context.Context, clusterNodes []redis.ClusterNode, expectedIPs map[string]struct{}, password, masterID string) bool {
+	var best redis.ClusterNode
+	bestOffset := int64(-1)
 	for _, rn := range clusterNodes {
 		if rn.Primary != masterID || rn.IP == "" {
 			continue
@@ -292,20 +298,32 @@ func (hr *HealthReconciler) promoteReplicaOfDeadMaster(ctx context.Context, clus
 		if _, live := expectedIPs[rn.IP]; !live {
 			continue // only promote a replica backed by a live pod
 		}
-		addr := fmt.Sprintf("%s:%d", rn.IP, redis.DefaultPort)
-		client := hr.clientFactory(addr, password)
-		err := client.ClusterFailoverTakeover(ctx)
+		client := hr.clientFactory(fmt.Sprintf("%s:%d", rn.IP, redis.DefaultPort), password)
+		offset, synced, err := client.ReplicaSyncedOffset(ctx)
 		_ = client.Close()
-		if err != nil {
-			hr.logger.Warn("Failed to promote replica of dead master via takeover",
+		if err != nil || !synced {
+			hr.logger.Info("Not promoting a replica of a dead master that holds no complete copy",
 				"replicaID", rn.ID, "replicaIP", rn.IP, "masterID", masterID, "error", err)
 			continue
 		}
-		hr.logger.Info("Promoted replica of dead master to primary via failover takeover",
-			"replicaID", rn.ID, "replicaIP", rn.IP, "masterID", masterID)
-		return true
+		if offset > bestOffset {
+			best, bestOffset = rn, offset
+		}
 	}
-	return false
+	if bestOffset < 0 {
+		return false
+	}
+	client := hr.clientFactory(fmt.Sprintf("%s:%d", best.IP, redis.DefaultPort), password)
+	err := client.ClusterFailoverTakeover(ctx)
+	_ = client.Close()
+	if err != nil {
+		hr.logger.Warn("Failed to promote replica of dead master via takeover",
+			"replicaID", best.ID, "replicaIP", best.IP, "masterID", masterID, "error", err)
+		return false
+	}
+	hr.logger.Info("Promoted replica of dead master to primary via failover takeover",
+		"replicaID", best.ID, "replicaIP", best.IP, "masterID", masterID, "offset", bestOffset)
+	return true
 }
 
 // isForgettableNoaddrGhost reports whether a cluster node is a Redis `noaddr` phantom that can be
