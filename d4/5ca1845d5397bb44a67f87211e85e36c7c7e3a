@@ -1,0 +1,53 @@
+AGENTS.md
+  s_00d6d1a4b466b8::t_ef560cd10814e5 51,219,229,231,233-235,237,239-241,243,245,247,249,251,253-256,258,260,262-264,266,268,270,274-276,278,280,282,290-292,294-295
+internal/kubernetes/upgrade_state.go
+  s_c2f0c5386252a6::t_58da168f05e1a6 1-140
+internal/reconciler/health_reconciler.go
+  s_00d6d1a4b466b8::t_bd740a3d227fcc 278-279,283-287,289-290,301-302,304-305,309-322,324-326
+internal/reconciler/scale_down_plan_test.go
+  s_00d6d1a4b466b8::t_bbd908763d4658 1-141
+internal/reconciler/scale_reconciler.go
+  s_00d6d1a4b466b8::t_a82033c311fcf8 10,20,413-416,420-433,436-440,442-451,455-459,464-468,470-485,487-511,516-580,634-638,640-651,653-658,696-697,747-748,751-753
+internal/reconciler/upgrade_reconciler.go
+  s_00d6d1a4b466b8::t_95717636d5d6aa 16,20-21,256-258,261-268,273-275,278-279,295-307,362-363,393-394,417-419,423-430,432-433,437-445,447-450,452-459,462,466-470,472-474,476-478,480,482-483,485,487,489-495,497,499-500,502-504,506-508,510-513,515-516,518-519,521,523,525,527-528,530-532,534-541,549-559,563-571,591-601,603-605,630-632,655-658,666-689
+internal/reconciler/upgrade_reconciler_test.go
+  s_00d6d1a4b466b8::t_e50576f912880f 14,383-384,386,388-389,425-426,437,439,445-470,472-494,496,498,500-502,505,509,511,513-514,516-526,530-531,535,538-566
+internal/redis/self_state.go
+  s_00d6d1a4b466b8::t_aa34b347591f16 1-123
+internal/upgrade/engine.go
+  s_00d6d1a4b466b8::t_c53a27f8951d69 1-414
+internal/upgrade/model.go
+  s_c2f0c5386252a6::t_64868e6cb9a162 1-203
+internal/upgrade/planner.go
+  s_c2f0c5386252a6::t_b3b81c1b4614c8 1-491
+internal/upgrade/planner_test.go
+  s_00d6d1a4b466b8::t_3fe064b383e6e3 1-702
+test/integration/asm_rebalance_test.go
+  s_00d6d1a4b466b8::t_0a54f23c560c74 1-119
+test/integration/upgrade_engine_test.go
+  s_00d6d1a4b466b8::t_b8268627047c12 1-506
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "d45ca1845d5397bb44a67f87211e85e36c7c7e3a",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    },
+    "s_c2f0c5386252a6": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "cf609e79-9a88-401e-8b93-b1d919948fa8",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
