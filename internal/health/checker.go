@@ -41,7 +41,9 @@ type Node struct {
 type ClusterClient interface {
 	GetClusterInfo(ctx context.Context) (*redis.ClusterInfo, error)
 	GetClusterNodes(ctx context.Context) ([]redis.ClusterNode, error)
+	GetReplicaLink(ctx context.Context) (redis.ReplicaLink, error)
 	ClusterCheck(ctx context.Context) (*redis.ClusterCheckResult, error)
+	ClusterReplicate(ctx context.Context, primaryID string) error
 	Close() error
 }
 
@@ -56,9 +58,14 @@ type Report struct {
 	MembershipOK    bool
 	SlotsCoveredOK  bool
 	ReplicaSpreadOK bool
-	BalancedOK      bool
-	ClusterCheckOK  bool
-	Healthy         bool
+	// ReplicaLinksOK is true when every replica has its link to its primary up, that is, holds a
+	// complete copy of its shard. ReplicaSpreadOK only says the replicas are attached to the right
+	// primaries; a replica that never connected, or follows an address its primary left, passes it.
+	ReplicaLinksOK   bool
+	BalancedOK       bool
+	ClusterCheckOK   bool
+	Healthy          bool
+	UnlinkedReplicas []ReplicaIssue
 
 	ClusterCheckErrors            []string
 	ClusterCheckWarnings          []string
@@ -120,8 +127,10 @@ func (c *Checker) Check(ctx context.Context, nodes []Node, password string, desi
 	report.MembershipOK = c.checkMembership(ctx, nodes, password, seed.clusterNodes)
 	report.SlotsCoveredOK = slotsCovered(seed.clusterNodes)
 	report.ReplicaSpreadOK = replicaSpreadOK(seed.clusterNodes, desiredPrimaries, desiredReplicasPerPrimary)
+	report.ReplicaLinksOK, report.UnlinkedReplicas = c.checkReplicaLinks(ctx, nodes, password, seed.clusterNodes)
 	report.BalancedOK = balanced(seed.clusterNodes)
-	report.Healthy = report.MembershipOK && report.SlotsCoveredOK && report.ReplicaSpreadOK && report.BalancedOK && report.ClusterCheckOK
+	report.Healthy = report.MembershipOK && report.SlotsCoveredOK && report.ReplicaSpreadOK &&
+		report.ReplicaLinksOK && report.BalancedOK && report.ClusterCheckOK
 
 	return report, seed.partialErr
 }

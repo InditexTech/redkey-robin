@@ -7,6 +7,7 @@ package redis
 import (
 	"context"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -98,7 +99,7 @@ func (c *Client) IsReplica(ctx context.Context) (bool, error) {
 	for line := range strings.SplitSeq(result, "\n") {
 		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
 		if ok && key == "role" {
-			return value == "slave", nil
+			return value == replicaRole, nil
 		}
 	}
 	return false, nil
@@ -183,7 +184,32 @@ func (c *Client) GetClusterNodes(ctx context.Context) ([]ClusterNode, error) {
 	if err != nil {
 		return nil, fmt.Errorf("CLUSTER NODES on %s: %w", c.addr, err)
 	}
-	return ParseClusterNodesOutput(result), nil
+	return withSelfAddress(ParseClusterNodesOutput(result), c.addr), nil
+}
+
+// withSelfAddress replaces the address the "myself" entry lists with the one the client dialled.
+// A node restarted from its nodes.conf with a different IP (a pod recreated on its PVC) keeps
+// listing its old address for itself until a MEET reaches it, and one that never learned its IP
+// lists none, while its peers show the right one. Callers match entries against live pod IPs, so
+// the stale address would make them take a live node for a ghost. It does nothing when the client
+// was given a hostname.
+func withSelfAddress(nodes []ClusterNode, dialed string) []ClusterNode {
+	host, _, err := net.SplitHostPort(dialed)
+	if err != nil || net.ParseIP(host) == nil {
+		return nodes
+	}
+	for i := range nodes {
+		if !strings.Contains(nodes[i].Flags, "myself") {
+			continue
+		}
+		suffix := ""
+		if idx := strings.LastIndex(nodes[i].Addr, ":"); idx >= 0 {
+			suffix = nodes[i].Addr[idx:]
+		}
+		nodes[i].IP = host
+		nodes[i].Addr = host + suffix
+	}
+	return nodes
 }
 
 // ParseClusterNodesOutput parses the raw text output of CLUSTER NODES into a slice of ClusterNode.

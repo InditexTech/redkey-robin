@@ -39,6 +39,9 @@ type HealthReconciler struct {
 	// node that could still hold their data.
 	ephemeral bool
 
+	// relinker decides when a replica whose link is down is pointed at its primary again.
+	relinker replicaRelinker
+
 	// lastReport caches the health report evaluated by the most recent Reconcile call so the
 	// caller can surface health conditions/substatus without re-running the check. The reconcile
 	// loop drives a single HealthReconciler sequentially, so it needs no synchronization.
@@ -148,6 +151,10 @@ func (hr *HealthReconciler) Reconcile(ctx context.Context, nodes []health.Node, 
 		}
 	}
 
+	if !report.ReplicaLinksOK {
+		hr.remediateReplicaLinks(ctx, report, password)
+	}
+
 	if !report.ClusterCheckOK {
 		if remErr := hr.remediateClusterCheck(ctx, nodes, password); remErr != nil {
 			hr.logger.Error("Cluster check remediation failed", "error", remErr)
@@ -194,6 +201,7 @@ func (hr *HealthReconciler) logReport(report *health.Report) {
 		"membershipOK", report.MembershipOK,
 		"slotsCoveredOK", report.SlotsCoveredOK,
 		"replicaSpreadOK", report.ReplicaSpreadOK,
+		"replicaLinksOK", report.ReplicaLinksOK,
 		"clusterCheckOK", report.ClusterCheckOK,
 		"balancedOK", report.BalancedOK,
 		"healthy", report.Healthy,
@@ -203,6 +211,27 @@ func (hr *HealthReconciler) logReport(report *health.Report) {
 	}
 	if len(report.ClusterCheckWarnings) > 0 {
 		hr.logger.Warn("Cluster check warnings", "warnings", report.ClusterCheckWarnings)
+	}
+}
+
+// --- Remediation: Replica links ---
+
+// remediateReplicaLinks points the replicas whose link to their primary is down at that primary again
+// with CLUSTER REPLICATE, which makes Redis read the primary's current address. A replica whose
+// primary was recreated with the same node ID and another IP keeps replicating from the old address,
+// never reconnects, and the cluster still lists it as a replica of the right primary: it holds no
+// copy of the shard while everything else looks healthy. See replicaRelinker for when it acts.
+func (hr *HealthReconciler) remediateReplicaLinks(ctx context.Context, report *health.Report, password string) {
+	for _, issue := range hr.relinker.due(report.UnlinkedReplicas, time.Now()) {
+		hr.logger.Info("Re-attaching a replica whose link to its primary is down",
+			"replica", issue.Node.Name, "replicaID", issue.ID, "primaryID", issue.MasterID, "staleTarget", issue.Stale)
+		client := hr.clientFactory(issue.Node.Addr, password)
+		err := client.ClusterReplicate(ctx, issue.MasterID)
+		_ = client.Close()
+		if err != nil {
+			hr.logger.Warn("Failed to re-attach a replica whose link is down, will retry",
+				"replica", issue.Node.Name, "error", err)
+		}
 	}
 }
 

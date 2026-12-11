@@ -281,6 +281,34 @@ func TestClusterSetSlotStable_FailsOnClosedServer(t *testing.T) {
 	}
 }
 
+func TestWithSelfAddress(t *testing.T) {
+	output := "aaa 10.244.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460\n" +
+		"bbb 10.244.0.2:6379@16379 master - 0 1716710000000 2 connected 5461-10922\n" +
+		"ccc :6379@16379 myself,slave aaa 0 0 1 connected\n"
+
+	t.Run("stale or empty address of myself is replaced by the dialled one", func(t *testing.T) {
+		nodes := withSelfAddress(ParseClusterNodesOutput(output), "10.244.0.9:6379")
+		if nodes[0].IP != "10.244.0.9" || nodes[0].Addr != "10.244.0.9:6379@16379" {
+			t.Errorf("stale myself = %s %s, want the dialled address", nodes[0].IP, nodes[0].Addr)
+		}
+		if nodes[2].IP != "10.244.0.9" || nodes[2].Addr != "10.244.0.9:6379@16379" {
+			t.Errorf("empty myself = %q %q, want the dialled address", nodes[2].IP, nodes[2].Addr)
+		}
+	})
+	t.Run("peers are untouched", func(t *testing.T) {
+		nodes := withSelfAddress(ParseClusterNodesOutput(output), "10.244.0.9:6379")
+		if nodes[1].IP != "10.244.0.2" || nodes[1].Addr != "10.244.0.2:6379@16379" {
+			t.Errorf("peer = %s %s, want it unchanged", nodes[1].IP, nodes[1].Addr)
+		}
+	})
+	t.Run("a hostname is left as listed", func(t *testing.T) {
+		nodes := withSelfAddress(ParseClusterNodesOutput(output), "redis-0.redis:6379")
+		if nodes[0].IP != "10.244.0.1" {
+			t.Errorf("myself = %s, want it unchanged", nodes[0].IP)
+		}
+	})
+}
+
 func TestParseClusterNodesOutput_ExtractsIP(t *testing.T) {
 	tests := []struct {
 		name      string

@@ -112,7 +112,7 @@ func (c *Client) ReplicaSyncedOffset(ctx context.Context) (int64, bool, error) {
 		return 0, false, fmt.Errorf("INFO replication on %s: %w", c.addr, err)
 	}
 	fields := ParseInfoAll(info)
-	if fields["role"] != "slave" {
+	if fields["role"] != replicaRole {
 		return 0, false, nil
 	}
 	offset, err := strconv.ParseInt(fields["slave_repl_offset"], 10, 64)

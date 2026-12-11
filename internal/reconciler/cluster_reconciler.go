@@ -602,29 +602,29 @@ func (cr *ClusterReconciler) assignSlots(ctx context.Context, primaries []*redis
 	return nil
 }
 
+// setReplicas attaches the replicas to the primaries so each primary has replicasPerPrimary of
+// them. A replica that already follows one of the primaries is left with it (see
+// planReplicaAssignments): only the others are pointed at a primary, because that wipes the data of
+// a replica with a full resynchronization.
 func (cr *ClusterReconciler) setReplicas(ctx context.Context, primaries, replicas []*redis.Node, replicasPerPrimary int32) error {
-	for i, replica := range replicas {
-		primaryIdx := i / int(replicasPerPrimary)
-		if primaryIdx >= len(primaries) {
-			primaryIdx = len(primaries) - 1
-		}
-		primary := primaries[primaryIdx]
-
-		// Check if already replicating
+	for _, replica := range replicas {
 		if err := replica.RefreshInfo(ctx); err != nil {
 			return fmt.Errorf("refreshing %s info: %w", replica.Name, err)
 		}
-		if replica.IsReplica() && replica.PrimaryID == primary.ID {
+	}
+
+	for _, a := range planReplicaAssignments(primaries, replicas, int(replicasPerPrimary)) {
+		if a.replica.IsReplica() && a.replica.PrimaryID == a.primary.ID {
 			cr.logger.Info("Node already replicating correct primary, skipping",
-				"replica", replica.Name, "primary", primary.Name)
+				"replica", a.replica.Name, "primary", a.primary.Name)
 			continue
 		}
 
-		if err := replica.Client().ClusterReplicate(ctx, primary.ID); err != nil {
-			return fmt.Errorf("setting %s as replica of %s: %w", replica.Name, primary.Name, err)
+		if err := a.replica.Client().ClusterReplicate(ctx, a.primary.ID); err != nil {
+			return fmt.Errorf("setting %s as replica of %s: %w", a.replica.Name, a.primary.Name, err)
 		}
 		cr.logger.Info("Set replica",
-			"replica", replica.Name, "primary", primary.Name)
+			"replica", a.replica.Name, "primary", a.primary.Name)
 	}
 	return nil
 }
@@ -744,6 +744,12 @@ func (cr *ClusterReconciler) refreshHealthConditions(ctx context.Context, config
 	}
 }
 
+// conditionReplicasLinked is the health condition that is True while every replica has its link to its
+// primary up, that is, holds a complete copy of its shard. It mirrors the redkey-operator API
+// constant of the same name; Robin keeps its own copy so it does not depend on an operator release
+// that defines it.
+const conditionReplicasLinked = "ReplicasLinked"
+
 // applyHealthStatus records the live data-plane health of an applied cluster on the config status:
 // the Healthy rollup plus one condition per health axis, and an informational Substatus of
 // Remediating while the cluster is not yet fully healthy. It never changes Status/ConfigPhase — a
@@ -755,6 +761,7 @@ func (cr *ClusterReconciler) applyHealthStatus(ctx context.Context, config *redi
 	setHealthCondition(config, redisv1.ConditionSlotsCovered, report.SlotsCoveredOK, "AllSlotsAssigned", "SlotsUncovered")
 	setHealthCondition(config, redisv1.ConditionSlotsBalanced, report.BalancedOK, "SlotsBalanced", "SlotsUnbalanced")
 	setHealthCondition(config, redisv1.ConditionReplicasBalanced, report.ReplicaSpreadOK, "ReplicasBalanced", "ReplicasUnbalanced")
+	setHealthCondition(config, conditionReplicasLinked, report.ReplicaLinksOK, "ReplicasLinked", "ReplicaLinkDown")
 	setHealthCondition(config, redisv1.ConditionClusterCheckPassing, report.ClusterCheckOK, "ClusterCheckPassed", "ClusterCheckFailed")
 
 	if report.Healthy {

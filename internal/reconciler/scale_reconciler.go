@@ -45,6 +45,9 @@ func totalNodes(config *redisv1.RedkeyConfig) int {
 
 // scaleUpTopology classifies the nodes seen during scale-up against the current cluster membership.
 type scaleUpTopology struct {
+	// reference is the node whose view of the cluster is the most complete: the membership below is
+	// read from it and cluster-wide commands are issued from it. It is not necessarily ordinal 0.
+	reference *redis.Node
 	memberIDs map[string]struct{}
 	// existingPrimaries are cluster members that are masters WITH slots assigned.
 	existingPrimaries []*redis.Node
@@ -106,7 +109,7 @@ func (cr *ClusterReconciler) handleScalingUp(ctx context.Context, config *redisv
 		return reconcileAfterInterval, err
 	}
 
-	plan, schedule, ok := cr.planScaleUpRoles(ctx, config, topo, nodes)
+	plan, schedule, ok := cr.planScaleUpRoles(ctx, config, topo)
 	if !ok {
 		return schedule, nil
 	}
@@ -145,7 +148,7 @@ func (cr *ClusterReconciler) handleScalingUp(ctx context.Context, config *redisv
 
 	// Phase 4: validate.
 	cr.updateSubstatus(ctx, config, redisv1.SubstatusVerifying)
-	ok, err = cr.verifyCluster(ctx, nodes[0])
+	ok, err = cr.verifyCluster(ctx, topo.reference)
 	if err != nil {
 		cr.logger.Error("Failed to verify cluster after scale up", "error", err)
 		return reconcileAfterWaitInterval, nil
@@ -182,14 +185,16 @@ func (cr *ClusterReconciler) growStatefulSetForScaleUp(
 // that have not yet been introduced to the cluster. This avoids the broken ordinal-based
 // split which would try to convert existing replicas into primaries.
 func (cr *ClusterReconciler) classifyScaleUpNodes(ctx context.Context, nodes []*redis.Node) (scaleUpTopology, error) {
-	// Discover which nodes are already part of the cluster by querying an existing
-	// member's CLUSTER NODES output. nodes[0] is always an existing primary (lowest
-	// ordinal, created during the initial cluster formation).
-	clusterMembers, err := nodes[0].Client().GetClusterNodes(ctx)
+	// Discover which nodes are already part of the cluster from the most complete CLUSTER NODES view
+	// among the nodes. Ordinal 0 is not a safe reference: when its pod was deleted and recreated
+	// empty (an ephemeral pod) it is a cluster of one node until it is met again, and reading the
+	// membership from it classifies the whole cluster as new nodes.
+	ref, err := referenceView(ctx, nodes)
 	if err != nil {
 		return scaleUpTopology{}, fmt.Errorf("getting cluster nodes for topology discovery: %w", err)
 	}
-	topo := scaleUpTopology{memberIDs: make(map[string]struct{}, len(clusterMembers))}
+	clusterMembers := ref.members
+	topo := scaleUpTopology{reference: ref.node, memberIDs: make(map[string]struct{}, len(clusterMembers))}
 	for _, cm := range clusterMembers {
 		if cm.ID != "" && !strings.Contains(cm.Flags, "handshake") {
 			topo.memberIDs[cm.ID] = struct{}{}
@@ -223,7 +228,7 @@ func (cr *ClusterReconciler) classifyScaleUpNodes(ctx context.Context, nodes []*
 // planScaleUpRoles decides which available nodes become primaries and which become
 // replicas. When ok is false the caller must return schedule.
 func (cr *ClusterReconciler) planScaleUpRoles(
-	ctx context.Context, config *redisv1.RedkeyConfig, topo scaleUpTopology, nodes []*redis.Node,
+	ctx context.Context, config *redisv1.RedkeyConfig, topo scaleUpTopology,
 ) (plan scaleUpPlan, schedule reconcileSchedule, ok bool) {
 	primaryCount := int(config.Spec.Primaries)
 
@@ -254,7 +259,7 @@ func (cr *ClusterReconciler) planScaleUpRoles(
 	case len(plan.allPrimaries) > 0:
 		plan.anchorNode = plan.allPrimaries[0]
 	default:
-		plan.anchorNode = nodes[0]
+		plan.anchorNode = topo.reference
 	}
 
 	cr.logger.Info("Scale-up topology discovery",
