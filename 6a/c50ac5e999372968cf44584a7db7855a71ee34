@@ -1,0 +1,57 @@
+internal/health/checker.go
+  s_00d6d1a4b466b8::t_ff7ba0a9e16dd0 44,46,61-68,130,132-133
+internal/health/checker_test.go
+  s_00d6d1a4b466b8::t_f4588b1c088a8c 20-22,56-64
+internal/health/replica_links.go
+  s_00d6d1a4b466b8::t_5438f351701a93 1-66
+internal/health/replica_links_test.go
+  s_00d6d1a4b466b8::t_5f1f43c2d7df7e 1-105
+internal/reconciler/cluster_reconciler.go
+  s_00d6d1a4b466b8::t_91c5889d217ba2 605-608,610,614-617,619,623-624,627,747-752,764
+internal/reconciler/cluster_view.go
+  s_00d6d1a4b466b8::t_e70eaf4da8beed 1-82
+internal/reconciler/cluster_view_test.go
+  s_00d6d1a4b466b8::t_92fc620b2a637b 1-74
+internal/reconciler/health_reconciler.go
+  s_00d6d1a4b466b8::t_10f3e45df7936b 42-44,154-157,204,217-237
+internal/reconciler/health_reconciler_coverage_test.go
+  s_00d6d1a4b466b8::t_cfd280a0ad9bff 33-37
+internal/reconciler/health_reconciler_test.go
+  s_00d6d1a4b466b8::t_386bd8e66f9af7 22-23,41-49
+internal/reconciler/replica_plan.go
+  s_00d6d1a4b466b8::t_154b658a8e7fa8 1-78
+internal/reconciler/replica_plan_test.go
+  s_00d6d1a4b466b8::t_ce6220f2521c03 1-119
+internal/reconciler/replica_relink.go
+  s_00d6d1a4b466b8::t_6639ce629b4392 1-72
+internal/reconciler/replica_relink_test.go
+  s_00d6d1a4b466b8::t_8701cde6d9c3a3 1-77
+internal/reconciler/scale_reconciler.go
+  s_00d6d1a4b466b8::t_de06c270381d72 48-50,112,151,188-192,196-197,231,262
+internal/redis/client.go
+  s_00d6d1a4b466b8::t_aac4708eea7e1a 10,102,187-212
+internal/redis/replica_link.go
+  s_00d6d1a4b466b8::t_9582f4b259c7d5 1-110
+internal/redis/replica_link_test.go
+  s_00d6d1a4b466b8::t_b3688caa881141 1-69
+internal/redis/self_state.go
+  s_00d6d1a4b466b8::t_8037f1d73bef23 115
+test/integration/replica_link_test.go
+  s_00d6d1a4b466b8::t_24bb4f6006b9bd 1-160
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "6ac50ac5e999372968cf44584a7db7855a71ee34",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
