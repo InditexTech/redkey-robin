@@ -1,0 +1,14 @@
+test/integration/redis_helpers_test.go
+  h_daebd220e3f9d7 168-181
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "c3380feb24e3098537ce2f63bf07b383d55aca96",
+  "prompts": {},
+  "humans": {
+    "h_daebd220e3f9d7": {
+      "author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
