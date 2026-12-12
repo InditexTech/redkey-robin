@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -262,8 +264,13 @@ const membershipPeerOpTimeout = 3 * time.Second
 
 // forgetFromAllPeers issues CLUSTER FORGET <targetID> to every peer concurrently, each bounded by
 // membershipPeerOpTimeout so an unreachable peer fails fast instead of stalling the reconcile loop.
-func (hr *HealthReconciler) forgetFromAllPeers(ctx context.Context, nodes []health.Node, password, targetID string) {
-	var wg sync.WaitGroup
+// It returns the addresses of the peers that refused because they replicate the target: a node cannot
+// forget its own master.
+func (hr *HealthReconciler) forgetFromAllPeers(ctx context.Context, nodes []health.Node, password, targetID string) (followers []string) {
+	var (
+		wg sync.WaitGroup
+		mu sync.Mutex
+	)
 	for _, node := range nodes {
 		wg.Add(1)
 		go func(addr string) {
@@ -274,10 +281,87 @@ func (hr *HealthReconciler) forgetFromAllPeers(ctx context.Context, nodes []heal
 			defer func() { _ = client.Close() }()
 			if forgetErr := client.ClusterForget(opCtx, targetID); forgetErr != nil {
 				hr.logger.Warn("Failed to forget node from peer", "peer", addr, "targetID", targetID, "error", forgetErr)
+				if strings.Contains(forgetErr.Error(), "forget my master") {
+					mu.Lock()
+					followers = append(followers, addr)
+					mu.Unlock()
+				}
 			}
 		}(node.Addr)
 	}
 	wg.Wait()
+	return followers
+}
+
+// forgetEverywhere forgets targetID from every peer. A replica of the target refuses, and as long as
+// it follows the target the cluster view never converges, so it is first pointed at a live primary
+// and then forgets it. Only a stale entry reaches here: its replica can no longer take over (when it
+// can, it has been promoted already), so what it holds is not a copy of anything that is still served.
+func (hr *HealthReconciler) forgetEverywhere(ctx context.Context, nodes []health.Node, password string, topology []redis.ClusterNode, targetID string) {
+	followers := hr.forgetFromAllPeers(ctx, nodes, password, targetID)
+	if len(followers) == 0 {
+		return
+	}
+	assigned := make(map[string]int)
+	for _, addr := range followers {
+		primaryID := pickPrimaryForReplica(topology, targetID, assigned)
+		if primaryID == "" {
+			hr.logger.Warn("No live primary to move a replica of a forgotten node to", "replica", addr, "targetID", targetID)
+			continue
+		}
+		hr.logger.Info("Moving a replica of a forgotten node to a live primary",
+			"replica", addr, "from", targetID, "to", primaryID)
+		hr.moveReplicaAndForget(ctx, addr, password, primaryID, targetID)
+		assigned[primaryID]++
+	}
+}
+
+// moveReplicaAndForget makes the node at addr replicate primaryID and forget targetID, its previous
+// primary.
+func (hr *HealthReconciler) moveReplicaAndForget(ctx context.Context, addr, password, primaryID, targetID string) {
+	opCtx, cancel := context.WithTimeout(ctx, membershipPeerOpTimeout)
+	defer cancel()
+	client := hr.clientFactory(addr, password)
+	defer func() { _ = client.Close() }()
+	if err := client.ClusterReplicate(opCtx, primaryID); err != nil {
+		hr.logger.Warn("Failed to move a replica to a live primary", "replica", addr, "primaryID", primaryID, "error", err)
+		return
+	}
+	if err := client.ClusterForget(opCtx, targetID); err != nil {
+		hr.logger.Warn("Failed to forget node from a moved replica", "replica", addr, "targetID", targetID, "error", err)
+	}
+}
+
+// hasFailFlag reports whether a node is flagged fail or fail? (suspected).
+func hasFailFlag(flags string) bool {
+	return strings.Contains(flags, "fail")
+}
+
+// pickPrimaryForReplica chooses the live primary a replica of the forgotten node goes to: the one that
+// serves slots and has the fewest replicas, counting those already moved in assigned. It returns ""
+// when there is none.
+func pickPrimaryForReplica(topology []redis.ClusterNode, forgottenID string, assigned map[string]int) string {
+	replicas := make(map[string]int)
+	for _, cn := range topology {
+		if strings.Contains(cn.Flags, "slave") && !hasFailFlag(cn.Flags) {
+			replicas[cn.Primary]++
+		}
+	}
+	best, bestScore := "", 0
+	for _, cn := range topology {
+		if cn.ID == forgottenID || !strings.Contains(cn.Flags, "master") || hasFailFlag(cn.Flags) ||
+			strings.Contains(cn.Flags, "noaddr") || strings.Contains(cn.Flags, "handshake") {
+			continue
+		}
+		score := replicas[cn.ID] + assigned[cn.ID]
+		if !redis.OwnsSlots(cn.Slots) {
+			score += len(topology) // a primary with no slots is the last resort
+		}
+		if best == "" || score < bestScore || (score == bestScore && cn.ID < best) {
+			best, bestScore = cn.ID, score
+		}
+	}
+	return best
 }
 
 // meetFromAllPeers issues CLUSTER MEET <targetIP> to every in-cluster peer concurrently, each bounded
@@ -327,7 +411,7 @@ func (hr *HealthReconciler) promoteReplicaOfDeadMaster(ctx context.Context, clus
 		if _, live := expectedIPs[rn.IP]; !live {
 			continue // only promote a replica backed by a live pod
 		}
-		client := hr.clientFactory(fmt.Sprintf("%s:%d", rn.IP, redis.DefaultPort), password)
+		client := hr.clientFactory(clientAddress(rn), password)
 		offset, synced, err := client.ReplicaSyncedOffset(ctx)
 		_ = client.Close()
 		if err != nil || !synced {
@@ -342,7 +426,7 @@ func (hr *HealthReconciler) promoteReplicaOfDeadMaster(ctx context.Context, clus
 	if bestOffset < 0 {
 		return false
 	}
-	client := hr.clientFactory(fmt.Sprintf("%s:%d", best.IP, redis.DefaultPort), password)
+	client := hr.clientFactory(clientAddress(best), password)
 	err := client.ClusterFailoverTakeover(ctx)
 	_ = client.Close()
 	if err != nil {
@@ -365,6 +449,91 @@ func isForgettableNoaddrGhost(cn redis.ClusterNode) bool {
 	return cn.IP == "" &&
 		strings.Contains(cn.Flags, "noaddr") &&
 		!redis.OwnsSlots(cn.Slots)
+}
+
+// isNoaddrSlotOwner reports whether a cluster node is a Redis `noaddr` entry that still owns slots.
+// A node that was restarted at the same address under a new ID leaves its previous ID like this: the
+// peers clear the address of the entry when the node at the old address answers with another ID, and
+// an entry without an address is never pinged, so it is never marked as failing and its replica is
+// never promoted.
+func isNoaddrSlotOwner(cn redis.ClusterNode) bool {
+	return cn.IP == "" &&
+		strings.Contains(cn.Flags, "noaddr") &&
+		redis.OwnsSlots(cn.Slots)
+}
+
+// mergeNodeViews completes the seed's view with what the other nodes know that the seed does not. It
+// returns the whole topology (every distinct node any of them lists, with the slots and the primary
+// the seed lacks for the nodes it does know), which is where the replicas of a primary are looked up,
+// and the entries to consider for forgetting: the seed's, plus those other nodes list for nodes that
+// no live pod serves (no address, or an IP that is not a live pod). What the others list for a live
+// pod, including that it is failing, is left out: only the seed's judgement of a live node counts for
+// forgetting it. Nodes that cannot be queried are skipped.
+func (hr *HealthReconciler) mergeNodeViews(
+	ctx context.Context, seedView []redis.ClusterNode, nodes []health.Node, password string,
+	expectedIPs map[string]struct{},
+) (topology, candidates []redis.ClusterNode) {
+	views := make([][]redis.ClusterNode, len(nodes))
+	var wg sync.WaitGroup
+	for i := 1; i < len(nodes); i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			queryCtx, cancel := context.WithTimeout(ctx, membershipPeerOpTimeout)
+			defer cancel()
+			client := hr.clientFactory(nodes[i].Addr, password)
+			defer func() { _ = client.Close() }()
+			view, err := client.GetClusterNodes(queryCtx)
+			if err != nil {
+				hr.logger.Debug("Cannot read the cluster view of a node for membership healing",
+					"node", nodes[i].Name, "error", err)
+				return
+			}
+			views[i] = view
+		}(i)
+	}
+	wg.Wait()
+
+	return mergeViews(seedView, views, expectedIPs)
+}
+
+// mergeViews is the pure part of mergeNodeViews: it merges the views of the other nodes into the
+// seed's.
+func mergeViews(
+	seedView []redis.ClusterNode, views [][]redis.ClusterNode, expectedIPs map[string]struct{},
+) (topology, candidates []redis.ClusterNode) {
+	topology = slices.Clone(seedView)
+	index := make(map[string]int, len(topology))
+	for i, cn := range topology {
+		index[cn.ID] = i
+	}
+	seeded := len(topology)
+	for _, view := range views {
+		for _, cn := range view {
+			if strings.Contains(cn.Flags, "myself") || strings.Contains(cn.Flags, "handshake") {
+				continue
+			}
+			if i, known := index[cn.ID]; known {
+				if topology[i].Slots == "" && cn.Slots != "" {
+					topology[i].Slots = cn.Slots
+				}
+				if (topology[i].Primary == "" || topology[i].Primary == "-") && cn.Primary != "" && cn.Primary != "-" {
+					topology[i].Primary = cn.Primary
+				}
+				continue
+			}
+			index[cn.ID] = len(topology)
+			topology = append(topology, cn)
+		}
+	}
+
+	candidates = slices.Clone(topology[:seeded])
+	for _, cn := range topology[seeded:] {
+		if _, live := expectedIPs[cn.IP]; cn.IP == "" || !live {
+			candidates = append(candidates, cn)
+		}
+	}
+	return topology, candidates
 }
 
 // HealMembership reconciles cluster membership against the set of live pods provided in
@@ -417,10 +586,16 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 		return false, fmt.Errorf("getting cluster nodes from seed %s: %w", seedAddr, err)
 	}
 
+	// The seed's view is what the meet below works from, but it is not the only one that can hold
+	// an entry to heal: a node restarted at the same address (an ephemeral pod whose container
+	// crashed) is a new node that has never heard of its previous ID, while the others keep it, with
+	// no address and with its slots. Read the entries to forget from every node.
+	topology, entries := hr.mergeNodeViews(ctx, clusterNodes, nodes, password, expectedIPs)
+
 	// FORGET nodes whose IP does not correspond to a live pod.
 	forgot := false
 	forgotSlotOwner := false
-	for _, cn := range clusterNodes {
+	for _, cn := range entries {
 		if cn.IP == "" {
 			// A node with no address (":0@0") carries the Redis `noaddr` flag: the cluster kept an
 			// entry for a node whose address it lost — typically a pod deleted and recreated during a
@@ -434,12 +609,17 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 			if isForgettableNoaddrGhost(cn) {
 				hr.logger.Info("Forgetting noaddr phantom node from cluster",
 					"nodeID", cn.ID, "addr", cn.Addr, "flags", cn.Flags)
-				hr.forgetFromAllPeers(ctx, nodes, password, cn.ID)
+				hr.forgetEverywhere(ctx, nodes, password, topology, cn.ID)
 				forgot = true
 				continue
 			}
-			hr.logger.Warn("Skipping node with empty IP in membership healing", "nodeID", cn.ID, "addr", cn.Addr)
-			continue
+			if !isNoaddrSlotOwner(cn) {
+				hr.logger.Warn("Skipping node with empty IP in membership healing", "nodeID", cn.ID, "addr", cn.Addr)
+				continue
+			}
+			// A noaddr entry that owns slots is a primary that is gone: Redis never marks a node without
+			// an address as failing, so its replica is never promoted and nothing else would ever end
+			// it. It is handled below like the entry of a primary whose pod no longer exists.
 		}
 		_, expected := expectedIPs[cn.IP]
 		// A master in confirmed fail is a dead pod. On ephemeral clusters the recreated pod
@@ -462,7 +642,7 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 			// dead node is no longer anyone's master, lets the FORGET below succeed instead of being
 			// rejected with "Can't forget my master". This is the failover Robin performs when Redis'
 			// own auto-failover is stuck (e.g. the replica exceeded cluster-replica-validity-factor).
-			if hr.promoteReplicaOfDeadMaster(ctx, clusterNodes, expectedIPs, password, cn.ID) {
+			if hr.promoteReplicaOfDeadMaster(ctx, topology, expectedIPs, password, cn.ID) {
 				hr.logger.Info("Promoted a replica of a slot-owning stale node; deferring forget to next cycle",
 					"nodeID", cn.ID, "nodeIP", cn.IP)
 				forgot = true // topology changed — requeue and re-evaluate from the promoted state
@@ -481,7 +661,7 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 		}
 		hr.logger.Info("Forgetting stale node from cluster",
 			"nodeID", cn.ID, "nodeIP", cn.IP, "nodeFlags", cn.Flags, "ownsSlots", ownsSlots, "staleGhost", staleGhost)
-		hr.forgetFromAllPeers(ctx, nodes, password, cn.ID)
+		hr.forgetEverywhere(ctx, nodes, password, topology, cn.ID)
 		forgot = true
 		if ownsSlots {
 			forgotSlotOwner = true
@@ -1474,6 +1654,16 @@ func (hr *HealthReconciler) remediateBalance(ctx context.Context, nodes []health
 }
 
 // --- Helpers ---
+
+// clientAddress returns the host:port clients reach a node of CLUSTER NODES at: its address without
+// the cluster bus port, or the default port when the entry carries none.
+func clientAddress(cn redis.ClusterNode) string {
+	addr, _, _ := strings.Cut(cn.Addr, "@")
+	if _, _, err := net.SplitHostPort(addr); err == nil {
+		return addr
+	}
+	return fmt.Sprintf("%s:%d", cn.IP, redis.DefaultPort)
+}
 
 func extractIP(addr string) string {
 	if idx := strings.Index(addr, ":"); idx > 0 {
