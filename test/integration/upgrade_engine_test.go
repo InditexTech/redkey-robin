@@ -1,0 +1,506 @@
+// SPDX-FileCopyrightText: 2026 INDUSTRIA DE DISEÑO TEXTIL, S.A. (INDITEX, S.A.)
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package integration_test
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	"github.com/inditextech/redkey-robin/internal/redis"
+	"github.com/inditextech/redkey-robin/internal/upgrade"
+)
+
+// The shard-by-shard Rolling N+1 engine runs here against real redis-server processes. upgradeSim
+// plays the StatefulSet: every ordinal is a redis-server; deleting a pod shuts it down (gracefully,
+// like SIGTERM) and starts it again "with the new template", keeping its data directory when the
+// cluster is persistent and wiping it when it is ephemeral. A new engine is built for every step,
+// as a restarted Robin would, so every scenario also proves the upgrade resumes from the record.
+
+const upgradeKeys = 300
+
+type upgradePod struct {
+	server  *redisServer
+	current bool
+	down    bool
+}
+
+type upgradeSim struct {
+	ctx        context.Context
+	p, r       int
+	ephemeral  bool
+	pods       []*upgradePod
+	record     string
+	substatus  []string
+	partitions []int
+}
+
+func startUpgradeServer(name string, ephemeral bool, extra ...string) *redisServer {
+	GinkgoHelper()
+	s := &redisServer{name: name, port: freeRedisPort(), dir: GinkgoT().TempDir()}
+	persistence := "appendonly yes"
+	if ephemeral {
+		persistence = "appendonly no\nsave \"\""
+	}
+	conf := strings.Join([]string{
+		fmt.Sprintf("port %d", s.port),
+		"bind 127.0.0.1",
+		"dir " + s.dir,
+		"logfile " + filepath.Join(s.dir, "redis.log"),
+		"cluster-enabled yes",
+		"cluster-node-timeout 5000",
+		"cluster-require-full-coverage no",
+		"cluster-allow-reads-when-down yes",
+		"cluster-allow-replica-migration no",
+		"cluster-config-file " + filepath.Join(s.dir, "nodes.conf"),
+		persistence,
+		strings.Join(extra, "\n"),
+	}, "\n") + "\n"
+	Expect(os.WriteFile(filepath.Join(s.dir, "redis.conf"), []byte(conf), 0o600)).To(Succeed())
+	s.start()
+	DeferCleanup(func() {
+		if s.cmd != nil && s.cmd.Process != nil {
+			_ = s.cmd.Process.Kill()
+			_ = s.cmd.Wait()
+		}
+	})
+	return s
+}
+
+// newUpgradeSim starts P(1+R) regular pods with the canonical layout and the 1+R extra pods, met
+// into the cluster as empty primaries, and writes upgradeKeys keys.
+func newUpgradeSim(ctx context.Context, p, r int, ephemeral bool) *upgradeSim {
+	GinkgoHelper()
+	requireRedisBinaries()
+	s := &upgradeSim{ctx: ctx, p: p, r: r, ephemeral: ephemeral}
+	regular := p * (1 + r)
+	for o := range regular + 1 + r {
+		srv := startUpgradeServer(fmt.Sprintf("pod-%d", o), ephemeral)
+		s.pods = append(s.pods, &upgradePod{server: srv, current: o >= regular})
+	}
+	primaries := make([]*redisServer, p)
+	for i := range p {
+		primaries[i] = s.pods[i].server
+	}
+	formRedisCluster(ctx, primaries...)
+	for o := p; o < len(s.pods); o++ {
+		meetRedis(ctx, s.pods[0].server, s.pods[o].server)
+	}
+	s.waitConverged()
+	for i := range p {
+		primaryID := s.pods[i].server.id(ctx)
+		for j := range r {
+			Expect(s.pods[p+i*r+j].server.client().ClusterReplicate(ctx, primaryID)).To(Succeed())
+		}
+	}
+	s.waitLinked()
+	writeRedisKeys(ctx, s.pods[0].server, upgradeKeys)
+	return s
+}
+
+func (s *upgradeSim) live() []*redisServer {
+	var out []*redisServer
+	for _, p := range s.pods {
+		if !p.down {
+			out = append(out, p.server)
+		}
+	}
+	return out
+}
+
+func (s *upgradeSim) waitConverged() {
+	GinkgoHelper()
+	waitRedisConverged(s.ctx, s.live()...)
+}
+
+// waitLinked waits until every replica has completed its sync.
+func (s *upgradeSim) waitLinked() {
+	GinkgoHelper()
+	eventuallyRedis(func(g Gomega) {
+		for _, srv := range s.live() {
+			st, err := srv.client().GetSelfState(s.ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			if !st.Master {
+				g.Expect(st.LinkUp && !st.Syncing).To(BeTrue(), "%s not synced", srv.name)
+			}
+		}
+	})
+}
+
+// deletePod models Kubernetes deleting the pod and the StatefulSet recreating it with the new
+// template: the server is shut down now and started again on the next listing, on a new port (a
+// recreated pod gets a new IP) and, when ephemeral, without its data or cluster identity.
+func (s *upgradeSim) deletePod(ordinal int) {
+	GinkgoHelper()
+	p := s.pods[ordinal]
+	if p.down {
+		return
+	}
+	p.server.stop()
+	if s.ephemeral {
+		entries, err := os.ReadDir(p.server.dir)
+		Expect(err).NotTo(HaveOccurred())
+		for _, e := range entries {
+			if e.Name() != "redis.conf" && e.Name() != "redis.log" {
+				Expect(os.RemoveAll(filepath.Join(p.server.dir, e.Name()))).To(Succeed())
+			}
+		}
+	}
+	confPath := filepath.Join(p.server.dir, "redis.conf")
+	conf, err := os.ReadFile(confPath)
+	Expect(err).NotTo(HaveOccurred())
+	newPort := freeRedisPort()
+	oldLine, newLine := fmt.Sprintf("port %d\n", p.server.port), fmt.Sprintf("port %d\n", newPort)
+	conf = []byte(strings.Replace(string(conf), oldLine, newLine, 1))
+	Expect(os.WriteFile(confPath, conf, 0o600)).To(Succeed())
+	p.server.port = newPort
+	p.current, p.down = true, true
+}
+
+func (s *upgradeSim) Pods(context.Context) ([]upgrade.PodInput, error) {
+	out := make([]upgrade.PodInput, 0, len(s.pods))
+	for o, p := range s.pods {
+		if p.down {
+			p.server.start()
+			p.down = false
+			out = append(out, upgrade.PodInput{Ordinal: o, Exists: false})
+			continue
+		}
+		out = append(out, upgrade.PodInput{Ordinal: o, Exists: true, Ready: true, Current: p.current, Addr: p.server.addr()})
+	}
+	return out, nil
+}
+
+func (s *upgradeSim) DeletePod(_ context.Context, ordinal int) error {
+	s.deletePod(ordinal)
+	return nil
+}
+
+// HealMembership mirrors Robin's membership healing: it forgets slotless entries whose address is
+// no longer a live pod (the previous identity of a recreated pod) and meets live pods the cluster
+// does not know. A slot-owning entry is left to Redis' own failover.
+func (s *upgradeSim) HealMembership(ctx context.Context) (bool, error) {
+	live := s.live()
+	liveAddrs := map[string]bool{}
+	for _, srv := range live {
+		liveAddrs[srv.addr()] = true
+	}
+	changed := false
+	ref := live[0].client()
+	nodes, err := ref.GetClusterNodes(ctx)
+	if err != nil {
+		return false, err
+	}
+	known := map[string]bool{}
+	for _, n := range nodes {
+		known[n.ID] = true
+		addr, _, _ := strings.Cut(n.Addr, "@")
+		if strings.Contains(n.Flags, "myself") || liveAddrs[addr] || redis.OwnsSlots(n.Slots) {
+			continue
+		}
+		for _, srv := range live {
+			_ = srv.client().ClusterForget(ctx, n.ID)
+		}
+		changed = true
+	}
+	for _, srv := range live {
+		id, _ := srv.client().ClusterMyID(ctx)
+		if !known[id] {
+			_ = ref.ClusterMeet(ctx, "127.0.0.1", srv.port)
+			changed = true
+		}
+	}
+	if changed {
+		time.Sleep(time.Second)
+	}
+	return changed, nil
+}
+
+func (s *upgradeSim) LoadRecord(context.Context) (*upgrade.Record, error) {
+	if s.record == "" {
+		return nil, nil
+	}
+	return upgrade.DecodeRecord(s.record)
+}
+
+func (s *upgradeSim) SaveRecord(_ context.Context, rec *upgrade.Record) error {
+	enc, err := rec.Encode()
+	s.record = enc
+	return err
+}
+
+func (s *upgradeSim) DeleteRecord(context.Context) error {
+	s.record = ""
+	return nil
+}
+
+func (s *upgradeSim) SetStatus(_ context.Context, substatus string, partition int) {
+	if len(s.substatus) == 0 || s.substatus[len(s.substatus)-1] != substatus {
+		s.substatus = append(s.substatus, substatus)
+	}
+	if len(s.partitions) == 0 || s.partitions[len(s.partitions)-1] != partition {
+		s.partitions = append(s.partitions, partition)
+	}
+}
+
+func (s *upgradeSim) engine() *upgrade.Engine {
+	return upgrade.NewEngine(upgrade.Config{
+		Primaries: s.p, ReplicasPerPrimary: s.r, Ephemeral: s.ephemeral,
+		ConfigName: "cfg", ConfigUID: "uid", FailoverTimeout: 10 * time.Second,
+	}, s)
+}
+
+func (s *upgradeSim) currentRecord() *upgrade.Record {
+	rec, _ := s.LoadRecord(s.ctx)
+	return rec
+}
+
+// run steps a new engine each time until the upgrade is done, calling hook before every step.
+func (s *upgradeSim) run(hook func(rec *upgrade.Record)) {
+	GinkgoHelper()
+	deadline := time.Now().Add(4 * time.Minute)
+	for time.Now().Before(deadline) {
+		if hook != nil {
+			hook(s.currentRecord())
+		}
+		res, err := s.engine().Step(s.ctx)
+		if err != nil {
+			GinkgoWriter.Printf("step error (retried): %v\n", err)
+		}
+		if res.Wait != "" {
+			GinkgoWriter.Printf("waiting: %s\n", res.Wait)
+		}
+		Expect(res.Blocked).To(BeEmpty())
+		if res.Done {
+			return
+		}
+		if !res.Progress {
+			time.Sleep(300 * time.Millisecond)
+		}
+	}
+	Fail(fmt.Sprintf("upgrade did not finish; record %s", s.record))
+}
+
+// shardRanges returns the slot ranges of every slot owner, keyed by its ordinal.
+func (s *upgradeSim) shardRanges() map[int]string {
+	GinkgoHelper()
+	out := map[int]string{}
+	for o, p := range s.pods {
+		nodes, err := p.server.client().GetClusterNodes(s.ctx)
+		Expect(err).NotTo(HaveOccurred())
+		for _, n := range nodes {
+			if strings.Contains(n.Flags, "myself") && strings.Contains(n.Flags, "master") && redis.OwnsSlots(n.Slots) {
+				out[o] = n.Slots
+			}
+		}
+	}
+	return out
+}
+
+func sortedValues(m map[int]string) []string {
+	return slices.Sorted(func(yield func(string) bool) {
+		for _, v := range m {
+			if !yield(v) {
+				return
+			}
+		}
+	})
+}
+
+// expectUpgraded checks the end state: same slot ranges as before, P shards on regular pods with R
+// synced replicas each, every pod on the new template, extra pods empty, and every key readable.
+func (s *upgradeSim) expectUpgraded(rangesBefore map[int]string) {
+	GinkgoHelper()
+	regular := s.p * (1 + s.r)
+	var ranges map[int]string
+	eventuallyRedis(func(g Gomega) {
+		ranges = s.shardRanges()
+		g.Expect(sortedValues(ranges)).To(Equal(sortedValues(rangesBefore)), "slot ranges changed")
+	})
+	for o := range ranges {
+		Expect(o).To(BeNumerically("<", regular), "shard served by extra pod %d", o)
+	}
+	ids := map[string]int{}
+	for o := range ranges {
+		ids[s.pods[o].server.id(s.ctx)] = o
+	}
+	eventuallyRedis(func(g Gomega) {
+		replicas := map[int]int{}
+		for o := range regular {
+			st, err := s.pods[o].server.client().GetSelfState(s.ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			if !st.Master {
+				owner, ok := ids[st.MasterID]
+				g.Expect(ok).To(BeTrue(), "pod %d replicates a non-owner", o)
+				g.Expect(st.LinkUp && !st.Syncing).To(BeTrue(), "pod %d not synced", o)
+				replicas[owner]++
+			}
+		}
+		for o := range ranges {
+			g.Expect(replicas[o]).To(Equal(s.r), "replicas of shard on pod %d", o)
+		}
+	})
+	for o, p := range s.pods {
+		Expect(p.current).To(BeTrue(), "pod %d still runs the previous template", o)
+		if o >= regular {
+			st, err := p.server.client().GetSelfState(s.ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(st.Master && st.Slots == 0 && st.Keys == 0).To(BeTrue(), "extra pod %d not released", o)
+		}
+	}
+	expectRedisKeysReadable(s.ctx, s.pods[0].server, upgradeKeys)
+}
+
+// failoverTo promotes a synced replica with a coordinated failover, as a planned failover would.
+func (s *upgradeSim) failoverTo(ordinal int) {
+	GinkgoHelper()
+	c := s.pods[ordinal].server.client()
+	Expect(c.ClusterFailover(s.ctx)).To(Succeed())
+	eventuallyRedis(func(g Gomega) {
+		st, err := c.GetSelfState(s.ctx)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(st.Master && st.Slots > 0).To(BeTrue())
+	})
+	s.waitLinked()
+}
+
+// ownerIn returns the ordinal among pods that owns slots, or -1.
+func (s *upgradeSim) ownerIn(pods []int) int {
+	for _, o := range pods {
+		if s.pods[o].down {
+			continue
+		}
+		st, err := s.pods[o].server.client().GetSelfState(s.ctx)
+		if err == nil && st.Master && st.Slots > 0 {
+			return o
+		}
+	}
+	return -1
+}
+
+var _ = Describe("Shard-by-shard Rolling N+1 upgrade engine (real Redis)", Label("redis", "upgrade"), func() {
+	ctx := context.Background()
+
+	It("upgrades a canonical ephemeral cluster with replicas", func() {
+		s := newUpgradeSim(ctx, 3, 1, true)
+		before := s.shardRanges()
+		s.run(nil)
+		s.expectUpgraded(before)
+		Expect(s.substatus).To(ContainElements(upgrade.SubstatusSyncingReplicas, upgrade.SubstatusFailingOver,
+			upgrade.SubstatusRollingUpdate, upgrade.SubstatusReleasingExtraNodes, upgrade.SubstatusRemovingExtraNode))
+		Expect(s.partitions).To(HaveExactElements(2, 1, 0))
+	})
+
+	It("upgrades a persistent cluster whose roles were swapped by a failover", func() {
+		s := newUpgradeSim(ctx, 3, 1, false)
+		s.failoverTo(3) // pod 3 now serves the shard of pod 0
+		before := s.shardRanges()
+		s.run(nil)
+		s.expectUpgraded(before)
+	})
+
+	It("upgrades an ephemeral cluster with a single primary", func() {
+		s := newUpgradeSim(ctx, 1, 1, true)
+		before := s.shardRanges()
+		s.run(nil)
+		s.expectUpgraded(before)
+	})
+
+	It("upgrades a persistent cluster without replicas", func() {
+		s := newUpgradeSim(ctx, 3, 0, false)
+		before := s.shardRanges()
+		s.run(nil)
+		s.expectUpgraded(before)
+	})
+
+	It("keeps every key when the source primary is deleted during a transfer (ephemeral)", func() {
+		s := newUpgradeSim(ctx, 3, 1, true)
+		before := s.shardRanges()
+		deleted := false
+		s.run(func(rec *upgrade.Record) {
+			if deleted || rec == nil || rec.Phase != upgrade.PhaseTransfer || rec.Final || rec.Step != 1 {
+				return
+			}
+			if owner := s.ownerIn(rec.Source); owner >= 0 {
+				deleted = true
+				s.deletePod(owner)
+			}
+		})
+		Expect(deleted).To(BeTrue())
+		s.expectUpgraded(before)
+	})
+
+	It("keeps every key when the promoted primary is deleted right after the failover (persistent)", func() {
+		s := newUpgradeSim(ctx, 3, 1, false)
+		before := s.shardRanges()
+		deleted := false
+		s.run(func(rec *upgrade.Record) {
+			if deleted || rec == nil || rec.Phase != upgrade.PhaseRecycle || rec.Final || rec.Step != 1 {
+				return
+			}
+			if owner := s.ownerIn(rec.Destination); owner >= 0 {
+				deleted = true
+				s.deletePod(owner)
+			}
+		})
+		Expect(deleted).To(BeTrue())
+		s.expectUpgraded(before)
+	})
+
+	It("reports whether a replica holds a complete copy before promoting it", func() {
+		requireRedisBinaries()
+		m := startUpgradeServer("primary", false)
+		a := startUpgradeServer("synced-replica", false)
+		b := startUpgradeServer("new-replica", false)
+		formRedisCluster(ctx, m)
+		meetRedis(ctx, m, a)
+		meetRedis(ctx, m, b)
+		waitRedisConverged(ctx, m, a, b)
+		writeRedisKeys(ctx, m, 50)
+		Expect(a.client().ClusterReplicate(ctx, m.id(ctx))).To(Succeed())
+		eventuallyRedis(func(g Gomega) {
+			_, synced, err := a.client().ReplicaSyncedOffset(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(synced).To(BeTrue())
+		})
+		// The primary waits repl-diskless-sync-delay (5s) before the transfer, so a replica attached
+		// now has not loaded any data yet.
+		Expect(b.client().ClusterReplicate(ctx, m.id(ctx))).To(Succeed())
+		_, synced, err := b.client().ReplicaSyncedOffset(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(synced).To(BeFalse(), "a replica still waiting for its first full sync holds no copy")
+		_, synced, err = m.client().ReplicaSyncedOffset(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(synced).To(BeFalse(), "a primary is not a replica")
+	})
+
+	It("refuses to reset, recycle or promote against the guards", func() {
+		s := newUpgradeSim(ctx, 3, 1, false)
+		pods, err := s.Pods(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		snap := upgrade.Inspect(ctx, 3, 1, pods, "")
+		e := s.engine()
+		// Pod 0 serves a shard: never reset or recycled.
+		Expect(e.Execute(ctx, snap, upgrade.Action{Kind: upgrade.ActionReset, Pod: 0, Owner: -1})).
+			To(MatchError(ContainSubstring("owns")))
+		Expect(e.Execute(ctx, snap, upgrade.Action{Kind: upgrade.ActionRecycle, Pod: 0, Owner: -1})).
+			To(MatchError(ContainSubstring("owns")))
+		// Pod 3 replicates pod 0; recycling it requires the protectors to replicate pod 0.
+		Expect(e.Execute(ctx, snap, upgrade.Action{Kind: upgrade.ActionRecycle, Pod: 3, Owner: 0, Protectors: []int{6}})).
+			To(MatchError(ContainSubstring("not a synced replica")))
+		// Pod 6 is an empty primary, not a replica of pod 0: no failover.
+		Expect(e.Execute(ctx, snap, upgrade.Action{Kind: upgrade.ActionFailover, Pod: 6, Target: 0})).
+			To(MatchError(ContainSubstring("not a synced replica")))
+		Expect(s.shardRanges()).To(HaveLen(3))
+		expectRedisKeysReadable(ctx, s.pods[0].server, upgradeKeys)
+	})
+})

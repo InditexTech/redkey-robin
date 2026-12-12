@@ -48,6 +48,7 @@ Key paths to understand before changing code:
 - `internal/kubernetes/`: Kubernetes client helpers and cluster interactions.
 - `internal/metrics/`: Prometheus collection and export logic.
 - `internal/reconciler/`: config selection, state transitions, and reconciliation loop.
+- `internal/upgrade/`: shard-by-shard Rolling N+1 engine (pure planner, step record, executor).
 - `internal/redis/`: Redis connectivity, INFO/CLUSTER parsing, and helpers.
 - `test/integration/`: envtest-based integration coverage.
 
@@ -215,7 +216,7 @@ There is currently no dedicated e2e target in this repository. Treat `make test-
 
 ## Upgrade Reconciler — Critical Design Knowledge
 
-The upgrade state machine in `internal/reconciler/upgrade_reconciler.go` is the most complex reconciler. This section documents hard-won invariants that must be preserved.
+The Rolling N+1 upgrade is split between `internal/reconciler/upgrade_reconciler.go` (Kubernetes side: template, scale up/down, substatus) and the `internal/upgrade` package (the shard-by-shard engine). This section documents invariants that must be preserved.
 
 ### Strategy Selection
 
@@ -225,74 +226,72 @@ fastUpgradeEligible = Ephemeral && ReplicasPerPrimary == 0 && PurgeKeysOnRebalan
 
 All three conditions are required. **Clusters with replicas always use Rolling N+1**, even if ephemeral and purgeKeys is true.
 
-### Rolling N+1 State Machine
+### Rolling N+1: shard by shard, by replication and coordinated failover
+
+A **shard** is a primary that owns slots plus the replicas that follow it. The upgrade never migrates slots. For each shard, a **reserve** of 1+R pods that already run the new template:
+
+1. attaches as replicas of the shard's current primary (`CLUSTER REPLICATE`) and completes a full sync (`SyncingReplicas`);
+2. receives the shard with a **coordinated** `CLUSTER FAILOVER` on its lowest ordinal (`FailingOver`): Redis pauses the old primary's clients and promotes the replica only once it processed the whole replication stream;
+3. once the new primary has R synced replicas from the reserve, the shard's previous pods are freed (`RollingUpdate`): pods on the old revision are deleted (persistent ones are reset to pristine first), pods already on the new revision are reset in place. They become the reserve of the next shard.
+
+The first reserve is the extra pods (ordinals `P(1+R) .. P(1+R)+R`). The shard left on them is handed over the same way at the end (`ReleasingExtraNodes`), the extra pods are reset and forgotten, and `RemovingExtraNode` scales down.
 
 ```
-handleUpgradeStart → handleUpgradeScalingUp → handleUpgradeResharding ⟷ handleUpgradeRollingUpdate → handleUpgradeEnding → handleUpgradeScalingDown
+AddingExtraNode → [SyncingReplicas → FailingOver → RollingUpdate] × P → ReleasingExtraNodes → RemovingExtraNode
 ```
 
-Substatus values (from operator API):
-- `AddingExtraNode` → `DrainingNode` ⟷ `RollingUpdate` → `MovingLastSlots` → `RemovingExtraNode`
+`status.substatus.upgradingPartition` counts down the shards still to upgrade (P-1..0). Robin defines the new substatus strings in `internal/upgrade` instead of importing them from the operator API, so it does not depend on an operator release that adds them. `DrainingNode` and `MovingLastSlots` are written only by Robin 0.2.x (slot-migration upgrade): this version stops on them, and on `RollingUpdate` without a record, instead of guessing.
+
+### Roles come from the live topology, never from ordinals
+
+Ordinals only identify pods and order the walk (the shard whose lowest ordinal is highest goes first, which on a canonical layout is primaries P-1..0). Never derive a role, a destination or a set of replicas from an ordinal formula: failovers, scale-ups (a new primary lands on a high ordinal) and pods recreated during the upgrade all break such formulas. That assumption was the root cause of #92.
+
+### Step record: resumable after any restart
+
+`internal/upgrade.Engine` keeps no state between reconciles. The progress lives in the ConfigMap `<cluster>-upgrade-state` (owned by the Redkey): config name and UID, phase (`Transfer`, `Recycle`, `Done`), final flag, step, and the **ordinals** of the source and destination pods. Every reconcile re-identifies, inside those sets, which pod owns the slots and which pods replicate it. Rules:
+
+- Persist the record **before** the action that depends on it, in a single write. The substatus is a best-effort mirror written afterwards.
+- Every action must be idempotent: deleting a pod only while it runs the old revision, resetting only a pod that is not clean, attaching only a pod that does not already replicate the owner.
+- A record of another configuration is discarded. Without a record, a shard with more than R replicas means an interrupted transfer: block instead of guessing.
+- The record is deleted when the upgrade reaches Ready.
+
+### Data-safety guards (executor)
+
+Right before acting, the executor re-reads the pods' own state (`redis.SelfState`) and refuses to:
+
+- reset or recycle a pod that owns slots;
+- reset or recycle a pod of a shard unless its owner still owns slots and every protector is a synced replica of it (`master_link_status:up`, no sync in progress);
+- fail over to a pod that is not a synced replica of the shard owner; `FORCE` and `TAKEOVER` are never used for a planned transfer.
+
+Membership healing during the upgrade (`healTopology` → `HealMembership`) may promote a replica of a dead primary with `TAKEOVER`; `promoteReplicaOfDeadMaster` only considers replicas that completed their full sync and picks the highest offset, so a reserve pod still syncing is never promoted.
+
 ### Update Strategy: OnDelete + Manual Pod Deletion
 
-The upgrade uses **OnDelete** StatefulSet update strategy (not RollingUpdate with partition). This ensures:
-- **No pods are recreated automatically** when the template is updated
-- Only specifically targeted pods (drained primaries + their replicas) are deleted and recreated
-- Replicas of primaries that still hold slots are **never disrupted**, preserving HA
-
-The reconciler controls pod recreation by:
-1. Calling `kubernetes.DeletePod()` on the drained primary
-2. Calling `kubernetes.DeletePod()` on each replica of that specific primary (via `recycleReplicasForPrimary`)
-3. At the end (`handleUpgradeScalingDown`), restoring `RollingUpdate` strategy with partition=0
-### StatefulSet Layout (with replicas)
-
-For `primaries=P`, `replicasPerPrimary=R`:
-- Pods `0 .. P-1` → primaries
-- Pods `P .. P+P*R-1` → replicas (pod `P+i*R+j` is replica `j` of primary `i`)
-- Pods `P+P*R` → extra primary (new image)
-- Pods `P+P*R+1 .. P+P*R+R` → extra replicas (new image)
-
-**Key formula**: `totalMembers = primaries + primaries * replicasPerPrimary`. This is used everywhere — scale calculations, CLUSTER MEET ranges, CLUSTER FORGET iteration. Getting this wrong (e.g., using just `primaries`) was the root cause of 5 bugs fixed in June 2025.
-
-### Pivot Pattern (destination logic)
-
-Slots do NOT always go to/from the extra node. Instead:
-- **First reshard** (partition = P-1): slots move TO the extra primary (ordinal = `P + P*R`)
-- **Subsequent reshards** (partition < P-1): slots move to `partition + 1` (the previously recycled primary that already has the new image)
-- **Ending phase**: slots move FROM the extra primary BACK to node 0
-
-This ensures each slot migrates exactly twice and each recycled node is immediately productive.
-
-### Common Bugs to Watch For (replica-aware clusters)
-
-1. **Extra replica must be explicitly attached**: After `CLUSTER MEET` for the extra pods, run `CLUSTER REPLICATE` on the extra replica to attach it to the extra primary. Without this, the extra replica joins as a master (cluster gets P+2 masters instead of P+1).
-
-2. **Ordinal calculations must use `P + P*R`**, not just `P`:
-   - `handleUpgradeResharding` first dest: `primaries + primaries*replicasPerPrimary`
-   - `handleUpgradeEnding` extra ordinal: `primaries + primaries*replicasPerPrimary`
-   - `handleUpgradeRollingUpdate` seed: `primaries + primaries*replicasPerPrimary` (the extra primary is the seed for meeting recycled nodes back)
-
-3. **`forgetReplicasOfNode`** must actually call `CLUSTER FORGET` via `forgetNodeFromAll` for each replica, not just log. **`forgetNodeFromAll` / `forgetFailedNodes` / `forgetExtraReplicas`** must iterate over ALL cluster members (primaries + replicas + extras), not just primaries. A FORGET issued only to primaries leaves stale entries in replica gossip tables.
-
-4. **Seed node for CLUSTER MEET after rolling update**: Must be the extra primary (ordinal `P+P*R`), NOT one of the original primaries. Original primaries get recycled and temporarily lose their cluster state; the extra primary is the only node guaranteed to remain stable throughout the entire upgrade.
-
-5. **`CLUSTER FIX` before every reshard**: Required to clear any stuck open/importing slots from a previous partial reshard that was interrupted.
-
-6. **Only recycle drained pairs**: As per the upgrade design (section 6.2 of the technical analysis), only primaries with 0 slots AND their replicas may be recycled. Replicas of primaries that still hold slots must never be restarted. This is enforced by `recycleReplicasForPrimary(ctx, config, primaryOrdinal, password)` which targets a single shard.
-
-7. **No `defer` in loops for Redis clients**: Functions that iterate over primaries/replicas (like `rebalanceReplicas`, `recycleReplicasForPrimary`) must use explicit `.Close()` calls, not `defer`, to avoid connection accumulation across loop iterations. The same applies to one-shot helpers invoked inside the reconcile loop such as `ensurePivotReplica`, which opens a temporary client and must close it manually before returning.
+The upgrade uses **OnDelete** StatefulSet update strategy (not RollingUpdate with partition), so no pod is recreated automatically when the template changes; the engine deletes only the pods it freed. `handleUpgradeScalingDown` restores `RollingUpdate` with partition=0 and only scales down once no extra pod owns slots.
 
 ### Recycle Decision: controller-revision-hash, not image
 
-`handleUpgradeRollingUpdate` decides whether a pod still needs recycling by comparing the StatefulSet's `Status.UpdateRevision` (desired revision) against each pod's `controller-revision-hash` label (the revision the pod was created with), via `kubernetes.GetStatefulSetUpdateRevision` and `kubernetes.GetPodControllerRevisionHash`. **Do not gate recycling on the container image alone** — any spec change (resources, labels, annotations, redisConfig, env, etc.) bumps the revision and must trigger a recycle. The `PodTemplateHashLabel` constant (`"controller-revision-hash"`) is the native StatefulSet mechanism; reusing it keeps Robin consistent with `kubectl rollout`.
+Whether a pod runs the new template is decided by comparing its `controller-revision-hash` label with the StatefulSet's `Status.UpdateRevision`, read only once the controller observed the latest generation (`GetStatefulSetUpdateRevisionObserved`). **Do not gate recycling on the container image alone** — any spec change (resources, labels, annotations, redisConfig, env, etc.) bumps the revision and must trigger a recycle.
 
-### HA / Data-Safety Invariants in Rolling Update
+### Scale-down respects the surviving ordinals
 
-These guard against data loss and split-brain during the rolling phase; never remove them:
+The StatefulSet shrink deletes the highest ordinals. `planScaleDown` keeps shards whose primary survives (`ordinal < targetTotal`) first, then shards with a surviving replica, which is promoted with a coordinated failover (`FailingOver`) before any drain. Every primary that is not kept gets weight 0 in the drain rebalance. Only pods the shrink deletes are forgotten and shut down; every other survivor becomes a replica.
 
-1. **Wait for replica resync before advancing**: After `CLUSTER REPLICATE`, call `waitReplicaSynced` which polls `ReplicaLinkUp` (parses `INFO replication` → `master_link_status:up`). Advancing before the replica is in sync risks promoting an empty replica on failover.
-2. **Cluster check per iteration**: Run `ClusterCheck` before moving to the next partition. A partition must not advance while slots are open/importing or gossip has not converged.
-3. **Flush + persist on persistent clusters**: For non-ephemeral (PVC-backed) clusters, drained nodes are cleaned with `flushAndPersistNode` (`FLUSHALL` then synchronous `SAVE`) so the recycled pod does not reload stale slot data from its RDB on restart. Skipped for ephemeral clusters (nothing on disk).
+### Scale-up and replica attachment follow the same rule
+
+Scale-up reads the cluster membership from the most complete `CLUSTER NODES` view among the nodes (`referenceView`), never from ordinal 0: a primary pod recreated empty is a cluster of one node until it is met again, and reading the membership from it classifies every other node as new, after which the flow forms the cluster from scratch. `setReplicas` decides with `planReplicaAssignments`, which keeps every replica on the primary it already follows while that primary has room and only places the others on primaries that are short. Pointing a replica that holds data at another primary (or at an empty node) wipes it with a full resynchronization, so an attach that assigns by position in a list destroys the only copy of a shard when a fault reshuffles the nodes. Both were found by the chaos soak (`test/chaos` in the operator repository) as data loss while replicas were added and a primary on ordinal 0 was deleted.
+
+### A replica without its link is not redundancy
+
+`health.Report.ReplicaLinksOK` is true only when every replica has `master_link_status:up`; it is part of `Healthy` and is published as the `ReplicasLinked` condition. `ReplicaSpreadOK` only checks that replicas are attached to the right primaries, so a replica that never connected, or that keeps following the IP of a previous pod of its primary, used to pass every check while the shard had a single copy (seen for more than 13 minutes with `Healthy=True`). `remediateReplicaLinks` re-attaches such a replica with `CLUSTER REPLICATE`, which makes Redis read the primary's current address: at once when the address it follows is not the one the cluster has for its primary, otherwise after the link has been down for `replicaLinkGrace`, at most once per `replicaRelinkRetry`. Re-attaching more often interrupts the replica's own reconnection, and a replica loading a full synchronization is never touched. `ReplicasLinked` mirrors an operator API constant that Robin defines on its own so it does not depend on an operator release.
+
+### A node's own address in `CLUSTER NODES` is not reliable
+
+A node restarted from its `nodes.conf` under another IP (a pod recreated on its PVC) keeps listing its old address for itself, and one that never learned its IP lists none, until a `CLUSTER MEET` reaches it; its peers show the right one. `Client.GetClusterNodes` therefore replaces the `IP` and `Addr` of the `myself` entry with the address the client dialled (`withSelfAddress`). Do not compare the `myself` entry with the live pod IPs by any other means: membership healing used to take its seed for a ghost, force-promote the replica of its shard (`TAKEOVER`) and forget it from the cluster, which on a persistent cluster after an upgrade left a scale-up unable to finish. Parse `CLUSTER NODES` output without going through `GetClusterNodes` only when the `myself` address does not matter.
+
+### Atomic slot migration (scaling only)
+
+`redis-cli` 8.10+ uses atomic slot migration (`CLUSTER MIGRATION IMPORT`) for `--cluster rebalance/reshard` when every node runs Redis 8.4+. The task runs inside Redis and outlives `redis-cli`: a retry while it runs fails with `overlapping import exists`, and a task whose source dies re-resolves to the promoted replica and completes (see `test/integration/asm_rebalance_test.go`). The plain retry of `rebalanceWithRetry` is therefore enough.
 
 ### Shutdown / Close Convention
 
@@ -300,17 +299,13 @@ Resources that own background goroutines or pooled Redis connections expose an i
 
 ### Testing the Upgrade
 
+- `internal/upgrade/planner_test.go`: a topology simulator drives `Plan` to completion over canonical and non-canonical layouts (swapped roles, scaled-up primaries, R=0/1/2) and disruptions (pods deleted while syncing or right after a failover, shards failing over), checking after every step that each shard keeps a copy of its data.
+- `test/integration/upgrade_engine_test.go`: the engine against real `redis-server` processes, with a new engine for every step (as a restarted Robin) and recreated pods on new ports.
+- E2E in `../redkey-operator/test/e2e`: label `upgrade` (`upgrade_test.go`, `upgrade_swapped_roles_test.go`, `upgrade_disruptions_test.go`).
+
 ```shell
-# E2E with replicas (the critical path):
-cd ../redkey-operator && go test ./test/e2e/ -v -ginkgo.v \
-  -ginkgo.label-filter="upgrade" -ginkgo.focus="with replicas" -timeout 20m
-
-# E2E without replicas:
-cd ../redkey-operator && go test ./test/e2e/ -v -ginkgo.v \
-  -ginkgo.label-filter="upgrade" -ginkgo.focus="without replicas" -timeout 15m
+cd ../redkey-operator && make test-e2e LABEL='upgrade' TEST_PARALLEL_PROCESS=2
 ```
-
-The E2E tests create a 3-primary cluster, write 50 keys, trigger an image upgrade, and verify all keys survive. The "with replicas" test uses `replicasPerPrimary: 1` (8 pods total during upgrade: 3P + 3R + 1 extra P + 1 extra R).
 
 ### Image Build & Load for E2E
 

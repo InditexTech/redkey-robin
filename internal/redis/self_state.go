@@ -1,0 +1,123 @@
+// SPDX-FileCopyrightText: 2026 INDUSTRIA DE DISEÑO TEXTIL, S.A. (INDITEX, S.A.)
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package redis
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// SelfState is a node's own view of its role, the slots it owns, its dataset and, for a replica,
+// its replication link. The Rolling N+1 upgrade inspects every pod with it to identify each shard's
+// primary and replicas from the live topology instead of the StatefulSet ordinals.
+type SelfState struct {
+	// ID is the node's cluster ID.
+	ID string
+	// Master reports whether the node is a primary.
+	Master bool
+	// MasterID is the ID of the primary a replica follows (empty for a primary).
+	MasterID string
+	// Slots is the number of slots the node owns, ignoring migrating/importing markers.
+	Slots int
+	// Keys is the number of keys held by the node (DBSIZE).
+	Keys int64
+	// LinkUp reports whether a replica's link to its primary is up (master_link_status:up).
+	LinkUp bool
+	// Syncing reports whether a replica is still loading the full synchronization from its primary
+	// (master_sync_in_progress:1).
+	Syncing bool
+	// Nodes is the node's CLUSTER NODES view, used to check whether it knows a given node.
+	Nodes []ClusterNode
+}
+
+// Knows reports whether the node's cluster view contains id outside of the handshake phase.
+func (s SelfState) Knows(id string) bool {
+	for _, n := range s.Nodes {
+		if n.ID == id && !strings.Contains(n.Flags, "handshake") && !strings.Contains(n.Flags, "noaddr") {
+			return true
+		}
+	}
+	return false
+}
+
+// GetSelfState reads the node's role and slots from its own CLUSTER NODES entry, its replication
+// link from INFO replication and its key count from DBSIZE.
+func (c *Client) GetSelfState(ctx context.Context) (SelfState, error) {
+	var state SelfState
+
+	nodes, err := c.GetClusterNodes(ctx)
+	if err != nil {
+		return state, err
+	}
+	found := false
+	for _, n := range nodes {
+		if !strings.Contains(n.Flags, "myself") {
+			continue
+		}
+		state.ID = n.ID
+		state.Master = strings.Contains(n.Flags, "master")
+		if !state.Master && n.Primary != "-" {
+			state.MasterID = n.Primary
+		}
+		state.Slots = CountSlotsFromRanges(n.Slots)
+		found = true
+		break
+	}
+	if !found {
+		return state, fmt.Errorf("node %s: could not find myself in CLUSTER NODES output", c.addr)
+	}
+	state.Nodes = nodes
+
+	if !state.Master {
+		info, err := c.client.Info(ctx, "replication").Result()
+		if err != nil {
+			return state, fmt.Errorf("INFO replication on %s: %w", c.addr, err)
+		}
+		fields := ParseInfoAll(info)
+		state.LinkUp = fields["master_link_status"] == "up"
+		state.Syncing = fields["master_sync_in_progress"] == "1"
+	}
+
+	size, err := c.client.DBSize(ctx).Result()
+	if err != nil {
+		return state, fmt.Errorf("DBSIZE on %s: %w", c.addr, err)
+	}
+	state.Keys = size
+	return state, nil
+}
+
+// ClusterFailover asks this replica to take over its primary with a coordinated manual failover
+// (CLUSTER FAILOVER without options): the primary pauses its clients, the replica waits until it
+// has processed the primary's whole replication stream and only then is promoted, so no
+// acknowledged write is lost. The command returns as soon as the failover is scheduled; callers
+// must poll the node's role to know when it completed.
+func (c *Client) ClusterFailover(ctx context.Context) error {
+	if err := c.client.Do(ctx, "CLUSTER", "FAILOVER").Err(); err != nil {
+		return fmt.Errorf("CLUSTER FAILOVER on %s: %w", c.addr, err)
+	}
+	return nil
+}
+
+// ReplicaSyncedOffset returns the replication offset a replica has processed and whether it holds a
+// complete copy of its primary's dataset: it is not loading a full synchronization and has
+// processed some of the stream. A replica attached moments ago that has not finished its first full
+// synchronization holds no usable data even though it is listed as a replica.
+func (c *Client) ReplicaSyncedOffset(ctx context.Context) (int64, bool, error) {
+	info, err := c.client.Info(ctx, "replication").Result()
+	if err != nil {
+		return 0, false, fmt.Errorf("INFO replication on %s: %w", c.addr, err)
+	}
+	fields := ParseInfoAll(info)
+	if fields["role"] != replicaRole {
+		return 0, false, nil
+	}
+	offset, err := strconv.ParseInt(fields["slave_repl_offset"], 10, 64)
+	if err != nil {
+		return 0, false, nil
+	}
+	return offset, fields["master_sync_in_progress"] != "1" && offset > 0, nil
+}

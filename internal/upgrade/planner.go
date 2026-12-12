@@ -1,0 +1,491 @@
+// SPDX-FileCopyrightText: 2026 INDUSTRIA DE DISEÑO TEXTIL, S.A. (INDITEX, S.A.)
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package upgrade
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+)
+
+// Input is what Plan needs to decide the next step of an upgrade.
+type Input struct {
+	Snapshot Snapshot
+	// Record is the persisted progress, nil when none exists. A record of another configuration
+	// must not be passed.
+	Record    *Record
+	Config    string
+	ConfigUID string
+}
+
+// Plan decides the next step of the upgrade from the live topology and the persisted record. It is
+// pure: the caller persists Decision.Record before running Decision.Actions.
+func Plan(in Input) Decision {
+	p := planner{t: analyze(in.Snapshot), config: in.Config, configUID: in.ConfigUID}
+	rec := in.Record
+	if rec != nil && !rec.Matches(in.Config, in.ConfigUID) {
+		rec = nil
+	}
+
+	d := Decision{}
+	d.Substatus, d.Partition = p.mirror(rec)
+	if rec != nil && rec.Phase == PhaseDone {
+		d.Done = true
+		return d
+	}
+	if wait := p.notReady(); wait != "" {
+		d.Wait = wait
+		return d
+	}
+	if a, ok := p.strayAction(rec); ok {
+		d.Actions = []Action{a}
+		return d
+	}
+	switch {
+	case rec == nil:
+		return p.planStart(d)
+	case rec.Phase == PhaseTransfer:
+		return p.planTransfer(rec, d)
+	case rec.Phase == PhaseRecycle:
+		return p.planRecycle(rec, d)
+	}
+	d.Blocked = fmt.Sprintf("unknown upgrade record phase %q", rec.Phase)
+	return d
+}
+
+type planner struct {
+	t         topology
+	config    string
+	configUID string
+}
+
+// topology is the live shard layout derived from a snapshot.
+type topology struct {
+	snap Snapshot
+	// owners are the ordinals of the primaries that own slots, ascending.
+	owners []int
+	// members maps each owner to its shard: the owner followed by its replicas, ascending.
+	members map[int][]int
+	// groupOf maps every shard member to its owner.
+	groupOf map[int]int
+	// followed reports, by node ID, whether some pod replicates that node.
+	followed map[string]bool
+}
+
+func analyze(s Snapshot) topology {
+	t := topology{snap: s, members: map[int][]int{}, groupOf: map[int]int{}, followed: map[string]bool{}}
+	ownerByID := map[string]int{}
+	for _, p := range s.Pods {
+		if !p.Reachable || p.ID == "" {
+			continue
+		}
+		if p.Master && p.Slots > 0 {
+			t.owners = append(t.owners, p.Ordinal)
+			ownerByID[p.ID] = p.Ordinal
+			t.members[p.Ordinal] = []int{p.Ordinal}
+			t.groupOf[p.Ordinal] = p.Ordinal
+		}
+		if !p.Master && p.MasterID != "" {
+			t.followed[p.MasterID] = true
+		}
+	}
+	for _, p := range s.Pods {
+		if !p.Reachable || p.Master || p.MasterID == "" {
+			continue
+		}
+		if o, ok := ownerByID[p.MasterID]; ok {
+			t.members[o] = append(t.members[o], p.Ordinal)
+			t.groupOf[p.Ordinal] = o
+		}
+	}
+	return t
+}
+
+func (t topology) pod(ordinal int) Pod { return t.snap.Pods[ordinal] }
+
+func (t topology) isOwner(ordinal int) bool {
+	o, ok := t.groupOf[ordinal]
+	return ok && o == ordinal
+}
+
+// free reports whether the pod holds no shard data: it neither owns slots nor replicates an owner.
+func (t topology) free(ordinal int) bool {
+	_, member := t.groupOf[ordinal]
+	return !member
+}
+
+// clean reports whether the pod is an empty primary nobody replicates, ready to join a reserve.
+func (t topology) clean(ordinal int) bool {
+	p := t.pod(ordinal)
+	return p.Master && p.Slots == 0 && p.Keys == 0 && !t.followed[p.ID]
+}
+
+func (t topology) hasExtra(ordinals []int) bool {
+	return slices.ContainsFunc(ordinals, t.snap.IsExtra)
+}
+
+// pendingShards returns the owners of the shards that still run a pod with the previous template,
+// excluding the shard on the extra pods, in walk order: the shard whose lowest ordinal is highest
+// goes first, which on a canonical layout walks primaries P-1..0.
+func (t topology) pendingShards() []int {
+	var out []int
+	for _, o := range t.owners {
+		m := t.members[o]
+		if t.hasExtra(m) {
+			continue
+		}
+		if slices.ContainsFunc(m, func(x int) bool { return !t.pod(x).Current }) {
+			out = append(out, o)
+		}
+	}
+	slices.SortFunc(out, func(a, b int) int { return slices.Min(t.members[b]) - slices.Min(t.members[a]) })
+	return out
+}
+
+// extraShard returns the owner of the shard served by extra pods, or -1.
+func (t topology) extraShard() int {
+	for _, o := range t.owners {
+		if t.hasExtra(t.members[o]) {
+			return o
+		}
+	}
+	return -1
+}
+
+// mirror returns the substatus and partition that reflect rec on the RedkeyConfig status.
+func (p planner) mirror(rec *Record) (string, int) {
+	switch {
+	case rec == nil:
+		return "", 0
+	case rec.Phase == PhaseDone:
+		return SubstatusRemovingExtraNode, 0
+	case rec.Final:
+		return SubstatusReleasingExtraNodes, 0
+	case rec.Phase == PhaseRecycle:
+		return SubstatusRollingUpdate, rec.Step
+	}
+	for _, o := range p.t.owners {
+		if slices.Contains(rec.Destination, o) {
+			return SubstatusFailingOver, rec.Step
+		}
+	}
+	return SubstatusSyncingReplicas, rec.Step
+}
+
+// notReady explains why some pod cannot take part in the upgrade yet.
+func (p planner) notReady() string {
+	var reasons []string
+	for _, pod := range p.t.snap.Pods {
+		switch {
+		case !pod.Exists:
+			reasons = append(reasons, fmt.Sprintf("pod %d does not exist", pod.Ordinal))
+		case pod.Terminating:
+			reasons = append(reasons, fmt.Sprintf("pod %d is terminating", pod.Ordinal))
+		case !pod.Ready && pod.OOMKilled:
+			reasons = append(reasons, fmt.Sprintf("pod %d is not ready after an OOM kill", pod.Ordinal))
+		case !pod.Ready:
+			reasons = append(reasons, fmt.Sprintf("pod %d is not ready", pod.Ordinal))
+		case !pod.Reachable:
+			reasons = append(reasons, fmt.Sprintf("pod %d is not reachable", pod.Ordinal))
+		}
+	}
+	if len(reasons) == 0 {
+		return ""
+	}
+	return "waiting for pods: " + strings.Join(reasons, ", ")
+}
+
+// strayAction attaches a free pod to a shard that lacks replicas, outside the step in progress. A
+// pod recreated empty (for instance by a node drain) is otherwise left out of every shard and
+// missing from the reserves. Extra pods only rejoin the shard on extra pods and regular pods only
+// regular shards, so the extra pods can always be released as a whole.
+func (p planner) strayAction(rec *Record) (Action, bool) {
+	t := p.t
+	if t.snap.ReplicasPerPrimary == 0 {
+		return Action{}, false
+	}
+	inRecord := map[int]bool{}
+	if rec != nil {
+		for _, x := range append(slices.Clone(rec.Source), rec.Destination...) {
+			inRecord[x] = true
+		}
+	}
+	for _, o := range t.owners {
+		if inRecord[o] || len(t.members[o])-1 >= t.snap.ReplicasPerPrimary {
+			continue
+		}
+		extraShard := t.hasExtra(t.members[o])
+		for _, pod := range t.snap.Pods {
+			x := pod.Ordinal
+			if inRecord[x] || !t.free(x) || pod.OOMKilled || t.snap.IsExtra(x) != extraShard {
+				continue
+			}
+			if pod.Master && pod.Keys > 0 {
+				return Action{Kind: ActionReset, Pod: x, Owner: -1}, true
+			}
+			return Action{Kind: ActionAttach, Pod: x, Target: o}, true
+		}
+	}
+	return Action{}, false
+}
+
+// planStart opens the first step when no record exists: at the start of the upgrade, or after the
+// record was lost between two steps.
+func (p planner) planStart(d Decision) Decision {
+	t := p.t
+	for _, o := range t.owners {
+		if n := len(t.members[o]) - 1; n > t.snap.ReplicasPerPrimary {
+			d.Blocked = fmt.Sprintf("the shard served by pod %d has %d replicas, more than %d: a shard transfer "+
+				"was interrupted and the upgrade record is missing; the upgrade cannot resume safely",
+				o, n, t.snap.ReplicasPerPrimary)
+			return d
+		}
+	}
+	return p.startStep(nil, d)
+}
+
+// startStep persists the record of the next step. reserve proposes the destination pods; when nil
+// or unsuitable, the destination is chosen among free pods running the new template.
+func (p planner) startStep(reserve []int, d Decision) Decision {
+	t := p.t
+	size := 1 + t.snap.ReplicasPerPrimary
+	pending := t.pendingShards()
+	extra := t.extraShard()
+
+	var rec *Record
+	switch {
+	case len(pending) > 0:
+		dest, d2, ok := p.pickReserve(reserve, size, true, d)
+		if !ok {
+			return d2
+		}
+		rec = &Record{Phase: PhaseTransfer, Step: len(pending) - 1, Source: t.members[pending[0]], Destination: dest}
+	case extra >= 0:
+		if t.hasExtra(reserve) {
+			reserve = nil
+		}
+		dest, d2, ok := p.pickReserve(reserve, size, false, d)
+		if !ok {
+			return d2
+		}
+		rec = &Record{Phase: PhaseTransfer, Final: true, Source: t.members[extra], Destination: dest}
+	default:
+		rec = &Record{Phase: PhaseRecycle, Final: true, Source: t.snap.ExtraOrdinals()}
+	}
+	rec.Version, rec.Config, rec.ConfigUID = RecordVersion, p.config, p.configUID
+	rec.Source = slices.Sorted(slices.Values(rec.Source))
+	rec.Destination = slices.Sorted(slices.Values(rec.Destination))
+	d.Record = rec
+	d.Substatus, d.Partition = p.mirror(rec)
+	return d
+}
+
+// pickReserve selects size free pods running the new template as the destination of a step. The
+// proposed reserve is used when it qualifies. Otherwise the extra pods are preferred when allowed
+// (the first step), then the lowest free regular ordinals. Free pods that still carry state are
+// reset first.
+func (p planner) pickReserve(proposed []int, size int, allowExtra bool, d Decision) ([]int, Decision, bool) {
+	t := p.t
+	usable := func(x int) bool {
+		return t.free(x) && t.pod(x).Current && (allowExtra || !t.snap.IsExtra(x))
+	}
+	var dest []int
+	switch {
+	case len(proposed) == size && !slices.ContainsFunc(proposed, func(x int) bool { return !usable(x) }):
+		dest = proposed
+	case allowExtra && !slices.ContainsFunc(t.snap.ExtraOrdinals(), func(x int) bool { return !usable(x) }):
+		dest = t.snap.ExtraOrdinals()
+	default:
+		for _, pod := range t.snap.Pods {
+			if len(dest) < size && usable(pod.Ordinal) && !t.snap.IsExtra(pod.Ordinal) {
+				dest = append(dest, pod.Ordinal)
+			}
+		}
+	}
+	if len(dest) < size {
+		d.Wait = fmt.Sprintf("not enough free pods running the new template to receive the next shard: "+
+			"found %v, need %d", dest, size)
+		return nil, d, false
+	}
+	var resets []Action
+	for _, x := range dest {
+		if !t.clean(x) {
+			resets = append(resets, Action{Kind: ActionReset, Pod: x, Owner: -1})
+		}
+	}
+	if len(resets) > 0 {
+		d.Actions = resets
+		return nil, d, false
+	}
+	return dest, d, true
+}
+
+// shardOwner returns the single primary that owns slots among the pods of a step. ok is false when
+// the decision must stop (d explains why).
+func (p planner) shardOwner(rec *Record, d Decision) (int, Decision, bool) {
+	t := p.t
+	var owners []int
+	for _, x := range append(slices.Clone(rec.Source), rec.Destination...) {
+		if t.isOwner(x) {
+			owners = append(owners, x)
+		}
+	}
+	switch len(owners) {
+	case 1:
+		return owners[0], d, true
+	case 0:
+		for _, x := range append(slices.Clone(rec.Source), rec.Destination...) {
+			if pod := t.pod(x); !pod.Master && pod.MasterID != "" {
+				d.Wait = fmt.Sprintf("no pod of the shard being upgraded (pods %v and %v) owns slots; "+
+					"waiting for Redis to promote one of its replicas", rec.Source, rec.Destination)
+				return -1, d, false
+			}
+		}
+		d.Blocked = fmt.Sprintf("no pod of the shard being upgraded (pods %v and %v) owns slots any more",
+			rec.Source, rec.Destination)
+	default:
+		d.Blocked = fmt.Sprintf("pods %v of the step in progress all own slots; expected a single shard", owners)
+	}
+	return -1, d, false
+}
+
+// attachDestination makes every destination pod a synced replica of the shard owner. It returns the
+// actions to run, or a wait/blocked decision while pods sync. complete is true when nothing is left.
+func (p planner) attachDestination(owner int, dest []int, d Decision) (Decision, bool) {
+	t := p.t
+	var acts []Action
+	var syncing, oom []int
+	for _, x := range dest {
+		if x == owner {
+			continue
+		}
+		pod := t.pod(x)
+		o, member := t.groupOf[x]
+		switch {
+		case member && o == owner:
+			if !pod.LinkUp || pod.Syncing {
+				syncing = append(syncing, x)
+			}
+		case member:
+			d.Blocked = fmt.Sprintf("destination pod %d belongs to the shard served by pod %d", x, o)
+			return d, false
+		case pod.OOMKilled:
+			oom = append(oom, x)
+		case pod.Master && pod.Keys > 0:
+			acts = append(acts, Action{Kind: ActionReset, Pod: x, Owner: -1})
+		default:
+			acts = append(acts, Action{Kind: ActionAttach, Pod: x, Target: owner})
+		}
+	}
+	switch {
+	case len(oom) > 0:
+		d.Wait = fmt.Sprintf("destination pods %v were OOM-killed: the new pod template may not have enough "+
+			"memory for the shard; raise the memory limit or delete the pods to retry", oom)
+	case len(acts) > 0:
+		d.Actions = acts
+	case len(syncing) > 0:
+		d.Wait = fmt.Sprintf("waiting for pods %v to finish syncing with the shard primary (pod %d)", syncing, owner)
+	default:
+		return d, true
+	}
+	return d, false
+}
+
+func (p planner) planTransfer(rec *Record, d Decision) Decision {
+	owner, d, ok := p.shardOwner(rec, d)
+	if !ok {
+		return d
+	}
+	d, complete := p.attachDestination(owner, rec.Destination, d)
+	if !complete {
+		return d
+	}
+	if slices.Contains(rec.Destination, owner) {
+		next := rec.clone()
+		next.Phase = PhaseRecycle
+		d.Record = next
+		d.Substatus, d.Partition = p.mirror(next)
+		return d
+	}
+	if !rec.Final {
+		d.Substatus = SubstatusFailingOver
+	}
+	d.Actions = []Action{{Kind: ActionFailover, Pod: slices.Min(rec.Destination), Target: owner}}
+	return d
+}
+
+func (p planner) planRecycle(rec *Record, d Decision) Decision {
+	t := p.t
+	owner := -1
+	var protectors []int
+	if len(rec.Destination) > 0 {
+		o, d2, ok := p.shardOwner(rec, d)
+		if !ok {
+			return d2
+		}
+		if slices.Contains(rec.Source, o) {
+			// The promoted pod failed and Redis handed the shard back to a source pod.
+			next := rec.clone()
+			next.Phase = PhaseTransfer
+			d.Record = next
+			d.Substatus, d.Partition = p.mirror(next)
+			return d
+		}
+		d2, complete := p.attachDestination(o, rec.Destination, d)
+		if !complete {
+			return d2
+		}
+		owner = o
+		for _, x := range rec.Destination {
+			if x != o {
+				protectors = append(protectors, x)
+			}
+		}
+	}
+
+	targets := slices.Clone(rec.Source)
+	if rec.Final {
+		for _, x := range t.snap.ExtraOrdinals() {
+			if !slices.Contains(targets, x) {
+				targets = append(targets, x)
+			}
+		}
+	}
+	slices.Sort(targets)
+	var acts []Action
+	for _, x := range targets {
+		if slices.Contains(rec.Destination, x) {
+			continue
+		}
+		if t.isOwner(x) {
+			d.Blocked = fmt.Sprintf("pod %d still owns slots and cannot be recycled", x)
+			return d
+		}
+		pod := t.pod(x)
+		switch {
+		case rec.Final && t.snap.IsExtra(x):
+			if !t.clean(x) {
+				acts = append(acts, Action{Kind: ActionReset, Pod: x, Owner: owner, Protectors: protectors})
+			}
+		case !pod.Current:
+			acts = append(acts, Action{Kind: ActionRecycle, Pod: x, Owner: owner, Protectors: protectors})
+		case !t.clean(x):
+			acts = append(acts, Action{Kind: ActionReset, Pod: x, Owner: owner, Protectors: protectors})
+		}
+	}
+	if len(acts) > 0 {
+		d.Actions = acts
+		return d
+	}
+	if rec.Final {
+		next := rec.clone()
+		next.Phase = PhaseDone
+		d.Record = next
+		d.Substatus, d.Partition = p.mirror(next)
+		d.Done = true
+		return d
+	}
+	return p.startStep(rec.Source, d)
+}

@@ -163,13 +163,22 @@ func (s *redisServer) restart() {
 
 func (s *redisServer) stop() {
 	GinkgoHelper()
-	// MaxRetries -1: SHUTDOWN closes the connection, and a retry would only hit a closed port.
-	c := goredis.NewClient(&goredis.Options{Addr: s.addr(), MaxRetries: -1})
-	_ = c.Do(context.Background(), "SHUTDOWN", "SAVE").Err()
-	_ = c.Close()
 	done := make(chan error, 1)
 	go func() { done <- s.cmd.Wait() }()
-	Eventually(done).WithTimeout(redisStartupTimeout).Should(Receive(), "%s did not shut down, log:\n%s", s.name, s.log())
+	// Redis refuses SHUTDOWN while it writes the initial AOF after a full synchronization ("Writing
+	// initial AOF, can't exit") and keeps running, so it is asked again until the process exits.
+	Eventually(func() bool {
+		// MaxRetries -1: SHUTDOWN closes the connection, and a retry would only hit a closed port.
+		c := goredis.NewClient(&goredis.Options{Addr: s.addr(), MaxRetries: -1})
+		_ = c.Do(context.Background(), "SHUTDOWN", "SAVE").Err()
+		_ = c.Close()
+		select {
+		case <-done:
+			return true
+		case <-time.After(redisPollInterval):
+			return false
+		}
+	}).WithTimeout(redisStartupTimeout).Should(BeTrue(), "%s did not shut down, log:\n%s", s.name, s.log())
 	s.cmd = nil
 }
 

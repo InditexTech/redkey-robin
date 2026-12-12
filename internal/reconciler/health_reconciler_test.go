@@ -19,6 +19,8 @@ type fakeHealthClusterClient struct {
 	clusterInfo  *redis.ClusterInfo
 	clusterNodes []redis.ClusterNode
 	clusterCheck *redis.ClusterCheckResult
+	replicaLink  redis.ReplicaLink
+	replicatedTo []string
 }
 
 func (f *fakeHealthClusterClient) GetClusterInfo(context.Context) (*redis.ClusterInfo, error) {
@@ -34,6 +36,15 @@ func (f *fakeHealthClusterClient) ClusterCheck(context.Context) (*redis.ClusterC
 		return &redis.ClusterCheckResult{CommandCodeOutput: 0}, nil
 	}
 	return f.clusterCheck, nil
+}
+
+func (f *fakeHealthClusterClient) GetReplicaLink(context.Context) (redis.ReplicaLink, error) {
+	return f.replicaLink, nil
+}
+
+func (f *fakeHealthClusterClient) ClusterReplicate(_ context.Context, primaryID string) error {
+	f.replicatedTo = append(f.replicatedTo, primaryID)
+	return nil
 }
 
 func (f *fakeHealthClusterClient) Close() error { return nil }

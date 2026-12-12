@@ -17,6 +17,9 @@ type fakeClusterClient struct {
 	clusterInfo  *redis.ClusterInfo
 	clusterNodes []redis.ClusterNode
 	clusterCheck *redis.ClusterCheckResult
+	replicaLink  redis.ReplicaLink
+	replicaErr   error
+	replicatedTo []string
 
 	clusterInfoErr  error
 	clusterNodesErr error
@@ -48,6 +51,15 @@ func (f *fakeClusterClient) ClusterCheck(context.Context) (*redis.ClusterCheckRe
 	copyResult.Errors = append([]string(nil), f.clusterCheck.Errors...)
 	copyResult.Warnings = append([]string(nil), f.clusterCheck.Warnings...)
 	return &copyResult, nil
+}
+
+func (f *fakeClusterClient) GetReplicaLink(context.Context) (redis.ReplicaLink, error) {
+	return f.replicaLink, f.replicaErr
+}
+
+func (f *fakeClusterClient) ClusterReplicate(_ context.Context, primaryID string) error {
+	f.replicatedTo = append(f.replicatedTo, primaryID)
+	return nil
 }
 
 func (f *fakeClusterClient) Close() error { return nil }

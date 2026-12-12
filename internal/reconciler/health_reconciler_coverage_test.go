@@ -30,7 +30,11 @@ func (e *errorHealthClusterClient) GetClusterNodes(context.Context) ([]redis.Clu
 func (e *errorHealthClusterClient) ClusterCheck(context.Context) (*redis.ClusterCheckResult, error) {
 	return nil, e.err
 }
-func (e *errorHealthClusterClient) Close() error { return nil }
+func (e *errorHealthClusterClient) GetReplicaLink(context.Context) (redis.ReplicaLink, error) {
+	return redis.ReplicaLink{}, e.err
+}
+func (e *errorHealthClusterClient) ClusterReplicate(context.Context, string) error { return e.err }
+func (e *errorHealthClusterClient) Close() error                                   { return nil }
 
 func TestHealthReconciler_RemediateClusterCheck_Success(t *testing.T) {
 	// ClusterFix uses redis-cli; we override the CLI factory.
