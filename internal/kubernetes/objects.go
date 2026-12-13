@@ -578,12 +578,68 @@ func buildStatefulSet(clusterName, namespace string, config *redisv1.RedkeyConfi
 		sts.Spec.Template.Spec.Containers[0].Resources = *config.Spec.Resources
 	}
 
+	// A container restarted in place loses the state of an ephemeral node: it must not come back
+	// at the same address with a new identity and no data.
+	if config.Spec.Ephemeral && !config.Spec.IsStandalone() {
+		applyRestartGuard(sts)
+	}
+
 	// Add storage for non-ephemeral clusters
 	if !config.Spec.Ephemeral {
 		addStorage(sts, config, owner)
 	}
 
 	return sts
+}
+
+// redisContainerName is the name of the Redis container of the pods of a cluster.
+const redisContainerName = "redis"
+
+const (
+	// RestartGuardAnnotation marks the pods whose Redis container does not start again after it has
+	// been restarted in place (see applyRestartGuard).
+	RestartGuardAnnotation = "redkey.inditex.dev/restart-guard"
+
+	restartGuardVolume = "restart-guard"
+	restartGuardDir    = "/run/redkey"
+)
+
+// RestartGuardScript is the entrypoint of the Redis container of an ephemeral cluster. It records that
+// the container started in a file of an emptyDir, which survives the restarts of a container and not
+// the recreation of its pod, and refuses to start Redis when the file is already there.
+//
+// An ephemeral node keeps its identity (nodes.conf) and its data in the container: when the container
+// is restarted in place, with a crash or an OOM kill, the pod keeps its IP and the node comes back
+// under a new ID and with no data at the address its replica is connected to. The replica then
+// synchronizes from the empty node and discards its copy of the shard before the cluster has had the
+// time to fail the primary over. Without Redis listening the node fails like any lost pod, its replica
+// is promoted with its data, and Robin recreates the pod (see RecreateRestartedPods).
+func RestartGuardScript(dir, conf string) string {
+	return fmt.Sprintf(`marker=%[1]s/started
+if [ -e "$marker" ]; then
+  echo "redis: the container was restarted in place; an ephemeral node cannot rejoin the cluster without its data: waiting for the pod to be recreated" >&2
+  exit 78
+fi
+: > "$marker" || exit 1
+exec redis-server %[2]s
+`, dir, conf)
+}
+
+// applyRestartGuard makes the Redis container of the pods of an ephemeral cluster start through
+// RestartGuardScript.
+func applyRestartGuard(sts *appsv1.StatefulSet) {
+	pod := &sts.Spec.Template
+	if pod.Annotations == nil {
+		pod.Annotations = map[string]string{}
+	}
+	pod.Annotations[RestartGuardAnnotation] = "true"
+	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
+		Name:         restartGuardVolume,
+		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+	})
+	c := &pod.Spec.Containers[0]
+	c.Command = []string{"sh", "-c", RestartGuardScript(restartGuardDir, "/conf/redis.conf")}
+	c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: restartGuardVolume, MountPath: restartGuardDir})
 }
 
 func addStorage(sts *appsv1.StatefulSet, config *redisv1.RedkeyConfig, owner *redisv1.Redkey) {

@@ -87,6 +87,10 @@ func (cr *ClusterReconciler) ReconcileCluster(ctx context.Context, targetConfig 
 		return cr.reconcileStandalone(ctx, targetConfig, previousConfig)
 	}
 
+	if targetConfig.Spec.Ephemeral {
+		cr.recreateRestartedPods(ctx, targetConfig)
+	}
+
 	switch targetConfig.Status.Status {
 	case "":
 		if previousConfig == nil {
@@ -122,6 +126,27 @@ func (cr *ClusterReconciler) ReconcileCluster(ctx context.Context, targetConfig 
 	default:
 		cr.logger.Info("Unhandled cluster status, skipping", "status", targetConfig.Status.Status)
 		return reconcileAfterInterval, nil
+	}
+}
+
+// recreateRestartedPods deletes the pods of an ephemeral cluster whose Redis container was restarted in
+// place. An ephemeral node loses its identity and its data with its container, so one that came back at
+// the same address would be a new node with no data that its replica synchronizes from, discarding its
+// copy of the shard; the restart guard of the pod template keeps Redis from starting again and the pod
+// is recreated here, with a new IP, so the cluster fails its primary over the way it does for any lost
+// pod. It does nothing while the cluster is in maintenance or being scaled to zero.
+func (cr *ClusterReconciler) recreateRestartedPods(ctx context.Context, config *redisv1.RedkeyConfig) {
+	switch config.Status.Status {
+	case redisv1.ClusterStatusMaintenance, redisv1.ClusterStatusScalingToZero:
+		return
+	}
+	deleted, err := kubernetes.RecreateRestartedPods(ctx, cr.client, cr.clusterName, cr.namespace)
+	if err != nil {
+		cr.logger.Warn("Failed to recreate the pods whose Redis container was restarted in place", "error", err)
+		return
+	}
+	if len(deleted) > 0 {
+		cr.logger.Info("Recreating pods whose Redis container was restarted in place", "pods", deleted)
 	}
 }
 

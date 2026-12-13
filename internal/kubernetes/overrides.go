@@ -187,7 +187,7 @@ func restoreRedisContainer(result *appsv1.StatefulSet, baseContainers []corev1.C
 	containers := result.Spec.Template.Spec.Containers
 	redisIdx := -1
 	for i := range containers {
-		if containers[i].Name == "redis" {
+		if containers[i].Name == redisContainerName {
 			redisIdx = i
 			break
 		}

@@ -518,8 +518,9 @@ func TestBuildStatefulSet_NoAnnotations(t *testing.T) {
 	if sts.Annotations != nil {
 		t.Errorf("expected nil annotations on StatefulSet, got %v", sts.Annotations)
 	}
-	if sts.Spec.Template.Annotations != nil {
-		t.Errorf("expected nil annotations on pod template, got %v", sts.Spec.Template.Annotations)
+	// Only the annotation of the restart guard, which an ephemeral cluster always carries.
+	if len(sts.Spec.Template.Annotations) != 1 || sts.Spec.Template.Annotations[RestartGuardAnnotation] != "true" {
+		t.Errorf("expected only the restart guard annotation on the pod template, got %v", sts.Spec.Template.Annotations)
 	}
 }
 

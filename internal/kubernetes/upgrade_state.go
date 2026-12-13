@@ -67,7 +67,7 @@ func ListRedisPods(ctx context.Context, c client.Client, clusterName, namespace 
 			}
 		}
 		for _, cs := range pod.Status.ContainerStatuses {
-			if cs.Name == "redis" && cs.LastTerminationState.Terminated != nil &&
+			if cs.Name == redisContainerName && cs.LastTerminationState.Terminated != nil &&
 				cs.LastTerminationState.Terminated.Reason == "OOMKilled" {
 				st.OOMKilled = true
 			}
