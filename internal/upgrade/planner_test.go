@@ -6,6 +6,7 @@ package upgrade
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -675,6 +676,58 @@ func TestPlanStillWaitsWhenNoPodOfTheStepFollowsAnOwner(t *testing.T) {
 	d := Plan(Input{Snapshot: s.snapshot(), Record: s.rec, Config: simConfig, ConfigUID: simUID})
 	if d.Record != nil || d.Blocked == "" {
 		t.Fatalf("with nothing linking the step to a shard the planner must stop, got %+v", d)
+	}
+}
+
+// A primary that was cut off when the step opened is left out of the record. When it comes back it replicates the
+// pod that received its slots, so that shard has one replica more than replicasPerPrimary. That pod is not free and
+// is not a source: the next step needs two free pods and finds one.
+func TestPlanReleasesASurplusReplicaThatRunsTheNewTemplate(t *testing.T) {
+	s := newSim(t, 3, 1, true, [][]int{{2, 5, 0}, {1, 4}, {6, 7}})
+	for _, o := range []int{0, 2, 3, 5} { // recycled, or a destination pod; pod 3 is the only free pod
+		s.pods[o].current = true
+	}
+	s.rec = &Record{Version: RecordVersion, Config: simConfig, ConfigUID: simUID, Phase: PhaseRecycle, Step: 1,
+		Source: []int{3}, Destination: []int{2, 5}}
+
+	d := Plan(Input{Snapshot: s.snapshot(), Record: s.rec, Config: simConfig, ConfigUID: simUID})
+	want := []Action{{Kind: ActionReset, Pod: 0, Owner: 2, Protectors: []int{5}}}
+	if !reflect.DeepEqual(d.Actions, want) || d.Wait != "" || d.Blocked != "" {
+		t.Fatalf("the surplus replica must be reset with the shard protected, got %s", describe(d))
+	}
+
+	s.run(nil)
+}
+
+func TestPlanRecyclesASurplusReplicaThatRunsThePreviousTemplate(t *testing.T) {
+	s := newSim(t, 3, 1, true, [][]int{{0, 3}, {2, 5, 1}, {6, 7}})
+	for _, o := range []int{2, 4, 5} { // pod 4 is the only free pod
+		s.pods[o].current = true
+	}
+	s.rec = &Record{Version: RecordVersion, Config: simConfig, ConfigUID: simUID, Phase: PhaseRecycle, Step: 1,
+		Source: []int{4}, Destination: []int{2, 5}}
+
+	d := Plan(Input{Snapshot: s.snapshot(), Record: s.rec, Config: simConfig, ConfigUID: simUID})
+	want := []Action{{Kind: ActionRecycle, Pod: 1, Owner: 2, Protectors: []int{5}}}
+	if !reflect.DeepEqual(d.Actions, want) || d.Wait != "" || d.Blocked != "" {
+		t.Fatalf("the surplus replica must be recycled with the shard protected, got %s", describe(d))
+	}
+
+	s.run(nil)
+}
+
+func TestPlanKeepsASurplusReplicaWhileTheOthersAreSyncing(t *testing.T) {
+	s := newSim(t, 3, 1, true, [][]int{{2, 5, 0}, {1, 4}, {6, 7}})
+	for _, o := range []int{0, 2, 3, 5} {
+		s.pods[o].current = true
+	}
+	s.pods[5].syncing, s.pods[5].syncLeft = true, 2
+	s.rec = &Record{Version: RecordVersion, Config: simConfig, ConfigUID: simUID, Phase: PhaseRecycle, Step: 1,
+		Source: []int{3}, Destination: []int{2, 5}}
+
+	d := Plan(Input{Snapshot: s.snapshot(), Record: s.rec, Config: simConfig, ConfigUID: simUID})
+	if len(d.Actions) > 0 || d.Wait == "" {
+		t.Fatalf("nothing may be released while the replica that stays is syncing, got %s", describe(d))
 	}
 }
 
