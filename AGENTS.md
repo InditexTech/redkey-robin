@@ -254,6 +254,7 @@ Ordinals only identify pods and order the walk (the shard whose lowest ordinal i
 - Every action must be idempotent: deleting a pod only while it runs the old revision, resetting only a pod that is not clean, attaching only a pod that does not already replicate the owner.
 - A record of another configuration is discarded. Without a record, a shard with more than R replicas means an interrupted transfer: block instead of guessing.
 - The record is deleted when the upgrade reaches Ready.
+- The record lists the pods of the shard **as seen when the step opened**: a replica that was cut off or failing then is not in it. If the pods of the step are lost later and Redis promotes that replica, the shard is served by a pod outside the step and no pod of the step owns slots. `adoptOwner` handles it: a pod of the step that replicates a single owner outside the step shows who serves the shard, and the record gets that owner's shard as sources. Without it the planner waited for ever for a promotion nothing would do (#103).
 
 ### Data-safety guards (executor)
 

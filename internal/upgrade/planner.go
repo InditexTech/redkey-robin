@@ -340,6 +340,11 @@ func (p planner) shardOwner(rec *Record, d Decision) (int, Decision, bool) {
 	case 1:
 		return owners[0], d, true
 	case 0:
+		if next, ok := p.adoptOwner(rec); ok {
+			d.Record = next
+			d.Substatus, d.Partition = p.mirror(next)
+			return -1, d, false
+		}
 		for _, x := range append(slices.Clone(rec.Source), rec.Destination...) {
 			if pod := t.pod(x); !pod.Master && pod.MasterID != "" {
 				d.Wait = fmt.Sprintf("no pod of the shard being upgraded (pods %v and %v) owns slots; "+
@@ -353,6 +358,40 @@ func (p planner) shardOwner(rec *Record, d Decision) (int, Decision, bool) {
 		d.Blocked = fmt.Sprintf("pods %v of the step in progress all own slots; expected a single shard", owners)
 	}
 	return -1, d, false
+}
+
+// adoptOwner handles a shard that a fault has left served by a pod outside the step in progress. The
+// step records the pods of the shard when it opens, so a replica that was cut off or failing then is
+// missing from it; if that replica is promoted later (the pods of the step have been lost), the
+// shard is served by a pod the record does not list and no pod of the step owns slots, which would be
+// waited for ever. A pod of the step that replicates a single owner outside it shows who serves the
+// shard: the record then gets the pods of that owner's shard as sources, so the step carries on from
+// the live topology, and the old pods are recycled with the others.
+func (p planner) adoptOwner(rec *Record) (*Record, bool) {
+	t := p.t
+	inStep := func(x int) bool { return slices.Contains(rec.Source, x) || slices.Contains(rec.Destination, x) }
+	owner := -1
+	for _, x := range append(slices.Clone(rec.Source), rec.Destination...) {
+		o, member := t.groupOf[x]
+		if !member || o == x || inStep(o) {
+			continue
+		}
+		if owner >= 0 && owner != o {
+			return nil, false // pods of the step follow different owners: nothing says which shard it is
+		}
+		owner = o
+	}
+	if owner < 0 {
+		return nil, false
+	}
+	next := rec.clone()
+	for _, x := range t.members[owner] {
+		if !inStep(x) {
+			next.Source = append(next.Source, x)
+		}
+	}
+	next.Source = slices.Sorted(slices.Values(next.Source))
+	return next, true
 }
 
 // attachDestination makes every destination pod a synced replica of the shard owner. It returns the
