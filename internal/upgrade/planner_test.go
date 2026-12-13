@@ -648,6 +648,36 @@ func TestPlanWaitsForNotReadyPods(t *testing.T) {
 	}
 }
 
+// A shard whose replica was cut off when the step opened is missing from the record. When the pods of the
+// step are lost (the primary on the destination is deleted while the old one is recycled) and Redis promotes
+// that replica, the shard is served by a pod outside the step and one of the destination pods replicates it.
+func TestPlanAdoptsTheOwnerOfTheShardWhenItIsOutsideTheStep(t *testing.T) {
+	s := newSim(t, 3, 1, true, [][]int{{4, 1}, {0, 5}, {7, 6}})
+	for _, o := range []int{2, 3, 5} { // recycled, or a destination pod already attached to the shard
+		s.pods[o].current = true
+	}
+	s.rec = &Record{Version: RecordVersion, Config: simConfig, ConfigUID: simUID, Phase: PhaseRecycle, Step: 1,
+		Source: []int{3}, Destination: []int{2, 5}}
+
+	d := Plan(Input{Snapshot: s.snapshot(), Record: s.rec, Config: simConfig, ConfigUID: simUID})
+	if d.Record == nil || !slices.Equal(d.Record.Source, []int{0, 3}) || d.Wait != "" || d.Blocked != "" {
+		t.Fatalf("the owner outside the step must be added to the sources, got %+v", d)
+	}
+
+	s.run(nil)
+}
+
+func TestPlanStillWaitsWhenNoPodOfTheStepFollowsAnOwner(t *testing.T) {
+	s := newSim(t, 3, 1, true, [][]int{{4, 1}, {0, 5}, {7, 6}})
+	s.pods[5].master, s.pods[5].masterID, s.pods[5].data = true, "", -1
+	s.rec = &Record{Version: RecordVersion, Config: simConfig, ConfigUID: simUID, Phase: PhaseRecycle, Step: 1,
+		Source: []int{3}, Destination: []int{2, 5}}
+	d := Plan(Input{Snapshot: s.snapshot(), Record: s.rec, Config: simConfig, ConfigUID: simUID})
+	if d.Record != nil || d.Blocked == "" {
+		t.Fatalf("with nothing linking the step to a shard the planner must stop, got %+v", d)
+	}
+}
+
 func TestPlanWaitsForANotReadyPodAfterAnOOMKill(t *testing.T) {
 	s := newSim(t, 3, 1, true, canonical(3, 1))
 	s.step() // record the first step
