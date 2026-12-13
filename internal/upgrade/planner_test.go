@@ -648,14 +648,30 @@ func TestPlanWaitsForNotReadyPods(t *testing.T) {
 	}
 }
 
-func TestPlanWaitsForOOMKilledDestination(t *testing.T) {
+func TestPlanWaitsForANotReadyPodAfterAnOOMKill(t *testing.T) {
 	s := newSim(t, 3, 1, true, canonical(3, 1))
 	s.step() // record the first step
-	s.pods[6].oom = true
-	d := Plan(Input{Snapshot: s.snapshot(), Record: s.rec, Config: simConfig, ConfigUID: simUID})
-	if !strings.Contains(d.Wait, "OOM") || len(d.Actions) > 0 {
-		t.Fatalf("expected an OOM wait, got %+v", d)
+	snap := s.snapshot()
+	snap.Pods[6].OOMKilled = true
+	snap.Pods[6].Ready = false
+	d := Plan(Input{Snapshot: snap, Record: s.rec, Config: simConfig, ConfigUID: simUID})
+	if !strings.Contains(d.Wait, "OOM kill") || !strings.Contains(d.Wait, "raise the memory limit") || len(d.Actions) > 0 {
+		t.Fatalf("expected a wait that names the OOM kill and what to do, got %+v", d)
 	}
+}
+
+// The kubelet keeps the last termination state of a container for as long as the pod lives, so a pod
+// that was OOM-killed once and has recovered still reports it: it must take part in the upgrade.
+func TestPlanUsesPodsThatWereOOMKilledAndRecovered(t *testing.T) {
+	s := newSim(t, 3, 1, true, canonical(3, 1))
+	s.pods[6].oom = true
+	s.pods[7].oom = true
+	for range 500 {
+		if s.step().Done {
+			return
+		}
+	}
+	t.Fatal("the upgrade did not finish with reserve pods that had been OOM-killed once")
 }
 
 func TestPlanMirrorsSubstatus(t *testing.T) {

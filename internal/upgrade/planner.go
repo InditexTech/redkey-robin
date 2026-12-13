@@ -184,7 +184,11 @@ func (p planner) notReady() string {
 		case pod.Terminating:
 			reasons = append(reasons, fmt.Sprintf("pod %d is terminating", pod.Ordinal))
 		case !pod.Ready && pod.OOMKilled:
-			reasons = append(reasons, fmt.Sprintf("pod %d is not ready after an OOM kill", pod.Ordinal))
+			// A pod that is killed again and again never gets past here: the template may not have the
+			// memory the shard needs.
+			reasons = append(reasons, fmt.Sprintf("pod %d is not ready after an OOM kill (if the new pod template "+
+				"does not have enough memory for the shard, raise the memory limit or delete the pod to retry)",
+				pod.Ordinal))
 		case !pod.Ready:
 			reasons = append(reasons, fmt.Sprintf("pod %d is not ready", pod.Ordinal))
 		case !pod.Reachable:
@@ -219,7 +223,7 @@ func (p planner) strayAction(rec *Record) (Action, bool) {
 		extraShard := t.hasExtra(t.members[o])
 		for _, pod := range t.snap.Pods {
 			x := pod.Ordinal
-			if inRecord[x] || !t.free(x) || pod.OOMKilled || t.snap.IsExtra(x) != extraShard {
+			if inRecord[x] || !t.free(x) || t.snap.IsExtra(x) != extraShard {
 				continue
 			}
 			if pod.Master && pod.Keys > 0 {
@@ -356,7 +360,7 @@ func (p planner) shardOwner(rec *Record, d Decision) (int, Decision, bool) {
 func (p planner) attachDestination(owner int, dest []int, d Decision) (Decision, bool) {
 	t := p.t
 	var acts []Action
-	var syncing, oom []int
+	var syncing []int
 	for _, x := range dest {
 		if x == owner {
 			continue
@@ -371,8 +375,6 @@ func (p planner) attachDestination(owner int, dest []int, d Decision) (Decision,
 		case member:
 			d.Blocked = fmt.Sprintf("destination pod %d belongs to the shard served by pod %d", x, o)
 			return d, false
-		case pod.OOMKilled:
-			oom = append(oom, x)
 		case pod.Master && pod.Keys > 0:
 			acts = append(acts, Action{Kind: ActionReset, Pod: x, Owner: -1})
 		default:
@@ -380,9 +382,6 @@ func (p planner) attachDestination(owner int, dest []int, d Decision) (Decision,
 		}
 	}
 	switch {
-	case len(oom) > 0:
-		d.Wait = fmt.Sprintf("destination pods %v were OOM-killed: the new pod template may not have enough "+
-			"memory for the shard; raise the memory limit or delete the pods to retry", oom)
 	case len(acts) > 0:
 		d.Actions = acts
 	case len(syncing) > 0:
