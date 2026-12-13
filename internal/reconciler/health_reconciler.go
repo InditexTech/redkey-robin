@@ -439,6 +439,18 @@ func (hr *HealthReconciler) promoteReplicaOfDeadMaster(ctx context.Context, clus
 	return true
 }
 
+// answersAsEntry reports whether the node at the address of a cluster entry answers with the ID of the
+// entry, that is, whether that node is alive and is the one the entry stands for. A recreated pod answers
+// with another ID or does not answer at all.
+func (hr *HealthReconciler) answersAsEntry(ctx context.Context, cn redis.ClusterNode, password string) bool {
+	opCtx, cancel := context.WithTimeout(ctx, membershipPeerOpTimeout)
+	defer cancel()
+	client := hr.clientFactory(clientAddress(cn), password)
+	defer func() { _ = client.Close() }()
+	id, err := client.ClusterMyID(opCtx)
+	return err == nil && id == cn.ID
+}
+
 // isForgettableNoaddrGhost reports whether a cluster node is a Redis `noaddr` phantom that can be
 // forgotten safely: it has no address (":0@0"), carries the `noaddr` flag, and owns no slots. Such
 // an entry is left behind when a pod is deleted and recreated (e.g. during a rolling upgrade) and
@@ -633,6 +645,16 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 		// persistent slot owners in place so they can reclaim their data on rejoin.
 		staleGhost := expected && isConfirmedFail(cn.Flags)
 		if expected && !staleGhost {
+			continue
+		}
+		if staleGhost && hr.answersAsEntry(ctx, cn, password) {
+			// The pod was not recreated: the node answers at its address with the ID of the entry. It is
+			// cut off from the other nodes (a network partition), not gone, and it keeps its data. Forgetting
+			// it would take it out of the cluster view of its peers, and if its primary were lost before it is
+			// met again nothing would say it is the replica of that primary; a failing slot owner would have
+			// its slots re-covered and its data discarded. Redis clears the flag when the partition ends.
+			hr.logger.Info("Not forgetting a failing node that still answers with its own ID",
+				"nodeID", cn.ID, "nodeIP", cn.IP, "nodeFlags", cn.Flags)
 			continue
 		}
 		ownsSlots := redis.OwnsSlots(cn.Slots)
