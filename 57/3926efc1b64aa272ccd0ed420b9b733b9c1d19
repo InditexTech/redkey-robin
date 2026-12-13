@@ -1,0 +1,37 @@
+AGENTS.md
+  s_00d6d1a4b466b8::t_d7d26be3f76161 297-300
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_f75a8b10576761 26,28
+internal/kubernetes/objects.go
+  s_00d6d1a4b466b8::t_d867f0d1856ae8 581-586,595-644
+internal/kubernetes/objects_test.go
+  s_00d6d1a4b466b8::t_4c1811e62f0411 521-523
+internal/kubernetes/overrides.go
+  s_00d6d1a4b466b8::t_5eae7e655141fa 190
+internal/kubernetes/restart_guard.go
+  s_00d6d1a4b466b8::t_3ea8e3c75bd707 1-59
+internal/kubernetes/restart_guard_test.go
+  s_00d6d1a4b466b8::t_eb471f2b40a21e 1-136
+internal/kubernetes/upgrade_state.go
+  s_00d6d1a4b466b8::t_81c590bccea695 70
+internal/reconciler/cluster_reconciler.go
+  s_00d6d1a4b466b8::t_fc09e749f5d7d1 90-93,132-152
+test/integration/restart_guard_test.go
+  s_00d6d1a4b466b8::t_3b064896f282c7 1-73
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "573926efc1b64aa272ccd0ed420b9b733b9c1d19",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "claude-sonnet-5.5"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
