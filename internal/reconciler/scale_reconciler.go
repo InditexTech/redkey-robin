@@ -16,6 +16,7 @@ import (
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 	"github.com/inditextech/redkey-robin/internal/kubernetes"
+	"github.com/inditextech/redkey-robin/internal/panics"
 	"github.com/inditextech/redkey-robin/internal/redis"
 	"github.com/inditextech/redkey-robin/internal/upgrade"
 )
@@ -1144,6 +1145,8 @@ func (cr *ClusterReconciler) anyMasterHasOpenSlots(
 		wg.Add(1)
 		go func(addr string) {
 			defer wg.Done()
+			// A panic leaves "no marker", the same as a probe that fails.
+			defer panics.Recover(cr.logger, panics.SlotProbe)
 			probeCtx, cancel := context.WithTimeout(ctx, rebalanceProbeTimeout)
 			defer cancel()
 			c := redis.NewClient(addr, password)
@@ -1195,6 +1198,9 @@ func (cr *ClusterReconciler) runClusterFix(ctx context.Context, seed *redis.Node
 	watchdogDone := make(chan struct{})
 	defer close(watchdogDone)
 	go func() {
+		// A watchdog that panicked cannot tell any more that a master dropped: abort the fix, which the
+		// retry loop heals and tries again, instead of leaving it to block on a dead node unwatched.
+		defer panics.Recover(cr.logger, panics.FixWatchdog, func(any) { cancel() })
 		ticker := time.NewTicker(clusterFixWatchdogInterval)
 		defer ticker.Stop()
 		for {
@@ -1243,6 +1249,12 @@ func (cr *ClusterReconciler) mastersReachable(ctx context.Context, seed *redis.N
 		wg.Add(1)
 		go func(addr string) {
 			defer wg.Done()
+			// A panic counts as unreachable, like a probe that fails: the caller skips the rebalance and retries.
+			defer panics.Recover(cr.logger, panics.MasterProbe, func(any) {
+				mu.Lock()
+				reachable = false
+				mu.Unlock()
+			})
 			probeCtx, cancel := context.WithTimeout(ctx, rebalanceProbeTimeout)
 			defer cancel()
 			c := redis.NewClient(addr, password)

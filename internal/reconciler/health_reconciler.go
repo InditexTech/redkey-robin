@@ -18,6 +18,7 @@ import (
 
 	"github.com/inditextech/redkey-robin/internal/config"
 	"github.com/inditextech/redkey-robin/internal/health"
+	"github.com/inditextech/redkey-robin/internal/panics"
 	"github.com/inditextech/redkey-robin/internal/redis"
 )
 
@@ -275,6 +276,7 @@ func (hr *HealthReconciler) forgetFromAllPeers(ctx context.Context, nodes []heal
 		wg.Add(1)
 		go func(addr string) {
 			defer wg.Done()
+			defer panics.Recover(hr.logger, panics.MembershipForget)
 			opCtx, cancel := context.WithTimeout(ctx, membershipPeerOpTimeout)
 			defer cancel()
 			client := hr.clientFactory(addr, password)
@@ -475,6 +477,7 @@ func (hr *HealthReconciler) meetFromAllPeers(ctx context.Context, nodes []health
 		wg.Add(1)
 		go func(addr string) {
 			defer wg.Done()
+			defer panics.Recover(hr.logger, panics.MembershipMeet)
 			opCtx, cancel := context.WithTimeout(ctx, membershipPeerOpTimeout)
 			defer cancel()
 			client := hr.clientFactory(addr, password)
@@ -592,6 +595,7 @@ func (hr *HealthReconciler) mergeNodeViews(
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
+			defer panics.Recover(hr.logger, panics.MembershipViews)
 			queryCtx, cancel := context.WithTimeout(ctx, membershipPeerOpTimeout)
 			defer cancel()
 			client := hr.clientFactory(nodes[i].Addr, password)

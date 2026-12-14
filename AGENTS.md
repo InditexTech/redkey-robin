@@ -47,6 +47,7 @@ Key paths to understand before changing code:
 - `internal/health/`: health/readiness endpoints and related plumbing.
 - `internal/kubernetes/`: Kubernetes client helpers and cluster interactions.
 - `internal/metrics/`: Prometheus collection and export logic.
+- `internal/panics/`: the shared panic recovery (`Recover`, `Supervise`) and the `redkey_robin_panics_total` counter.
 - `internal/reconciler/`: config selection, state transitions, and reconciliation loop.
 - `internal/upgrade/`: shard-by-shard Rolling N+1 engine (pure planner, step record, executor).
 - `internal/redis/`: Redis connectivity, INFO/CLUSTER parsing, and helpers.
@@ -200,6 +201,7 @@ There is currently no dedicated e2e target in this repository. Treat `make test-
 - Runtime entrypoint lives in `cmd/main.go`.
 - Core reconciliation logic lives in `internal/reconciler/`.
 - Metrics HTTP server code lives in `internal/metrics/`.
+- A panic must not take the process down, because it takes the metrics server with it exactly when it is needed. Every goroutine that runs reconcile or Redis logic starts with `defer panics.Recover(logger, <component>)` (after `defer wg.Done()` when it is part of a fan-out, so that it runs first), with a hook when the unit of work needs a defined result after a panic (the fan-outs leave the value of a probe that failed, `mastersReachable` leaves "unreachable", the cluster-fix watchdog cancels the fix). A reconcile cycle and a collection cycle go through `reconcileProtected` and `collectProtected`: the cycle fails and the loop goes on, on the error interval. The long-lived goroutines of `main` run under `panics.Supervise`, which starts them again after a delay when they panic. A recovered panic is always logged at error level with its stack and counted in `redkey_robin_panics_total{component}`; never recover without it. This covers panics only, not a loop that hangs without panicking.
 - Tests mirror their subject file with a `_test.go` suffix in the same package for unit coverage.
 - Integration tests live under `test/integration/` and depend on envtest plus CRDs from the sibling operator repository.
 - Use structured logging via `log/slog`; do not use `fmt.Print*` for operational output.

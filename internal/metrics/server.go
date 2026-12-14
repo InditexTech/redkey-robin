@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/inditextech/redkey-robin/internal/config"
+	"github.com/inditextech/redkey-robin/internal/panics"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -65,13 +66,17 @@ func (s *Server) Start(ctx context.Context) error {
 
 	srv := &http.Server{
 		Addr:              s.bindAddr,
-		Handler:           mux,
+		Handler:           recoverHandler(mux, s.logger),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	// Start serving in a goroutine
+	// Start serving in a goroutine. A panic in it cannot be returned from here, so it is reported as the error
+	// that Start returns, which the supervisor in main treats as a panic and starts the server again after.
 	errChan := make(chan error, 1)
 	go func() {
+		defer panics.Recover(s.logger, panics.MetricsServer, func(value any) {
+			errChan <- &panics.Error{Component: panics.MetricsServer, Value: value}
+		})
 		s.logger.Info("Starting metrics server", "addr", s.bindAddr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errChan <- err
@@ -88,6 +93,18 @@ func (s *Server) Start(ctx context.Context) error {
 	case err := <-errChan:
 		return err
 	}
+}
+
+// recoverHandler keeps a panic of a handler from affecting anything but its own request: net/http would recover it
+// and write the stack to its error log, but it would be neither structured nor counted. It is logged with its stack
+// and counted like any other recovered panic, and the request gets a 500.
+func recoverHandler(next http.Handler, logger *slog.Logger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer panics.Recover(logger, panics.MetricsHandler, func(any) {
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+		})
+		next.ServeHTTP(w, r)
+	})
 }
 
 // pprofGuard wraps a pprof handler and returns 404 when profiling is disabled.

@@ -24,6 +24,7 @@ import (
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 	robinconfig "github.com/inditextech/redkey-robin/internal/config"
 	"github.com/inditextech/redkey-robin/internal/metrics"
+	"github.com/inditextech/redkey-robin/internal/panics"
 	"github.com/inditextech/redkey-robin/internal/reconciler"
 )
 
@@ -31,6 +32,10 @@ const (
 	defaultReconcileInterval        = time.Duration(robinconfig.DefaultReconcilerIntervalSeconds) * time.Second
 	defaultReconcileIntervalOnError = time.Duration(robinconfig.DefaultReconcilerIntervalOnErrorSeconds) * time.Second
 	defaultReconcileIntervalOnWait  = time.Duration(robinconfig.DefaultReconcilerIntervalOnWaitSeconds) * time.Second
+
+	// panicRestartDelay is how long a long-lived goroutine (the reconciler, the metrics collector and the metrics
+	// server) waits to start again after it panicked, so that a condition that always panics is not a hot loop.
+	panicRestartDelay = 10 * time.Second
 )
 
 // Overridden at build time via -ldflags "-X main.version=<v>".
@@ -146,7 +151,8 @@ func main() {
 		runtimeConfig,
 	)
 	go func() {
-		if err := rec.Start(ctx); err != nil {
+		err := panics.Supervise(ctx, logger, panics.Reconciler, panicRestartDelay, func() error { return rec.Start(ctx) })
+		if err != nil {
 			logger.Error("Error in reconciler", "error", err)
 			errChan <- err
 		}
@@ -155,6 +161,10 @@ func main() {
 	// Not on the resettable registry: Reset() would drop it.
 	if err := metrics.RegisterBuildInfo(crmetrics.Registry, version); err != nil {
 		logger.Error("Unable to register build info metric", "error", err)
+		os.Exit(1)
+	}
+	if err := panics.Register(crmetrics.Registry); err != nil {
+		logger.Error("Unable to register the recovered panics metric", "error", err)
 		os.Exit(1)
 	}
 
@@ -166,7 +176,9 @@ func main() {
 	// Start the metrics collector (Redis INFO polling)
 	collector := metrics.NewCollector(runtimeConfig, clusterName, namespace, k8sClient, redkeyMetricsRegistry)
 	go func() {
-		if err := collector.Start(ctx); err != nil {
+		err := panics.Supervise(ctx, logger, panics.MetricsCollector, panicRestartDelay,
+			func() error { return collector.Start(ctx) })
+		if err != nil {
 			logger.Error("Error in metrics collector", "error", err)
 			errChan <- err
 		}
@@ -178,7 +190,9 @@ func main() {
 	// enabling/disabling profiling at runtime without restarting the pod.
 	metricsSrv := metrics.NewServer(metricsAddr, metricsGatherer, runtimeConfig)
 	go func() {
-		if err := metricsSrv.Start(ctx); err != nil {
+		err := panics.Supervise(ctx, logger, panics.MetricsServer, panicRestartDelay,
+			func() error { return metricsSrv.Start(ctx) })
+		if err != nil {
 			logger.Error("Error in metrics server", "error", err)
 			errChan <- err
 		}
