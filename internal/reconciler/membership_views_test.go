@@ -7,6 +7,7 @@ package reconciler
 import (
 	"testing"
 
+	"github.com/inditextech/redkey-robin/internal/health"
 	"github.com/inditextech/redkey-robin/internal/redis"
 )
 
@@ -107,6 +108,99 @@ func TestMergeViewsKeepsTheSeedsOwnAssessment(t *testing.T) {
 
 	if topology[1].Flags != "master" || topology[1].Slots != "0-100" {
 		t.Errorf("the entry of a node the seed knows changed: %+v", topology[1])
+	}
+}
+
+// viewOf is the CLUSTER NODES of the node at self, which lists the nodes at others.
+func viewOf(self string, others ...string) []redis.ClusterNode {
+	view := make([]redis.ClusterNode, 0, 1+len(others))
+	view = append(view, entry("id-"+self, self+":6379@16379", "myself,master", "-", ""))
+	for _, ip := range others {
+		view = append(view, entry("id-"+ip, ip+":6379@16379", "master", "-", ""))
+	}
+	return view
+}
+
+func podsAt(ips ...string) []health.Node {
+	nodes := make([]health.Node, 0, len(ips))
+	for _, ip := range ips {
+		nodes = append(nodes, health.Node{Name: ip, Addr: ip + ":6379"})
+	}
+	return nodes
+}
+
+func setOf(ips ...string) map[string]struct{} {
+	out := make(map[string]struct{}, len(ips))
+	for _, ip := range ips {
+		out[ip] = struct{}{}
+	}
+	return out
+}
+
+// A node that every other node forgot is still in its own view: when it is the seed, the seed's view says that all
+// is well, and only the views of the others show that nobody knows it.
+func TestPodsUnknownToSomeNodeFindsASeedTheOthersForgot(t *testing.T) {
+	nodes := podsAt("10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4")
+	views := [][]redis.ClusterNode{
+		viewOf("10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"),
+		viewOf("10.0.0.2", "10.0.0.3", "10.0.0.4"),
+		viewOf("10.0.0.3", "10.0.0.2", "10.0.0.4"),
+		viewOf("10.0.0.4", "10.0.0.2", "10.0.0.3"),
+	}
+	clusterIPs := setOf("10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4")
+
+	got := podsUnknownToSomeNode(nodes, views, clusterIPs)
+
+	if len(got) != 1 {
+		t.Fatalf("unknown = %v, want only the seed", got)
+	}
+	if _, ok := got["10.0.0.1"]; !ok {
+		t.Errorf("unknown = %v, want the seed 10.0.0.1", got)
+	}
+}
+
+func TestPodsUnknownToSomeNodeFindsANodeOnlySomeOthersForgot(t *testing.T) {
+	nodes := podsAt("10.0.0.1", "10.0.0.2", "10.0.0.3")
+	views := [][]redis.ClusterNode{
+		viewOf("10.0.0.1", "10.0.0.2", "10.0.0.3"),
+		viewOf("10.0.0.2", "10.0.0.1", "10.0.0.3"),
+		viewOf("10.0.0.3", "10.0.0.1"),
+	}
+
+	got := podsUnknownToSomeNode(nodes, views, setOf("10.0.0.1", "10.0.0.2", "10.0.0.3"))
+
+	if _, ok := got["10.0.0.2"]; !ok || len(got) != 1 {
+		t.Errorf("unknown = %v, want only 10.0.0.2, which 10.0.0.3 does not list", got)
+	}
+}
+
+func TestPodsUnknownToSomeNodeIsEmptyWhenEveryoneAgrees(t *testing.T) {
+	nodes := podsAt("10.0.0.1", "10.0.0.2", "10.0.0.3")
+	views := [][]redis.ClusterNode{
+		viewOf("10.0.0.1", "10.0.0.2", "10.0.0.3"),
+		viewOf("10.0.0.2", "10.0.0.1", "10.0.0.3"),
+		viewOf("10.0.0.3", "10.0.0.1", "10.0.0.2"),
+	}
+
+	if got := podsUnknownToSomeNode(nodes, views, setOf("10.0.0.1", "10.0.0.2", "10.0.0.3")); len(got) != 0 {
+		t.Errorf("unknown = %v, want none", got)
+	}
+}
+
+// What is not a reader, or is not in the cluster yet, must not make healing meet every pod on every cycle.
+func TestPodsUnknownToSomeNodeIgnoresNodesThatCannotTell(t *testing.T) {
+	nodes := podsAt("10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5")
+	views := [][]redis.ClusterNode{
+		viewOf("10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"),
+		nil,                // could not be queried
+		viewOf("10.0.0.3"), // lists no other node: not part of the cluster yet
+		viewOf("10.0.0.4", "10.0.0.1", "10.0.0.2", "10.0.0.3"),
+		viewOf("10.0.0.5"), // not in the seed's view either
+	}
+	clusterIPs := setOf("10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4")
+
+	if got := podsUnknownToSomeNode(nodes, views, clusterIPs); len(got) != 0 {
+		t.Errorf("unknown = %v, want none: the pod that the seed does not list is for the seed's view to meet", got)
 	}
 }
 
