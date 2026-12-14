@@ -62,10 +62,15 @@ type Collector struct {
 	// when the node set changes (triggering a metric reset).
 	lastClusterNodeIDs []string
 
-	// knownInstances holds the nodes discovered in the previous cycle, to remove the series of the ones that
-	// are gone.
-	knownInstances map[string]struct{}
+	// missedCycles holds, for every node that was discovered, the number of consecutive cycles in which it has
+	// not been: the series of a node are removed only when it stays away for pruneAfterMissedCycles cycles.
+	missedCycles map[string]int
 }
+
+// pruneAfterMissedCycles is how many consecutive cycles a node must be missing from the discovery before its series
+// are removed. A pod that is recreated (a drain, an upgrade) has no IP for a few seconds, and discovery skips it:
+// removing its series at the first miss would leave a gap in them that the pod did not have.
+const pruneAfterMissedCycles = 2
 
 type clusterHealthChecker interface {
 	Check(ctx context.Context, nodes []health.Node, password string, desiredPrimaries, desiredReplicasPerPrimary int) (*health.Report, error)
@@ -200,21 +205,29 @@ func (c *Collector) discoverNodes() []nodeInfo {
 	return nodes
 }
 
-// pruneGoneInstances removes the series of the nodes that were discovered in an earlier cycle and are not
-// any more (a scale-down, or pods that were renamed): the series of a node is not replaced by anything, so
-// it would be exported with its last value until Robin restarted.
+// pruneGoneInstances removes the series of the nodes that were discovered in an earlier cycle and have been missing
+// for pruneAfterMissedCycles cycles in a row (a scale-down, or pods that were renamed): the series of a node is not
+// replaced by anything, so it would be exported with its last value until Robin restarted.
 func (c *Collector) pruneGoneInstances(nodes []nodeInfo) {
-	current := make(map[string]struct{}, len(nodes))
-	for _, node := range nodes {
-		current[node.name] = struct{}{}
+	if c.missedCycles == nil {
+		c.missedCycles = make(map[string]int)
 	}
-	for name := range c.knownInstances {
-		if _, still := current[name]; !still {
+	present := make(map[string]struct{}, len(nodes))
+	for _, node := range nodes {
+		present[node.name] = struct{}{}
+		c.missedCycles[node.name] = 0
+	}
+	for name := range c.missedCycles {
+		if _, still := present[name]; still {
+			continue
+		}
+		c.missedCycles[name]++
+		if c.missedCycles[name] >= pruneAfterMissedCycles {
 			c.manager.DeleteInstance(name)
+			delete(c.missedCycles, name)
 			c.logger.Debug("Removed the series of a node that no longer exists", "node", name)
 		}
 	}
-	c.knownInstances = current
 }
 
 // reconcileClientPool closes cached clients for nodes that disappeared or when
