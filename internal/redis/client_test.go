@@ -5,7 +5,10 @@
 package redis
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -363,5 +366,98 @@ func TestParseClusterNodesOutput_ExtractsIP(t *testing.T) {
 				t.Errorf("Slots = %q, want %q", nodes[0].Slots, tt.wantSlots)
 			}
 		})
+	}
+}
+
+const wellFormedClusterInfo = "cluster_state:ok\r\ncluster_slots_assigned:16384\r\ncluster_slots_ok:16384\r\n" +
+	"cluster_slots_pfail:0\r\ncluster_slots_fail:0\r\ncluster_known_nodes:6\r\ncluster_size:3\r\n" +
+	"cluster_current_epoch:6\r\ncluster_stats_messages_sent:1234\r\n"
+
+func TestParseClusterInfo_WellFormed(t *testing.T) {
+	info, err := parseClusterInfo(wellFormedClusterInfo, "10.0.0.1:6379")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if info.State != "ok" || info.SlotsOK != 16384 || info.SlotsFail != 0 || info.KnownNodes != 6 || info.ClusterSize != 3 {
+		t.Errorf("parsed %+v, want state ok, 16384 slots ok, 0 failed, 6 nodes, size 3", info)
+	}
+	if info.Raw()["cluster_current_epoch"] != "6" {
+		t.Errorf("the raw fields lost cluster_current_epoch: %v", info.Raw())
+	}
+}
+
+// A value that is not a number is an error for the fields Robin decides on: read as 0 it would make a
+// malformed answer look like a cluster that is missing slots.
+func TestParseClusterInfo_FailsOnANonNumericField(t *testing.T) {
+	for _, field := range []string{"cluster_slots_ok", "cluster_slots_fail", "cluster_known_nodes", "cluster_size"} {
+		t.Run(field, func(t *testing.T) {
+			output := strings.Replace(wellFormedClusterInfo, field+":", field+":x", 1)
+
+			info, err := parseClusterInfo(output, "10.0.0.1:6379")
+
+			if err == nil || info != nil {
+				t.Fatalf("got %+v and %v, want an error and no result", info, err)
+			}
+			for _, want := range []string{"10.0.0.1:6379", field, `"x`} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not say %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+// What Robin does not decide on is not validated, as before.
+func TestParseClusterInfo_IgnoresFieldsItDoesNotDecideOn(t *testing.T) {
+	output := strings.Replace(wellFormedClusterInfo, "cluster_stats_messages_sent:1234", "cluster_stats_messages_sent:many", 1)
+
+	info, err := parseClusterInfo(output, "10.0.0.1:6379")
+	if err != nil || info.SlotsOK != 16384 {
+		t.Fatalf("got %+v and %v, want the cluster read as before", info, err)
+	}
+}
+
+// captureWarnings returns what the default logger writes while the test runs.
+func captureWarnings(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return &buf
+}
+
+func TestParseClusterNodes_WarnsAboutANonNumericField(t *testing.T) {
+	logs := captureWarnings(t)
+	output := "aaa 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460\n" +
+		"bbb 10.0.0.2:6379@16379 master - x 1716710000000 y connected 5461-10922\n"
+
+	nodes := parseClusterNodes(output, "10.0.0.1:6379")
+
+	if len(nodes) != 2 || nodes[1].ID != "bbb" || nodes[1].PingSent != 0 || nodes[1].PongRecv != 1716710000000 || nodes[1].Epoch != 0 {
+		t.Fatalf("nodes = %+v, want both kept, the fields that are not numbers read as 0 and the others untouched", nodes)
+	}
+	out := logs.String()
+	for _, want := range []string{"level=WARN", "field=ping-sent", "value=x", "field=config-epoch", "value=y",
+		"nodeID=bbb", "source=10.0.0.1:6379"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the warnings do not say %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "pong-recv") {
+		t.Errorf("a field that is a number was reported:\n%s", out)
+	}
+}
+
+func TestParseClusterNodes_WellFormedOutputLogsNothing(t *testing.T) {
+	logs := captureWarnings(t)
+
+	nodes := ParseClusterNodesOutput("aaa 10.0.0.1:6379@16379 master - 5 1716710000000 3 connected 0-5460\n")
+
+	if len(nodes) != 1 || nodes[0].PingSent != 5 || nodes[0].Epoch != 3 {
+		t.Fatalf("nodes = %+v, want the numbers read as before", nodes)
+	}
+	if logs.Len() != 0 {
+		t.Errorf("well-formed output logged: %s", logs.String())
 	}
 }

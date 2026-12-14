@@ -7,6 +7,7 @@ package redis
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	"strconv"
 	"strings"
@@ -130,13 +131,23 @@ func (ci *ClusterInfo) Raw() map[string]string {
 	return ci.raw
 }
 
-// GetClusterInfo executes CLUSTER INFO and returns the parsed result.
+// GetClusterInfo executes CLUSTER INFO and returns the parsed result. It fails when one of the numeric
+// fields Robin acts on is not a number (see parseClusterInfo).
 func (c *Client) GetClusterInfo(ctx context.Context) (*ClusterInfo, error) {
 	result, err := c.client.ClusterInfo(ctx).Result()
 	if err != nil {
 		return nil, fmt.Errorf("CLUSTER INFO on %s: %w", c.addr, err)
 	}
+	return parseClusterInfo(result, c.addr)
+}
 
+// parseClusterInfo parses the output of CLUSTER INFO of the node at addr. The numeric fields that
+// health checks and operations decide on (cluster_slots_ok, cluster_slots_fail, cluster_known_nodes
+// and cluster_size) must be numbers: a value that is not one is an error, because reading it as 0
+// would make a malformed answer look like a cluster that is missing slots and could trigger a repair.
+// Callers treat the error like an unreadable node. Fields that are not in the output keep their zero
+// value, as before.
+func parseClusterInfo(result, addr string) (*ClusterInfo, error) {
 	info := &ClusterInfo{raw: make(map[string]string)}
 	for line := range strings.SplitSeq(strings.TrimSpace(result), "\n") {
 		line = strings.TrimSpace(line)
@@ -148,18 +159,27 @@ func (c *Client) GetClusterInfo(ctx context.Context) (*ClusterInfo, error) {
 		value = strings.TrimSpace(value)
 		info.raw[key] = value
 
+		var number *int
 		switch key {
 		case "cluster_state":
 			info.State = value
 		case "cluster_slots_ok":
-			info.SlotsOK, _ = strconv.Atoi(value)
+			number = &info.SlotsOK
 		case "cluster_slots_fail":
-			info.SlotsFail, _ = strconv.Atoi(value)
+			number = &info.SlotsFail
 		case "cluster_known_nodes":
-			info.KnownNodes, _ = strconv.Atoi(value)
+			number = &info.KnownNodes
 		case "cluster_size":
-			info.ClusterSize, _ = strconv.Atoi(value)
+			number = &info.ClusterSize
 		}
+		if number == nil {
+			continue
+		}
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return nil, fmt.Errorf("CLUSTER INFO on %s: %s is %q, not a number: %w", addr, key, value, err)
+		}
+		*number = n
 	}
 	return info, nil
 }
@@ -184,7 +204,7 @@ func (c *Client) GetClusterNodes(ctx context.Context) ([]ClusterNode, error) {
 	if err != nil {
 		return nil, fmt.Errorf("CLUSTER NODES on %s: %w", c.addr, err)
 	}
-	return withSelfAddress(ParseClusterNodesOutput(result), c.addr), nil
+	return withSelfAddress(parseClusterNodes(result, c.addr), c.addr), nil
 }
 
 // withSelfAddress replaces the address the "myself" entry lists with the one the client dialled.
@@ -214,6 +234,13 @@ func withSelfAddress(nodes []ClusterNode, dialed string) []ClusterNode {
 
 // ParseClusterNodesOutput parses the raw text output of CLUSTER NODES into a slice of ClusterNode.
 func ParseClusterNodesOutput(output string) []ClusterNode {
+	return parseClusterNodes(output, "")
+}
+
+// parseClusterNodes is ParseClusterNodesOutput for the output of the node at source ("" when it is not
+// known), which a warning names. The ping, pong and epoch fields are informational: a value that is
+// not a number is logged and read as 0, and the node is kept.
+func parseClusterNodes(output, source string) []ClusterNode {
 	var nodes []ClusterNode
 	for line := range strings.SplitSeq(strings.TrimSpace(output), "\n") {
 		line = strings.TrimSpace(line)
@@ -232,9 +259,9 @@ func ParseClusterNodesOutput(output string) []ClusterNode {
 			ip = before
 		}
 
-		pingSent, _ := strconv.Atoi(parts[4])
-		pongRecv, _ := strconv.Atoi(parts[5])
-		epoch, _ := strconv.Atoi(parts[6])
+		pingSent := informationalNumber(parts[4], "ping-sent", parts[0], source)
+		pongRecv := informationalNumber(parts[5], "pong-recv", parts[0], source)
+		epoch := informationalNumber(parts[6], "config-epoch", parts[0], source)
 
 		slots := ""
 		if len(parts) > 8 {
@@ -255,6 +282,19 @@ func ParseClusterNodesOutput(output string) []ClusterNode {
 		})
 	}
 	return nodes
+}
+
+// informationalNumber reads a numeric field of a CLUSTER NODES line that nothing decides on. A value
+// that is not a number is logged, with the field, the value, the node and where it was read from, and
+// read as 0, so that a malformed line is visible without dropping the node.
+func informationalNumber(raw, field, nodeID, source string) int {
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		slog.Default().Warn("Ignoring a field of CLUSTER NODES that is not a number",
+			"component", "redis-client", "field", field, "value", raw, "nodeID", nodeID, "source", source)
+		return 0
+	}
+	return n
 }
 
 // CheckConnection pings Redis with retry and backoff.
