@@ -831,6 +831,84 @@ func TestCollector_MetricsLabelValueChangeResetsMetricValuesOnly(t *testing.T) {
 	}
 }
 
+// The series of a node are not replaced by anything when the node is gone: after a scale-down they would be
+// exported with their last value until Robin restarted.
+func TestCollector_PruneGoneInstances_RemovesTheSeriesOfRemovedNodes(t *testing.T) {
+	mr0 := miniredis.RunT(t)
+	mr1 := miniredis.RunT(t)
+	reg := prometheus.NewRegistry()
+	rtConfig := config.NewRuntimeConfig()
+	rtConfig.SetTopology(3, 1)
+	collector := &Collector{
+		runtimeConfig:  rtConfig,
+		clusterName:    "test-cluster",
+		namespace:      "default",
+		manager:        NewMetricsManager(reg),
+		passwordLoaded: true,
+		logger:         slog.Default(),
+	}
+	node0 := nodeInfo{name: "test-cluster-0", addr: mr0.Addr()}
+	node1 := nodeInfo{name: "test-cluster-1", addr: mr1.Addr()}
+	infoKeys := []string{"connected_clients"}
+
+	collector.pruneGoneInstances([]nodeInfo{node0, node1})
+	for _, node := range []nodeInfo{node0, node1} {
+		if err := collector.collectNode(context.Background(), node, "", infoKeys); err != nil {
+			t.Fatalf("collectNode failed: %v", err)
+		}
+	}
+	if got := instancesOf(t, reg, "redkey_connected_clients"); len(got) != 2 {
+		t.Fatalf("instances before the scale-down = %v, want both", got)
+	}
+
+	collector.pruneGoneInstances([]nodeInfo{node0})
+
+	// A pod that is being recreated has no IP for a moment and is not discovered: its series stay for one cycle.
+	if got := instancesOf(t, reg, "redkey_connected_clients"); len(got) != 2 {
+		t.Fatalf("instances after one cycle without test-cluster-1 = %v, want both: it may come back", got)
+	}
+
+	collector.pruneGoneInstances([]nodeInfo{node0})
+
+	if got := instancesOf(t, reg, "redkey_connected_clients"); len(got) != 1 || got[0] != "test-cluster-0" {
+		t.Errorf("instances after the scale-down = %v, want only test-cluster-0", got)
+	}
+}
+
+// A node that is missing from one cycle and comes back keeps its series, and the count starts again: it takes two
+// more cycles in a row without it to remove them.
+func TestCollector_PruneGoneInstances_AReturningNodeKeepsItsSeries(t *testing.T) {
+	mr0 := miniredis.RunT(t)
+	mr1 := miniredis.RunT(t)
+	reg := prometheus.NewRegistry()
+	rtConfig := config.NewRuntimeConfig()
+	rtConfig.SetTopology(3, 1)
+	collector := &Collector{
+		runtimeConfig:  rtConfig,
+		clusterName:    "test-cluster",
+		namespace:      "default",
+		manager:        NewMetricsManager(reg),
+		passwordLoaded: true,
+		logger:         slog.Default(),
+	}
+	node0 := nodeInfo{name: "test-cluster-0", addr: mr0.Addr()}
+	node1 := nodeInfo{name: "test-cluster-1", addr: mr1.Addr()}
+	for _, node := range []nodeInfo{node0, node1} {
+		if err := collector.collectNode(context.Background(), node, "", []string{"connected_clients"}); err != nil {
+			t.Fatalf("collectNode failed: %v", err)
+		}
+	}
+
+	collector.pruneGoneInstances([]nodeInfo{node0, node1})
+	collector.pruneGoneInstances([]nodeInfo{node0}) // missing once
+	collector.pruneGoneInstances([]nodeInfo{node0, node1})
+	collector.pruneGoneInstances([]nodeInfo{node0}) // missing once again, not twice in a row
+
+	if got := instancesOf(t, reg, "redkey_connected_clients"); len(got) != 2 {
+		t.Errorf("instances = %v, want both: the node was never missing for two cycles in a row", got)
+	}
+}
+
 func TestCollector_StringMetricExposedAsGaugeMinus1(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	rtConfig := config.NewRuntimeConfig()

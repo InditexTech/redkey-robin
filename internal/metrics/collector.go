@@ -61,7 +61,16 @@ type Collector struct {
 	// lastClusterNodeIDs tracks node IDs from the previous cycle to detect
 	// when the node set changes (triggering a metric reset).
 	lastClusterNodeIDs []string
+
+	// missedCycles holds, for every node that was discovered, the number of consecutive cycles in which it has
+	// not been: the series of a node are removed only when it stays away for pruneAfterMissedCycles cycles.
+	missedCycles map[string]int
 }
+
+// pruneAfterMissedCycles is how many consecutive cycles a node must be missing from the discovery before its series
+// are removed. A pod that is recreated (a drain, an upgrade) has no IP for a few seconds, and discovery skips it:
+// removing its series at the first miss would leave a gap in them that the pod did not have.
+const pruneAfterMissedCycles = 2
 
 type clusterHealthChecker interface {
 	Check(ctx context.Context, nodes []health.Node, password string, desiredPrimaries, desiredReplicasPerPrimary int) (*health.Report, error)
@@ -127,6 +136,7 @@ func (c *Collector) collect(ctx context.Context) {
 	// Reconcile client pool: close clients for nodes that no longer exist
 	// and invalidate if password changed.
 	c.reconcileClientPool(nodes, password)
+	c.pruneGoneInstances(nodes)
 
 	c.logger.Info("Starting metrics collection cycle", "nodes", len(nodes), "infoKeys", len(redisInfoKeys))
 
@@ -193,6 +203,31 @@ func (c *Collector) discoverNodes() []nodeInfo {
 		nodes = append(nodes, nodeInfo{name: pod.Name, addr: addr})
 	}
 	return nodes
+}
+
+// pruneGoneInstances removes the series of the nodes that were discovered in an earlier cycle and have been missing
+// for pruneAfterMissedCycles cycles in a row (a scale-down, or pods that were renamed): the series of a node is not
+// replaced by anything, so it would be exported with its last value until Robin restarted.
+func (c *Collector) pruneGoneInstances(nodes []nodeInfo) {
+	if c.missedCycles == nil {
+		c.missedCycles = make(map[string]int)
+	}
+	present := make(map[string]struct{}, len(nodes))
+	for _, node := range nodes {
+		present[node.name] = struct{}{}
+		c.missedCycles[node.name] = 0
+	}
+	for name := range c.missedCycles {
+		if _, still := present[name]; still {
+			continue
+		}
+		c.missedCycles[name]++
+		if c.missedCycles[name] >= pruneAfterMissedCycles {
+			c.manager.DeleteInstance(name)
+			delete(c.missedCycles, name)
+			c.logger.Debug("Removed the series of a node that no longer exists", "node", name)
+		}
+	}
 }
 
 // reconcileClientPool closes cached clients for nodes that disappeared or when
@@ -436,9 +471,9 @@ func (c *Collector) processSingleMetric(name, rawValue string, tags map[string]s
 		c.manager.UpdateDynamicMetric(name, tags, nil, floatVal)
 		return
 	}
-	// String value: expose as gauge=-1 with the metric name as an additional label key.
-	additionalLabels := map[string]string{name: rawValue}
-	c.manager.UpdateDynamicMetric(name, tags, additionalLabels, -1)
+	// String value: exposed as a gauge of -1 that carries the value in a label named after the field. A new
+	// value replaces the series of the previous one.
+	c.manager.UpdateStringMetric(name, tags, rawValue)
 }
 
 // processKeyspaceMetrics handles keyspace entries like "db0:keys=1000,expires=50,avg_ttl=1000".
