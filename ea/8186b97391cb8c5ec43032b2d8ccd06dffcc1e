@@ -1,0 +1,27 @@
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_dfa58423f81321 29
+internal/metrics/collector.go
+  s_00d6d1a4b466b8::t_70bf6688d45f8e 64-67,134,203-219,461-463
+internal/metrics/collector_test.go
+  s_00d6d1a4b466b8::t_a0248d19049beb 834-870
+internal/metrics/manager.go
+  s_00d6d1a4b466b8::t_a62046af5c1e2c 10,25-36,47-49,132-202,210,224,250
+internal/metrics/manager_test.go
+  s_00d6d1a4b466b8::t_96008a0ff0ec17 8,224-333
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "ea8186b97391cb8c5ec43032b2d8ccd06dffcc1e",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "claude-sonnet-5.5"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
