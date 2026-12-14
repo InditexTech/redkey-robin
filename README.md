@@ -36,6 +36,7 @@ Redkey Robin is the runtime component used by the [Redkey Operator](https://gith
 - Performs automated health checks and remediation, including cluster-mode concerns such as membership drift, uncovered slots, replica spread issues, cluster check findings, and slot imbalance
 - Exposes Prometheus metrics for Redkey and Redis/Valkey state, together with runtime metrics used by Redkey Operator and observability tooling
 - Reports its build version through the `redkey_robin_build_info` metric, the `--version` flag and the Kubernetes client `User-Agent` (`redkey-robin/<version>`)
+- Contains a panic in its reconcile loop or in a background goroutine instead of crashing: it is logged at error level with its stack, counted in `redkey_robin_panics_total{component}`, the cycle fails and the loop goes on, so the metrics endpoint stays up when it is needed to diagnose it
 - Hot-reloads operational settings from `RedkeyConfig` without restarting the Robin Pod, including reconciliation cadence, metrics collection, auth secret reference, and profiling state
 - Provides a metrics HTTP endpoint plus optional `pprof` endpoints for diagnostics and performance analysis
 - Works as the Redis-side runtime companion for Redkey Operator during normal operation, maintenance, and recovery flows

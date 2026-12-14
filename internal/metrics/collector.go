@@ -21,6 +21,7 @@ import (
 	"github.com/inditextech/redkey-robin/internal/config"
 	"github.com/inditextech/redkey-robin/internal/health"
 	"github.com/inditextech/redkey-robin/internal/kubernetes"
+	"github.com/inditextech/redkey-robin/internal/panics"
 	"github.com/inditextech/redkey-robin/internal/redis"
 )
 
@@ -110,9 +111,16 @@ func (c *Collector) Start(ctx context.Context) error {
 			c.logger.Info("Stopping metrics collector")
 			return nil
 		case <-time.After(interval):
-			c.collect(ctx)
+			c.collectProtected(ctx)
 		}
 	}
+}
+
+// collectProtected runs one collection cycle and turns a panic into a failed cycle: it is logged with its stack
+// and counted (see package panics), and the next one runs after the interval as usual.
+func (c *Collector) collectProtected(ctx context.Context) {
+	defer panics.Recover(c.logger, panics.MetricsCycle)
+	c.collect(ctx)
 }
 
 // collect performs a single metrics collection cycle across all cluster nodes.

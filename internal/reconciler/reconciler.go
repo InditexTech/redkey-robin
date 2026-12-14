@@ -15,6 +15,7 @@ import (
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 	"github.com/inditextech/redkey-robin/internal/config"
 	"github.com/inditextech/redkey-robin/internal/kubernetes"
+	"github.com/inditextech/redkey-robin/internal/panics"
 )
 
 const (
@@ -92,7 +93,7 @@ func (r *Reconciler) Start(ctx context.Context) error {
 
 	// Run an initial reconciliation immediately
 	r.logger.Info("Starting reconciliation cycle")
-	schedule, onError := r.reconcile(ctx)
+	schedule, onError := r.reconcileProtected(ctx)
 	r.logger.Info("Finished reconciliation cycle", "nextSchedule", schedule, "onError", onError)
 
 	// Enter the reconciliation loop, scheduling the next run based on the result of the previous reconciliation.
@@ -103,10 +104,22 @@ func (r *Reconciler) Start(ctx context.Context) error {
 			return nil
 		case <-time.After(r.nextWaitDuration(schedule, onError)):
 			r.logger.Info("Starting reconciliation cycle")
-			schedule, onError = r.reconcile(ctx)
+			schedule, onError = r.reconcileProtected(ctx)
 			r.logger.Info("Finished reconciliation cycle", "nextSchedule", schedule, "onError", onError)
 		}
 	}
+}
+
+// reconcileProtected runs one reconcile cycle and turns a panic into a failed cycle: it is logged with its stack
+// and counted (see package panics), and the next cycle is scheduled after the error interval, which also keeps a
+// condition that always panics from becoming a hot loop. Robin rebuilds its state from the live cluster on every
+// cycle, so nothing is left in memory that a panicking cycle could have corrupted. The metrics server lives in
+// the same process and keeps serving.
+func (r *Reconciler) reconcileProtected(ctx context.Context) (schedule reconcileSchedule, onError bool) {
+	defer panics.Recover(r.logger, panics.ReconcileCycle, func(any) {
+		schedule, onError = reconcileAfterInterval, true
+	})
+	return r.reconcile(ctx)
 }
 
 // Return the corresponding wait duration depending on the scheduling required and if we had any error.
