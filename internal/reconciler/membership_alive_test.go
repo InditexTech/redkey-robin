@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ type stubNode struct {
 
 	mu     sync.Mutex
 	forgot []string
+	seen   []string
 }
 
 func startStubNode(t *testing.T, id string) *stubNode {
@@ -62,6 +64,13 @@ func (s *stubNode) forgotten() []string {
 	return append([]string(nil), s.forgot...)
 }
 
+// received reports whether the node got the command (for instance "INFO REPLICATION").
+func (s *stubNode) received(command string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Contains(s.seen, command)
+}
+
 func (s *stubNode) serve(conn net.Conn) {
 	defer func() { _ = conn.Close() }()
 	r := bufio.NewReader(conn)
@@ -70,7 +79,11 @@ func (s *stubNode) serve(conn net.Conn) {
 		if err != nil {
 			return
 		}
-		switch strings.ToUpper(strings.Join(args[:min(2, len(args))], " ")) {
+		command := strings.ToUpper(strings.Join(args[:min(2, len(args))], " "))
+		s.mu.Lock()
+		s.seen = append(s.seen, command)
+		s.mu.Unlock()
+		switch command {
 		case "CLUSTER MYID":
 			writeBulk(conn, s.id)
 		case "CLUSTER NODES":
@@ -180,5 +193,104 @@ func TestHealMembershipForgetsAFailingNodeThatDoesNotAnswer(t *testing.T) {
 
 	if got := seed.forgotten(); len(got) != 1 || got[0] != victimNodeID {
 		t.Fatalf("a failing node that does not answer must be forgotten, got %v", got)
+	}
+}
+
+const replicaNodeID = "4444444444444444444444444444444444444444"
+
+// healMovedNode runs membership healing, on a persistent cluster, from a seed that lists victimNodeID at an
+// address that is no pod (a persistent pod restarted with another IP, whose peers still list the old one),
+// next to a pod that answers as the node with movedID. With movedID = victimNodeID the node is alive at
+// its new address; with another ID the entry is a ghost. When slots is not empty the entry owns them, and
+// a replica of it is listed too. It returns the three nodes: the seed, the pod and the replica.
+func healMovedNode(t *testing.T, movedID, flags, slots string) (seed, moved, replica *stubNode) {
+	t.Helper()
+	seed = startStubNode(t, seedNodeID)
+	moved = startStubNode(t, movedID)
+	replica = startStubNode(t, replicaNodeID)
+	line := func(id string, n *stubNode, flags, primary, state string) string {
+		return fmt.Sprintf("%s %s@1%d %s %s 0 0 1 %s", id, n.addr(), n.port(), flags, primary, state)
+	}
+	seed.nodes = strings.Join([]string{
+		line(seedNodeID, seed, "myself,master", "-", "connected 5461-16383"),
+		fmt.Sprintf("%s 10.9.9.9:6379@16379 %s %s 0 0 1 disconnected %s", victimNodeID, flags, seedNodeID, slots),
+	}, "\n") + "\n"
+	if slots != "" {
+		seed.nodes += line(replicaNodeID, replica, "slave", victimNodeID, "connected") + "\n"
+	}
+	moved.nodes = line(movedID, moved, "myself,master", "-", "connected") + "\n"
+	replica.nodes = line(replicaNodeID, replica, "myself,slave", victimNodeID, "connected") + "\n"
+
+	hr := NewHealthReconciler(nil, func(addr, password string) *redis.Client {
+		return redis.NewClient(addr, password)
+	}, config.NewRuntimeConfig(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if _, err := hr.HealMembership(context.Background(), []health.Node{
+		{Name: "seed", Addr: seed.addr()},
+		{Name: "moved", Addr: moved.addr()},
+		{Name: "replica", Addr: replica.addr()},
+	}, "", false, false); err != nil {
+		t.Fatal(err)
+	}
+	return seed, moved, replica
+}
+
+func forgottenAnywhere(nodes ...*stubNode) []string {
+	var out []string
+	for _, n := range nodes {
+		out = append(out, n.forgotten()...)
+	}
+	return out
+}
+
+func TestHealMembershipKeepsASlotlessNodeThatIsAliveUnderAnotherAddress(t *testing.T) {
+	seed, moved, replica := healMovedNode(t, victimNodeID, "slave", "")
+
+	if got := forgottenAnywhere(seed, moved, replica); len(got) != 0 {
+		t.Fatalf("a node that is alive under another address was forgotten: %v", got)
+	}
+}
+
+func TestHealMembershipForgetsAStaleSlotlessNodeNobodyAnswersFor(t *testing.T) {
+	seed, moved, replica := healMovedNode(t, otherNodeID, "slave", "")
+
+	if got := forgottenAnywhere(seed, moved, replica); len(got) == 0 {
+		t.Fatal("the entry of a node that is nowhere must still be forgotten")
+	}
+}
+
+func TestHealMembershipDoesNotPromoteTheReplicaOfAMasterThatIsAliveUnderAnotherAddress(t *testing.T) {
+	_, _, replica := healMovedNode(t, victimNodeID, "master", "0-5460")
+
+	if replica.received("INFO REPLICATION") || replica.received("CLUSTER FAILOVER") {
+		t.Fatal("the replica of a master that is alive under another address was looked at for a takeover")
+	}
+}
+
+func TestHealMembershipLooksForAReplicaToPromoteWhenTheMasterIsNowhere(t *testing.T) {
+	_, _, replica := healMovedNode(t, otherNodeID, "master", "0-5460")
+
+	if !replica.received("INFO REPLICATION") {
+		t.Fatal("a slot-owning entry of a node that is nowhere must still get its replica considered for a takeover")
+	}
+}
+
+func TestLiveNodeAddresses(t *testing.T) {
+	views := [][]redis.ClusterNode{
+		{
+			entry("a", "10.0.0.1:6379@16379", "myself,master", "-", ""),
+			entry("b", "10.0.0.2:6379@16379", "master", "-", ""),
+		},
+		nil,
+		{
+			entry("b", "10.0.0.7:6379@16379", "myself,master", "-", ""),
+			entry("a", "10.0.0.9:6379@16379", "master", "-", ""),
+			{ID: "noip", Flags: "myself,master,noaddr"},
+		},
+	}
+
+	got := liveNodeAddresses(views)
+
+	if len(got) != 2 || got["a"] != "10.0.0.1" || got["b"] != "10.0.0.7" {
+		t.Errorf("liveNodeAddresses = %v, want only what each node says about itself", got)
 	}
 }
