@@ -831,6 +831,43 @@ func TestCollector_MetricsLabelValueChangeResetsMetricValuesOnly(t *testing.T) {
 	}
 }
 
+// The series of a node are not replaced by anything when the node is gone: after a scale-down they would be
+// exported with their last value until Robin restarted.
+func TestCollector_PruneGoneInstances_RemovesTheSeriesOfRemovedNodes(t *testing.T) {
+	mr0 := miniredis.RunT(t)
+	mr1 := miniredis.RunT(t)
+	reg := prometheus.NewRegistry()
+	rtConfig := config.NewRuntimeConfig()
+	rtConfig.SetTopology(3, 1)
+	collector := &Collector{
+		runtimeConfig:  rtConfig,
+		clusterName:    "test-cluster",
+		namespace:      "default",
+		manager:        NewMetricsManager(reg),
+		passwordLoaded: true,
+		logger:         slog.Default(),
+	}
+	node0 := nodeInfo{name: "test-cluster-0", addr: mr0.Addr()}
+	node1 := nodeInfo{name: "test-cluster-1", addr: mr1.Addr()}
+	infoKeys := []string{"connected_clients"}
+
+	collector.pruneGoneInstances([]nodeInfo{node0, node1})
+	for _, node := range []nodeInfo{node0, node1} {
+		if err := collector.collectNode(context.Background(), node, "", infoKeys); err != nil {
+			t.Fatalf("collectNode failed: %v", err)
+		}
+	}
+	if got := instancesOf(t, reg, "redkey_connected_clients"); len(got) != 2 {
+		t.Fatalf("instances before the scale-down = %v, want both", got)
+	}
+
+	collector.pruneGoneInstances([]nodeInfo{node0})
+
+	if got := instancesOf(t, reg, "redkey_connected_clients"); len(got) != 1 || got[0] != "test-cluster-0" {
+		t.Errorf("instances after the scale-down = %v, want only test-cluster-0", got)
+	}
+}
+
 func TestCollector_StringMetricExposedAsGaugeMinus1(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	rtConfig := config.NewRuntimeConfig()

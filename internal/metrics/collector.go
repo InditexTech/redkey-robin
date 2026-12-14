@@ -61,6 +61,10 @@ type Collector struct {
 	// lastClusterNodeIDs tracks node IDs from the previous cycle to detect
 	// when the node set changes (triggering a metric reset).
 	lastClusterNodeIDs []string
+
+	// knownInstances holds the nodes discovered in the previous cycle, to remove the series of the ones that
+	// are gone.
+	knownInstances map[string]struct{}
 }
 
 type clusterHealthChecker interface {
@@ -127,6 +131,7 @@ func (c *Collector) collect(ctx context.Context) {
 	// Reconcile client pool: close clients for nodes that no longer exist
 	// and invalidate if password changed.
 	c.reconcileClientPool(nodes, password)
+	c.pruneGoneInstances(nodes)
 
 	c.logger.Info("Starting metrics collection cycle", "nodes", len(nodes), "infoKeys", len(redisInfoKeys))
 
@@ -193,6 +198,23 @@ func (c *Collector) discoverNodes() []nodeInfo {
 		nodes = append(nodes, nodeInfo{name: pod.Name, addr: addr})
 	}
 	return nodes
+}
+
+// pruneGoneInstances removes the series of the nodes that were discovered in an earlier cycle and are not
+// any more (a scale-down, or pods that were renamed): the series of a node is not replaced by anything, so
+// it would be exported with its last value until Robin restarted.
+func (c *Collector) pruneGoneInstances(nodes []nodeInfo) {
+	current := make(map[string]struct{}, len(nodes))
+	for _, node := range nodes {
+		current[node.name] = struct{}{}
+	}
+	for name := range c.knownInstances {
+		if _, still := current[name]; !still {
+			c.manager.DeleteInstance(name)
+			c.logger.Debug("Removed the series of a node that no longer exists", "node", name)
+		}
+	}
+	c.knownInstances = current
 }
 
 // reconcileClientPool closes cached clients for nodes that disappeared or when
@@ -436,9 +458,9 @@ func (c *Collector) processSingleMetric(name, rawValue string, tags map[string]s
 		c.manager.UpdateDynamicMetric(name, tags, nil, floatVal)
 		return
 	}
-	// String value: expose as gauge=-1 with the metric name as an additional label key.
-	additionalLabels := map[string]string{name: rawValue}
-	c.manager.UpdateDynamicMetric(name, tags, additionalLabels, -1)
+	// String value: exposed as a gauge of -1 that carries the value in a label named after the field. A new
+	// value replaces the series of the previous one.
+	c.manager.UpdateStringMetric(name, tags, rawValue)
 }
 
 // processKeyspaceMetrics handles keyspace entries like "db0:keys=1000,expires=50,avg_ttl=1000".

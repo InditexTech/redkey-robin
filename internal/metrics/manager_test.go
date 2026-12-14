@@ -5,6 +5,7 @@
 package metrics
 
 import (
+	"sort"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -217,6 +218,116 @@ func TestMetricsManager_ResetMetrics(t *testing.T) {
 	// After reset, no metrics should be gathered.
 	if len(families) != 0 {
 		t.Fatalf("expected 0 families after reset, got %d", len(families))
+	}
+}
+
+// stringSeriesOf returns, for every series of the metric, the value of the label named after the field,
+// as a list, by instance.
+func stringSeriesOf(t *testing.T, reg *prometheus.Registry, metric, field string) map[string][]string {
+	t.Helper()
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("failed to gather: %v", err)
+	}
+	out := map[string][]string{}
+	for _, f := range families {
+		if f.GetName() != metric {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			labels := metricLabels(m)
+			out[labels["instanceId"]] = append(out[labels["instanceId"]], labels[field])
+		}
+	}
+	return out
+}
+
+func TestMetricsManager_UpdateStringMetric_ReplacesTheSeriesOfThePreviousValue(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	mm := NewMetricsManager(reg)
+	node0 := map[string]string{"cluster": "c", "namespace": "n", "instanceId": "c-0"}
+	node1 := map[string]string{"cluster": "c", "namespace": "n", "instanceId": "c-1"}
+
+	mm.UpdateStringMetric("redis_version", node0, "8.4.0")
+	mm.UpdateStringMetric("redis_version", node1, "8.4.0")
+	mm.UpdateStringMetric("redis_version", node0, "8.4.0")
+	mm.UpdateStringMetric("redis_version", node0, "8.10.0")
+
+	got := stringSeriesOf(t, reg, "redkey_version", "redis_version")
+	if len(got["c-0"]) != 1 || got["c-0"][0] != "8.10.0" {
+		t.Errorf("c-0 exports %v, want only its new version", got["c-0"])
+	}
+	if len(got["c-1"]) != 1 || got["c-1"][0] != "8.4.0" {
+		t.Errorf("c-1 exports %v, want its version untouched", got["c-1"])
+	}
+}
+
+func TestMetricsManager_UpdateStringMetric_ExposesAgainAfterAReset(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	mm := NewMetricsManager(reg)
+	node := map[string]string{"cluster": "c", "namespace": "n", "instanceId": "c-0"}
+
+	mm.UpdateStringMetric("redis_version", node, "8.4.0")
+	mm.ResetMetrics()
+	mm.UpdateStringMetric("redis_version", node, "8.4.0")
+	mm.ResetMetricByName("redis_version")
+	mm.UpdateStringMetric("redis_version", node, "8.10.0")
+
+	got := stringSeriesOf(t, reg, "redkey_version", "redis_version")
+	if len(got["c-0"]) != 1 || got["c-0"][0] != "8.10.0" {
+		t.Errorf("c-0 exports %v, want only 8.10.0", got["c-0"])
+	}
+}
+
+// instancesOf returns the instances that have a series of the metric.
+func instancesOf(t *testing.T, reg *prometheus.Registry, metric string) []string {
+	t.Helper()
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("failed to gather: %v", err)
+	}
+	var out []string
+	for _, f := range families {
+		if f.GetName() != metric {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			out = append(out, metricLabels(m)["instanceId"])
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func TestMetricsManager_DeleteInstance_RemovesTheSeriesOfOneNodeOnly(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	mm := NewMetricsManager(reg)
+	node0 := map[string]string{"cluster": "c", "namespace": "n", "instanceId": "c-0"}
+	node1 := map[string]string{"cluster": "c", "namespace": "n", "instanceId": "c-1"}
+	cluster := map[string]string{"cluster": "c", "namespace": "n"}
+
+	for _, node := range []map[string]string{node0, node1} {
+		mm.UpdateDynamicMetric("used_memory", node, nil, 100)
+		mm.UpdateStringMetric("redis_version", node, "8.10.0")
+	}
+	mm.UpdateDynamicMetric("cluster_state", cluster, nil, 1)
+
+	mm.DeleteInstance("c-1")
+
+	if got := instancesOf(t, reg, "redkey_used_memory"); len(got) != 1 || got[0] != "c-0" {
+		t.Errorf("redkey_used_memory has the instances %v, want only c-0", got)
+	}
+	if got := instancesOf(t, reg, "redkey_version"); len(got) != 1 || got[0] != "c-0" {
+		t.Errorf("redkey_version has the instances %v, want only c-0", got)
+	}
+	if got := instancesOf(t, reg, "redkey_cluster_state"); len(got) != 1 {
+		t.Errorf("a metric of the cluster lost its series: %v", got)
+	}
+
+	// A node that comes back with the same name is exposed again.
+	mm.UpdateStringMetric("redis_version", node1, "8.10.0")
+	if got := instancesOf(t, reg, "redkey_version"); len(got) != 2 {
+		t.Errorf("redkey_version has the instances %v, want c-0 and c-1 again", got)
 	}
 }
 

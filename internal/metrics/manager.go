@@ -7,6 +7,7 @@ package metrics
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,6 +22,18 @@ type MetricsManager struct {
 	mu       sync.RWMutex
 	metrics  map[string]*managedMetric
 	registry prometheus.Registerer
+
+	strMu sync.Mutex
+	// strValues is the value that each string-valued series carries now, which is what tells that the
+	// series of the previous value has to go when it changes.
+	strValues map[stringSeries]string
+}
+
+// stringSeries identifies the series of a string-valued field of one node: the metric, the node and its labels.
+type stringSeries struct {
+	metric   string
+	instance string
+	labels   string
 }
 
 type managedMetric struct {
@@ -31,8 +44,9 @@ type managedMetric struct {
 // NewMetricsManager creates a MetricsManager using the given registerer.
 func NewMetricsManager(registry prometheus.Registerer) *MetricsManager {
 	return &MetricsManager{
-		metrics:  make(map[string]*managedMetric),
-		registry: registry,
+		metrics:   make(map[string]*managedMetric),
+		registry:  registry,
+		strValues: make(map[stringSeries]string),
 	}
 }
 
@@ -115,6 +129,77 @@ func (m *MetricsManager) UpdateDynamicMetricWithTime(
 	metric.gauge.With(labelsForKeys(labels, metric.labelKeys)).SetToCurrentTime()
 }
 
+// UpdateStringMetric exposes a string-valued field as a gauge of -1 that carries the value in a label named
+// after the field (redkey_version{redis_version="8.10.0"} -1). The value is part of the label set, so a new
+// value is a new series: the series of the previous value of the same node is removed, or both would be
+// exported until Robin restarted.
+func (m *MetricsManager) UpdateStringMetric(name string, labels map[string]string, value string) {
+	key := stringSeries{metric: metricName(name), instance: labels[labelInstanceId], labels: labelsKey(labels)}
+	m.strMu.Lock()
+	previous, seen := m.strValues[key]
+	m.strValues[key] = value
+	m.strMu.Unlock()
+
+	if seen && previous != value {
+		stale, _ := mergeLabels(labels, map[string]string{name: previous})
+		m.DeleteMetricByLabels(name, stale)
+	}
+	m.UpdateDynamicMetric(name, labels, map[string]string{name: value}, -1)
+}
+
+// DeleteInstance removes every series of one node, the ones of every metric that carries its instance label: what a node
+// that no longer exists leaves behind. Metrics without that label (the ones of the cluster) are not touched.
+func (m *MetricsManager) DeleteInstance(instance string) {
+	m.mu.RLock()
+	for _, metric := range m.metrics {
+		if slices.Contains(metric.labelKeys, labelInstanceId) {
+			metric.gauge.DeletePartialMatch(prometheus.Labels{labelInstanceId: instance})
+		}
+	}
+	m.mu.RUnlock()
+
+	m.strMu.Lock()
+	defer m.strMu.Unlock()
+	for key := range m.strValues {
+		if key.instance == instance {
+			delete(m.strValues, key)
+		}
+	}
+}
+
+// forgetStringSeries drops what UpdateStringMetric remembers about a metric, or about all of them when
+// metric is empty.
+func (m *MetricsManager) forgetStringSeries(metric string) {
+	m.strMu.Lock()
+	defer m.strMu.Unlock()
+	if metric == "" {
+		clear(m.strValues)
+		return
+	}
+	for key := range m.strValues {
+		if key.metric == metric {
+			delete(m.strValues, key)
+		}
+	}
+}
+
+// labelsKey renders a label set as a string that does not depend on the order of the map.
+func labelsKey(labels map[string]string) string {
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(labels[k])
+		b.WriteByte(0)
+	}
+	return b.String()
+}
+
 // ResetMetrics resets all registered metric vectors.
 func (m *MetricsManager) ResetMetrics() {
 	m.mu.RLock()
@@ -122,6 +207,7 @@ func (m *MetricsManager) ResetMetrics() {
 	for _, metric := range m.metrics {
 		metric.gauge.Reset()
 	}
+	m.forgetStringSeries("")
 }
 
 // ResetMetricByName resets a single metric vector by its raw name,
@@ -135,6 +221,7 @@ func (m *MetricsManager) ResetMetricByName(name string) {
 	if exists {
 		metric.gauge.Reset()
 	}
+	m.forgetStringSeries(fullName)
 }
 
 // DeleteMetricByLabels removes one label combination without resetting other samples.
@@ -160,6 +247,7 @@ func (m *MetricsManager) ResetRegistry() bool {
 	defer m.mu.Unlock()
 	resetter.Reset()
 	m.metrics = make(map[string]*managedMetric)
+	m.forgetStringSeries("")
 	return true
 }
 
