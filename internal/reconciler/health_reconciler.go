@@ -364,6 +364,66 @@ func pickPrimaryForReplica(topology []redis.ClusterNode, forgottenID string, ass
 	return best
 }
 
+// meetMissingNodes meets the live pods that are missing from the cluster (the ones the seed does not list
+// and the ones some other node does not list, see podsUnknownToSomeNode), from every in-cluster peer. It
+// reports whether it met any. seedView is what the seed listed and views the view of every node.
+func (hr *HealthReconciler) meetMissingNodes(
+	ctx context.Context, nodes []health.Node, seedAddr string, seedView []redis.ClusterNode,
+	views [][]redis.ClusterNode, password string,
+) bool {
+	// The node we queried reports itself in CLUSTER NODES with an empty IP (the
+	// "myself" entry shows ":6379@16379"). If we indexed that empty string, the seed —
+	// which is always a live cluster member — would not be recognized as in-cluster.
+	// When the cluster has collapsed to a single surviving master (e.g. after a chaos
+	// event wiped every other node), that seed is the ONLY member able to issue MEET,
+	// so failing to recognize it leaves the meet loop unable to readmit any node and
+	// the healing spins forever. Resolve the empty self-IP to the seed's real IP.
+	seedIP := extractIP(seedAddr)
+	clusterIPs := make(map[string]struct{}, len(seedView))
+	for _, cn := range seedView {
+		ip := cn.IP
+		if ip == "" {
+			ip = seedIP
+		}
+		clusterIPs[ip] = struct{}{}
+	}
+
+	met := false
+	unknown := podsUnknownToSomeNode(nodes, views, clusterIPs)
+	for _, node := range nodes {
+		ip := extractIP(node.Addr)
+		_, inCluster := clusterIPs[ip]
+		if _, unknownToPeers := unknown[ip]; inCluster && !unknownToPeers {
+			continue
+		}
+		hr.logger.Info("Meeting missing node from all cluster members",
+			"addr", node.Addr, "ip", ip, "inSeedView", inCluster)
+		// Issue CLUSTER MEET from all existing cluster nodes, not just the seed.
+		// After CLUSTER FORGET, each node maintains a 60-second blacklist for the
+		// forgotten node's ID. CLUSTER MEET is silently dropped if the revealed ID
+		// is blacklisted. By meeting from all nodes we ensure the node is re-added
+		// as soon as any node's blacklist entry expires.
+		hr.meetFromAllPeers(ctx, nodes, clusterIPs, password, ip)
+		met = true
+	}
+	return met
+}
+
+// liveNodeAddresses maps the ID of every node that answered to the address it was reached at: the
+// `myself` entry of each view (Client.GetClusterNodes puts the address the client dialled in it). Nodes
+// that could not be queried are not in it.
+func liveNodeAddresses(views [][]redis.ClusterNode) map[string]string {
+	live := map[string]string{}
+	for _, view := range views {
+		for _, cn := range view {
+			if strings.Contains(cn.Flags, "myself") && cn.ID != "" && cn.IP != "" {
+				live[cn.ID] = cn.IP
+			}
+		}
+	}
+	return live
+}
+
 // podsUnknownToSomeNode returns the IPs of the live pods that are in the seed's view (clusterIPs) but that
 // some other node of the cluster does not list. views[i] is the view of nodes[i], nil when it could not be
 // read. The seed's view alone cannot tell: a node the others forgot (a persistent pod that came back with
@@ -648,11 +708,23 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 	// crashed) is a new node that has never heard of its previous ID, while the others keep it, with
 	// no address and with its slots. Read the entries to forget from every node.
 	topology, entries, views := hr.mergeNodeViews(ctx, clusterNodes, nodes, password, expectedIPs)
+	liveAt := liveNodeAddresses(views)
 
 	// FORGET nodes whose IP does not correspond to a live pod.
 	forgot := false
 	forgotSlotOwner := false
 	for _, cn := range entries {
+		if ip, alive := liveAt[cn.ID]; alive && ip != cn.IP {
+			// The node of this entry answered a moment ago, under another address: a persistent pod
+			// restarted with a new IP keeps its ID, and its peers list the old address until they hear
+			// from it. It is not a ghost: forgetting it only costs a meet (and the blacklist of 60 s),
+			// and promoting its replica takes the slots from a master that is alive and whose
+			// acknowledged writes the replica may not have. Meeting it at its address, which is done
+			// below, makes the peers update the entry.
+			hr.logger.Info("Not forgetting a node that is alive under another address",
+				"nodeID", cn.ID, "entryIP", cn.IP, "nodeIP", ip, "nodeFlags", cn.Flags)
+			continue
+		}
 		if cn.IP == "" {
 			// A node with no address (":0@0") carries the Redis `noaddr` flag: the cluster kept an
 			// entry for a node whose address it lost — typically a pod deleted and recreated during a
@@ -737,42 +809,7 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 
 	met := false
 	if meetMissing {
-		// Meet nodes that are missing from cluster view.
-		//
-		// The node we queried reports itself in CLUSTER NODES with an empty IP (the
-		// "myself" entry shows ":6379@16379"). If we indexed that empty string, the seed —
-		// which is always a live cluster member — would not be recognized as in-cluster.
-		// When the cluster has collapsed to a single surviving master (e.g. after a chaos
-		// event wiped every other node), that seed is the ONLY member able to issue MEET,
-		// so failing to recognize it leaves the meet loop unable to readmit any node and
-		// the healing spins forever. Resolve the empty self-IP to the seed's real IP.
-		seedIP := extractIP(seedAddr)
-		clusterIPs := make(map[string]struct{}, len(clusterNodes))
-		for _, cn := range clusterNodes {
-			ip := cn.IP
-			if ip == "" {
-				ip = seedIP
-			}
-			clusterIPs[ip] = struct{}{}
-		}
-
-		unknown := podsUnknownToSomeNode(nodes, views, clusterIPs)
-		for _, node := range nodes {
-			ip := extractIP(node.Addr)
-			_, inCluster := clusterIPs[ip]
-			if _, unknownToPeers := unknown[ip]; inCluster && !unknownToPeers {
-				continue
-			}
-			hr.logger.Info("Meeting missing node from all cluster members",
-				"addr", node.Addr, "ip", ip, "inSeedView", inCluster)
-			// Issue CLUSTER MEET from all existing cluster nodes, not just the seed.
-			// After CLUSTER FORGET, each node maintains a 60-second blacklist for the
-			// forgotten node's ID. CLUSTER MEET is silently dropped if the revealed ID
-			// is blacklisted. By meeting from all nodes we ensure the node is re-added
-			// as soon as any node's blacklist entry expires.
-			hr.meetFromAllPeers(ctx, nodes, clusterIPs, password, ip)
-			met = true
-		}
+		met = hr.meetMissingNodes(ctx, nodes, seedAddr, clusterNodes, views, password)
 	}
 
 	// Re-cover slots orphaned by forgetting a slot-owning node (only possible on ephemeral
