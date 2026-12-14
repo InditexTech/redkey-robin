@@ -43,6 +43,12 @@ func Plan(in Input) Decision {
 		d.Actions = []Action{a}
 		return d
 	}
+	if rec != nil {
+		if a, ok := p.surplusAction(rec); ok {
+			d.Actions = []Action{a}
+			return d
+		}
+	}
 	switch {
 	case rec == nil:
 		return p.planStart(d)
@@ -230,6 +236,59 @@ func (p planner) strayAction(rec *Record) (Action, bool) {
 				return Action{Kind: ActionReset, Pod: x, Owner: -1}, true
 			}
 			return Action{Kind: ActionAttach, Pod: x, Target: o}, true
+		}
+	}
+	return Action{}, false
+}
+
+// surplusAction releases a replica of a shard that has more replicas than replicasPerPrimary and is not
+// part of the step in progress, so that it becomes a free pod. A pod that was cut off when the step
+// opened is left out of the record; when it comes back Redis makes it one more replica of the pod that
+// took over its slots, and nothing would use it again: it is not free, so no step can pick it as a
+// destination, and it is not a source, so no step recycles it. A pod that still runs the previous
+// template is recycled and one that runs the new template is reset, and the shard keeps
+// replicasPerPrimary synced replicas (the protectors) all the time.
+func (p planner) surplusAction(rec *Record) (Action, bool) {
+	t := p.t
+	r := t.snap.ReplicasPerPrimary
+	inStep := func(x int) bool { return slices.Contains(rec.Source, x) || slices.Contains(rec.Destination, x) }
+	for _, o := range t.owners {
+		replicas := t.members[o][1:]
+		if len(replicas) <= r {
+			continue
+		}
+		var spare []int
+		for _, x := range replicas {
+			if !inStep(x) {
+				spare = append(spare, x)
+			}
+		}
+		// The pods with the previous template go first: they have to be recycled anyway.
+		slices.SortStableFunc(spare, func(a, b int) int {
+			switch pa, pb := t.pod(a).Current, t.pod(b).Current; {
+			case pa == pb:
+				return 0
+			case pb:
+				return -1
+			default:
+				return 1
+			}
+		})
+		for _, x := range spare {
+			var protectors []int
+			for _, y := range replicas {
+				if pod := t.pod(y); y != x && len(protectors) < r && pod.LinkUp && !pod.Syncing {
+					protectors = append(protectors, y)
+				}
+			}
+			if len(protectors) < r {
+				continue
+			}
+			kind := ActionReset
+			if !t.pod(x).Current {
+				kind = ActionRecycle
+			}
+			return Action{Kind: kind, Pod: x, Owner: o, Protectors: protectors}, true
 		}
 	}
 	return Action{}, false

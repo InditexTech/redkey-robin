@@ -255,6 +255,7 @@ Ordinals only identify pods and order the walk (the shard whose lowest ordinal i
 - A record of another configuration is discarded. Without a record, a shard with more than R replicas means an interrupted transfer: block instead of guessing.
 - The record is deleted when the upgrade reaches Ready.
 - The record lists the pods of the shard **as seen when the step opened**: a replica that was cut off or failing then is not in it. If the pods of the step are lost later and Redis promotes that replica, the shard is served by a pod outside the step and no pod of the step owns slots. `adoptOwner` handles it: a pod of the step that replicates a single owner outside the step shows who serves the shard, and the record gets that owner's shard as sources. Without it the planner waited for ever for a promotion nothing would do (#103).
+- A shard with more than R replicas **outside the step in progress** has a surplus replica (typically a primary that was cut off when the step opened and came back as a replica of the pod that took its slots). It is not free and not a source, so no step would use it and the next step would wait for ever for free pods. `surplusAction` releases it before the next step is planned: `Recycle` when it runs the previous template, `Reset` when it runs the new one, protected by R synced replicas that stay (#107). Pods in the record are never surplus: the destination pods are attached to the source shard on purpose.
 
 ### Data-safety guards (executor)
 
