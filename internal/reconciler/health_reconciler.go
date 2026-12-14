@@ -364,14 +364,53 @@ func pickPrimaryForReplica(topology []redis.ClusterNode, forgottenID string, ass
 	return best
 }
 
+// podsUnknownToSomeNode returns the IPs of the live pods that are in the seed's view (clusterIPs) but that
+// some other node of the cluster does not list. views[i] is the view of nodes[i], nil when it could not be
+// read. The seed's view alone cannot tell: a node the others forgot (a persistent pod that came back with
+// another IP, forgotten as stale) is always in its own view, so if it is the seed nobody would meet it
+// again, and the other nodes ignore what an unknown node sends them. A node that lists no other node is
+// not a reader: it is not part of the cluster yet and healing meets it from the seed's view.
+func podsUnknownToSomeNode(nodes []health.Node, views [][]redis.ClusterNode, clusterIPs map[string]struct{}) map[string]struct{} {
+	unknown := map[string]struct{}{}
+	for i, reader := range nodes {
+		readerIP := extractIP(reader.Addr)
+		if _, member := clusterIPs[readerIP]; !member || i >= len(views) {
+			continue
+		}
+		known := map[string]struct{}{readerIP: {}}
+		others := 0
+		for _, cn := range views[i] {
+			if cn.IP != "" {
+				known[cn.IP] = struct{}{}
+			}
+			if !strings.Contains(cn.Flags, "myself") {
+				others++
+			}
+		}
+		if others == 0 {
+			continue
+		}
+		for _, other := range nodes {
+			ip := extractIP(other.Addr)
+			if _, member := clusterIPs[ip]; !member {
+				continue
+			}
+			if _, listed := known[ip]; !listed {
+				unknown[ip] = struct{}{}
+			}
+		}
+	}
+	return unknown
+}
+
 // meetFromAllPeers issues CLUSTER MEET <targetIP> to every in-cluster peer concurrently, each bounded
-// by membershipPeerOpTimeout. Peers not yet in the cluster view are skipped.
+// by membershipPeerOpTimeout. Peers not yet in the cluster view are skipped, and so is the target.
 func (hr *HealthReconciler) meetFromAllPeers(ctx context.Context, nodes []health.Node, clusterIPs map[string]struct{}, password, targetIP string) {
 	var wg sync.WaitGroup
 	for _, peer := range nodes {
 		peerIP := extractIP(peer.Addr)
-		if _, peerInCluster := clusterIPs[peerIP]; !peerInCluster {
-			continue // skip nodes not yet in the cluster
+		if _, peerInCluster := clusterIPs[peerIP]; !peerInCluster || peerIP == targetIP {
+			continue // skip nodes not yet in the cluster, and the node that is being met
 		}
 		wg.Add(1)
 		go func(addr string) {
@@ -480,12 +519,14 @@ func isNoaddrSlotOwner(cn redis.ClusterNode) bool {
 // and the entries to consider for forgetting: the seed's, plus those other nodes list for nodes that
 // no live pod serves (no address, or an IP that is not a live pod). What the others list for a live
 // pod, including that it is failing, is left out: only the seed's judgement of a live node counts for
-// forgetting it. Nodes that cannot be queried are skipped.
+// forgetting it. Nodes that cannot be queried are skipped. It also returns the view of every node
+// (the seed's first, nil for a node that could not be queried), which is what tells whether a node is
+// known to all the others.
 func (hr *HealthReconciler) mergeNodeViews(
 	ctx context.Context, seedView []redis.ClusterNode, nodes []health.Node, password string,
 	expectedIPs map[string]struct{},
-) (topology, candidates []redis.ClusterNode) {
-	views := make([][]redis.ClusterNode, len(nodes))
+) (topology, candidates []redis.ClusterNode, views [][]redis.ClusterNode) {
+	views = make([][]redis.ClusterNode, len(nodes))
 	var wg sync.WaitGroup
 	for i := 1; i < len(nodes); i++ {
 		wg.Add(1)
@@ -506,7 +547,11 @@ func (hr *HealthReconciler) mergeNodeViews(
 	}
 	wg.Wait()
 
-	return mergeViews(seedView, views, expectedIPs)
+	topology, candidates = mergeViews(seedView, views, expectedIPs)
+	if len(views) > 0 {
+		views[0] = seedView
+	}
+	return topology, candidates, views
 }
 
 // mergeViews is the pure part of mergeNodeViews: it merges the views of the other nodes into the
@@ -602,7 +647,7 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 	// an entry to heal: a node restarted at the same address (an ephemeral pod whose container
 	// crashed) is a new node that has never heard of its previous ID, while the others keep it, with
 	// no address and with its slots. Read the entries to forget from every node.
-	topology, entries := hr.mergeNodeViews(ctx, clusterNodes, nodes, password, expectedIPs)
+	topology, entries, views := hr.mergeNodeViews(ctx, clusterNodes, nodes, password, expectedIPs)
 
 	// FORGET nodes whose IP does not correspond to a live pod.
 	forgot := false
@@ -711,12 +756,15 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 			clusterIPs[ip] = struct{}{}
 		}
 
+		unknown := podsUnknownToSomeNode(nodes, views, clusterIPs)
 		for _, node := range nodes {
 			ip := extractIP(node.Addr)
-			if _, inCluster := clusterIPs[ip]; inCluster {
+			_, inCluster := clusterIPs[ip]
+			if _, unknownToPeers := unknown[ip]; inCluster && !unknownToPeers {
 				continue
 			}
-			hr.logger.Info("Meeting missing node from all cluster members", "addr", node.Addr, "ip", ip)
+			hr.logger.Info("Meeting missing node from all cluster members",
+				"addr", node.Addr, "ip", ip, "inSeedView", inCluster)
 			// Issue CLUSTER MEET from all existing cluster nodes, not just the seed.
 			// After CLUSTER FORGET, each node maintains a 60-second blacklist for the
 			// forgotten node's ID. CLUSTER MEET is silently dropped if the revealed ID
