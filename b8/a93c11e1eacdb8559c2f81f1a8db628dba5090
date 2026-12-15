@@ -1,0 +1,59 @@
+AGENTS.md
+  s_00d6d1a4b466b8::t_3d37bc5eac9f67 308-309,313
+  s_00d6d1a4b466b8::t_1181fe2ad8678a 310-312
+internal/redis/slot_ranges.go
+  s_00d6d1a4b466b8::t_b70db2f1349fde 80-94
+internal/upgrade/planner_test.go
+  s_00d6d1a4b466b8::t_b42177493b7a5a 682-718
+  s_00d6d1a4b466b8::t_fd511a0941d89e 719-750
+test/integration/ephemeral_restart_test.go
+  s_00d6d1a4b466b8::t_563a8d18f93276 92-93
+  s_00d6d1a4b466b8::t_253693c0b693e0 234-245
+  s_00d6d1a4b466b8::t_b77dfe6b999203 140
+internal/upgrade/planner.go
+  s_00d6d1a4b466b8::t_21c360f2749ef9 425-431
+  s_00d6d1a4b466b8::t_ee8fa2d8cf42ab 435-441
+  s_00d6d1a4b466b8::t_2e6ecfebd85471 400-410
+internal/reconciler/health_reconciler.go
+  s_00d6d1a4b466b8::t_82faf131e885b1 723-727,733
+  s_00d6d1a4b466b8::t_3b28975ca99c69 838-841
+  s_00d6d1a4b466b8::t_e13b985ed6d98d 937-938,940-941
+  s_00d6d1a4b466b8::t_777ddcd8b56a19 53-58
+  s_00d6d1a4b466b8::t_e50388ee964c12 903-904,906-916,918-919,921-925,927-929
+  s_00d6d1a4b466b8::t_584624709be68b 960-961
+  s_00d6d1a4b466b8::t_92499bf2aaedba 976-990,999-1000,1002,1010,1013,1015-1020,1022-1059
+  s_00d6d1a4b466b8::t_1ddc0214efe16c 991-998,1001,1003-1009,1011-1012,1014,1060-1076
+  s_00d6d1a4b466b8::t_51ce0b8423b41d 15
+  s_00d6d1a4b466b8::t_5dd7d630149c3f 864-885
+  s_00d6d1a4b466b8::t_779c5b00168ea3 732
+  s_00d6d1a4b466b8::t_7a2d1b8255142f 1021
+  s_00d6d1a4b466b8::t_e631c95232fcc8 894-898,900-901,905
+  s_00d6d1a4b466b8::t_c74b5eab6fddef 939
+  s_00d6d1a4b466b8::t_df058cb23f704b 825
+  s_00d6d1a4b466b8::t_75da45e981980b 962
+  s_00d6d1a4b466b8::t_4c3f67683a86a9 843-844
+  s_00d6d1a4b466b8::t_03b5bff6154b64 886-893,899,902,917,920,926,930-936,942-959,963-975,1077-1087
+internal/reconciler/orphan_slots_test.go
+  s_00d6d1a4b466b8::t_f2ef47e0b5a5ff 19-20,24
+  s_00d6d1a4b466b8::t_57bed951a55f39 61-63
+  s_00d6d1a4b466b8::t_8636ff0ff36bf4 1-18,23,25,27,46-60,64-69
+  s_00d6d1a4b466b8::t_54a7355ee0626b 21-22,26,28-45
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_d6f4cc107afbfa 33
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "b8a93c11e1eacdb8559c2f81f1a8db628dba5090",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
