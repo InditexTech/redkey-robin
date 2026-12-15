@@ -89,6 +89,8 @@ var _ = Describe("Membership healing of an ephemeral primary restarted at the sa
 	type cluster struct {
 		restarted, b, c, replica *redisServer
 		oldID                    string
+		// oldSlots are the slots the old ID owned when the other nodes flagged it noaddr.
+		oldSlots string
 	}
 
 	// build forms three primaries (and a replica of the first unless noReplica), writes keys, and
@@ -135,6 +137,7 @@ var _ = Describe("Membership healing of an ephemeral primary restarted at the sa
 			g.Expect(ok).To(BeTrue(), "the old ID disappeared from the view of b")
 			g.Expect(ghost.Flags).To(ContainSubstring("noaddr"))
 			g.Expect(redis.OwnsSlots(ghost.Slots)).To(BeTrue(), "the old ID no longer owns slots")
+			cl.oldSlots = ghost.Slots
 		})
 		if withReplica {
 			Expect(cl.replica.state(ctx).IsReplica).To(BeTrue(), "Redis must not have promoted the replica by itself")
@@ -227,6 +230,18 @@ var _ = Describe("Membership healing of an ephemeral primary restarted at the sa
 				info, err := cl.b.client().GetClusterInfo(ctx)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(info.Raw()["cluster_slots_assigned"]).To(Equal("16384"), "the slots of the lost primary are not covered")
+			})
+
+			// The slots go to the empty node that took the place of the lost primary, as they were: the same
+			// range, not a slot at a time over every primary as redis-cli --cluster fix would leave them.
+			eventuallyRedis(func(g Gomega) {
+				node, ok := knows(viewOf(ctx, cl.b), cl.restarted.id(ctx))
+				g.Expect(ok).To(BeTrue(), "b does not know the restarted node")
+				want, err := redis.ParseSlotRanges(cl.oldSlots)
+				g.Expect(err).NotTo(HaveOccurred())
+				got, err := redis.ParseSlotRanges(node.Slots)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(got).To(Equal(want), "the restarted node owns %q, the lost primary owned %q", node.Slots, cl.oldSlots)
 			})
 		})
 	}
