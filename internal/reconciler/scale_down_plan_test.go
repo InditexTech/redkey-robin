@@ -99,6 +99,30 @@ func TestPlanScaleDown(t *testing.T) {
 			primaries: 2, total: 2,
 			wantErr: true,
 		},
+		{
+			// Without replicas, a pod of a surviving ordinal that owns no slots (for example one that came
+			// back empty after its pod was lost) is the only way to reach the target: the slots of the
+			// removed ordinals move onto it (Robin#116).
+			name:      "a surviving primary without slots is kept when too few survivors own slots",
+			nodes:     scaleDownLayout("0:M", "1:M", "2:E", "3:M", "4:M", "5:M", "6:M", "7:M", "8:M", "9:M"),
+			primaries: 3, total: 3,
+			keep:  []string{"c-0", "c-1", "c-2"},
+			drain: []string{"c-3", "c-4", "c-5", "c-6", "c-7", "c-8", "c-9"},
+		},
+		{
+			name:      "several surviving primaries without slots are kept, lowest ordinals first",
+			nodes:     scaleDownLayout("0:E", "1:M", "2:E", "3:M", "4:M"),
+			primaries: 3, total: 3,
+			keep:  []string{"c-0", "c-1", "c-2"},
+			drain: []string{"c-3", "c-4"},
+		},
+		{
+			name:      "a shard that a surviving replica can keep is preferred to a primary without slots",
+			nodes:     scaleDownLayout("0:M", "1:E", "2:R3", "3:M", "4:R0"),
+			primaries: 2, total: 3,
+			keep: []string{"c-0"}, failover: []string{"c-2"},
+			replicas: []string{"c-1"}, remove: []string{"c-3", "c-4"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
