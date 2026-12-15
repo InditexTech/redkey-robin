@@ -423,7 +423,8 @@ func (cr *ClusterReconciler) attachScaleUpReplicas(
 type scaleDownPlan struct {
 	currentPrimaries []*redis.Node
 	currentReplicas  []*redis.Node
-	// keepPrimaries are the surviving primaries of the kept shards.
+	// keepPrimaries are the surviving primaries of the kept shards, and the surviving primaries without
+	// slots that complete the set when too few shards can be kept; the latter receive slots in the drain.
 	keepPrimaries []*redis.Node
 	// drainPrimaries are the primaries of the shards that are dropped; their slots move to the
 	// kept primaries. A surviving one becomes a replica afterwards.
@@ -439,10 +440,17 @@ type scaleDownPlan struct {
 	err error
 }
 
+// countWithoutSlots returns how many of the nodes own no slots.
+func countWithoutSlots(nodes []*redis.Node) int {
+	return len(slices.DeleteFunc(slices.Clone(nodes), func(n *redis.Node) bool { return redis.OwnsSlots(n.Slots) }))
+}
+
 // planScaleDown classifies nodes by their current role and decides which shards survive. Decisions
 // are topology-aware, not ordinal-based, to handle clusters where failovers have shuffled roles, but
 // they respect which ordinals survive the shrink. Shards are kept in this order: those whose primary
-// survives, then those with a surviving replica (which is promoted first), lowest ordinals first.
+// survives, then those with a surviving replica (which is promoted first), lowest ordinals first, and,
+// only when that leaves too few, the surviving primaries without slots, which receive the slots of
+// the dropped shards.
 func planScaleDown(nodes []*redis.Node, targetPrimaries, targetTotal int, ordinalOf func(string) int) scaleDownPlan {
 	var p scaleDownPlan
 	survives := func(n *redis.Node) bool { return ordinalOf(n.Name) < targetTotal }
@@ -491,8 +499,12 @@ func planScaleDown(nodes []*redis.Node, targetPrimaries, targetTotal int, ordina
 	})
 
 	keep := map[*redis.Node]bool{}
-	for i, sh := range shards {
-		if i >= targetPrimaries {
+	kept := 0
+	// unservable is the first shard that has no pod on a surviving ordinal. Its slots can only be kept
+	// by moving them onto another primary, so it is dropped (drained) like the shards past the target.
+	var unservable *shard
+	for _, sh := range shards {
+		if kept >= targetPrimaries {
 			p.drainPrimaries = append(p.drainPrimaries, sh.owner)
 			continue
 		}
@@ -500,11 +512,41 @@ func planScaleDown(nodes []*redis.Node, targetPrimaries, targetTotal int, ordina
 		case 0:
 			p.keepPrimaries = append(p.keepPrimaries, sh.owner)
 			keep[sh.owner] = true
+			kept++
 		case 1:
 			idx := slices.IndexFunc(sh.replicas, survives)
 			p.failovers = append(p.failovers, sh.replicas[idx])
+			kept++
 		default:
-			p.err = fmt.Errorf("no pod of the shard served by %s survives the scale-down to %d pods", sh.owner.Name, targetTotal)
+			p.drainPrimaries = append(p.drainPrimaries, sh.owner)
+			if unservable == nil {
+				unservable = sh
+			}
+		}
+	}
+	// Too few shards can be kept: the surviving primaries without slots complete the set, and the slots
+	// of the dropped shards move onto them (the rebalance of the drain includes empty primaries). A
+	// cluster without replicas gets here when a pod of a surviving ordinal came back empty. Only when
+	// there are not enough of them either would the scale-down lose data.
+	if unservable != nil && kept < targetPrimaries {
+		var empty []*redis.Node
+		for _, n := range p.currentPrimaries {
+			if !redis.OwnsSlots(n.Slots) && survives(n) {
+				empty = append(empty, n)
+			}
+		}
+		slices.SortStableFunc(empty, func(a, b *redis.Node) int { return ordinalOf(a.Name) - ordinalOf(b.Name) })
+		for _, n := range empty {
+			if kept >= targetPrimaries {
+				break
+			}
+			p.keepPrimaries = append(p.keepPrimaries, n)
+			keep[n] = true
+			kept++
+		}
+		if kept < targetPrimaries {
+			p.err = fmt.Errorf("no pod of the shard served by %s survives the scale-down to %d pods, "+
+				"and there is no surviving primary without slots to take its slots", unservable.owner.Name, targetTotal)
 		}
 	}
 	for _, n := range nodes {
@@ -667,6 +709,7 @@ func (cr *ClusterReconciler) handleScalingDown(ctx context.Context, config *redi
 		"currentPrimaries", len(plan.currentPrimaries),
 		"currentReplicas", len(plan.currentReplicas),
 		"keepPrimaries", len(plan.keepPrimaries),
+		"keepPrimariesWithoutSlots", countWithoutSlots(plan.keepPrimaries),
 		"keepReplicas", len(plan.keepReplicas),
 		"drainPrimaries", len(plan.drainPrimaries),
 		"removeReplicas", len(plan.removeReplicas))

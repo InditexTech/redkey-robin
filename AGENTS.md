@@ -279,7 +279,7 @@ Whether a pod runs the new template is decided by comparing its `controller-revi
 
 ### Scale-down respects the surviving ordinals
 
-The StatefulSet shrink deletes the highest ordinals. `planScaleDown` keeps shards whose primary survives (`ordinal < targetTotal`) first, then shards with a surviving replica, which is promoted with a coordinated failover (`FailingOver`) before any drain. Every primary that is not kept gets weight 0 in the drain rebalance. Only pods the shrink deletes are forgotten and shut down; every other survivor becomes a replica.
+The StatefulSet shrink deletes the highest ordinals. `planScaleDown` keeps shards whose primary survives (`ordinal < targetTotal`) first, then shards with a surviving replica, which is promoted with a coordinated failover (`FailingOver`) before any drain. Every primary that is not kept gets weight 0 in the drain rebalance. Only pods the shrink deletes are forgotten and shut down; every other survivor becomes a replica. When fewer shards than the target can be kept that way (a no-replica cluster where a surviving ordinal came back empty and owns no slots), the plan keeps surviving primaries that own no slots, lowest ordinal first, and the drain moves the slots of the dropped primaries onto them (`--cluster-use-empty-masters`); it fails only when there is no empty survivor to take them (#116).
 
 ### Scale-up and replica attachment follow the same rule
 
