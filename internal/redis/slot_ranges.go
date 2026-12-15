@@ -77,6 +77,21 @@ func parseSlotToken(token string) (SlotRange, error) {
 	return SlotRange{Start: slot, End: slot}, nil
 }
 
+// OwnedSlotRanges returns the ranges a CLUSTER NODES slot field lists as owned: the importing and
+// migrating markers ("[slot->-id]", "[slot-<-id]") and anything that is not a slot are skipped.
+func OwnedSlotRanges(raw string) []SlotRange {
+	var ranges []SlotRange
+	for _, token := range strings.Fields(raw) {
+		if strings.HasPrefix(token, "[") {
+			continue
+		}
+		if rng, err := parseSlotToken(token); err == nil {
+			ranges = append(ranges, rng)
+		}
+	}
+	return ranges
+}
+
 // CountSlots returns the total number of slots represented by the ranges.
 func CountSlots(ranges []SlotRange) int {
 	total := 0

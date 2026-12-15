@@ -12,6 +12,7 @@ import (
 	"net"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +50,12 @@ type HealthReconciler struct {
 	// caller can surface health conditions/substatus without re-running the check. The reconcile
 	// loop drives a single HealthReconciler sequentially, so it needs no synchronization.
 	lastReport *health.Report
+
+	// ordinals remembers the ordinal of the pod each node ID was last seen on, so that the slots of a
+	// lost primary go to the pod that replaces it (see recoverOrphanSlots). It is lost when Robin
+	// restarts, and the slots then go to the lowest empty ordinal.
+	ordinalsMu sync.Mutex
+	ordinals   map[string]int
 }
 
 // NewHealthReconciler creates a new HealthReconciler.
@@ -713,10 +720,17 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 	// no address and with its slots. Read the entries to forget from every node.
 	topology, entries, views := hr.mergeNodeViews(ctx, clusterNodes, nodes, password, expectedIPs)
 	liveAt := liveNodeAddresses(views)
+	ordinalOfIP := make(map[string]int, len(nodes))
+	for _, n := range nodes {
+		ordinalOfIP[extractIP(n.Addr)] = podOrdinal(n.Name)
+	}
+	hr.rememberOrdinals(liveAt, ordinalOfIP)
 
 	// FORGET nodes whose IP does not correspond to a live pod.
 	forgot := false
 	forgotSlotOwner := false
+	// orphans are the slots of the stale slot owners that are forgotten, one entry per node.
+	var orphans []orphanSlots
 	for _, cn := range entries {
 		if ip, alive := liveAt[cn.ID]; alive && ip != cn.IP {
 			// The node of this entry answered a moment ago, under another address: a persistent pod
@@ -808,6 +822,7 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 		forgot = true
 		if ownsSlots {
 			forgotSlotOwner = true
+			orphans = append(orphans, orphanSlots{id: cn.ID, slots: cn.Slots})
 		}
 	}
 
@@ -820,9 +835,13 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 	// clusters, where the recreated pod lost its data). redis-cli refuses to rebalance or
 	// reshard a cluster with uncovered slots, so this repair is what lets the subsequent
 	// operation make progress. Forgetting slotless nodes orphans nothing, so no fix runs.
+	//
+	// The slots of each lost primary go to an empty primary, as they were, before redis-cli looks at them:
+	// its fix gives every slot that has no keys to a random primary, so the slots of one shard end up one
+	// by one over every node, the pods of a Rolling N+1 step among them (see recoverOrphanSlots).
 	if forgotSlotOwner {
-		if fixErr := hr.clusterFix(ctx, seedClient); fixErr != nil {
-			hr.logger.Warn("Failed to fix cluster after forgetting stale slot owner, continuing", "error", fixErr)
+		if err := hr.recoverSlotCoverage(ctx, seedClient, met, ordinalOfIP, expectedIPs, password, orphans); err != nil {
+			return forgot || met, err
 		}
 	}
 
@@ -840,6 +859,230 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 
 	hr.logger.Info("Membership healing complete", "forgot", forgot, "forgotSlotOwner", forgotSlotOwner, "met", met)
 	return changed, nil
+}
+
+// recoverSlotCoverage covers again the slots of the stale slot owners that were forgotten: onto empty primaries
+// (recoverOrphanSlots) and then with redis-cli --cluster fix, which also closes open slots and is what is left
+// to cover the slots that the first step could not. It returns an error only when ctx ends.
+func (hr *HealthReconciler) recoverSlotCoverage(
+	ctx context.Context, seed *redis.Client, met bool, ordinalOfIP map[string]int, expectedIPs map[string]struct{},
+	password string, orphans []orphanSlots,
+) error {
+	if met {
+		// The replacement pods were just met: let the cluster learn about them.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(hr.runtimeConfig.ClusterMeetWait()):
+		}
+	}
+	hr.recoverOrphanSlots(ctx, seed, ordinalOfIP, expectedIPs, password, orphans)
+	if fixErr := hr.clusterFix(ctx, seed); fixErr != nil {
+		hr.logger.Warn("Failed to fix cluster after forgetting stale slot owner, continuing", "error", fixErr)
+	}
+	return nil
+}
+
+// recoverOrphanSlots covers again the slots of the stale slot owners that were just forgotten, giving each
+// one's slots, as they were, to an empty primary. In an ephemeral cluster the replacement of a lost
+// primary is a new node with no slots and no keys, so the cluster goes back to its layout, without the
+// data of the lost shard. redis-cli --cluster fix gives every slot that has no keys to a random primary
+// instead: one shard ends up spread over every node in thousands of one-slot ranges, and in a Rolling
+// N+1 upgrade of a cluster without replicas the pods of the step in progress (the reserve and the pod
+// being recycled) own slots at the same time, which the upgrade waits for ever to see in only one of them.
+//
+// Each lost primary's slots go to the empty primary on the pod that last held its node (the pod that
+// replaces it, when Robin has seen the node on it), and otherwise to the empty primary of the lowest
+// ordinal that is left; when there are fewer empty primaries than lost ones the slots are shared out in
+// turn. It does nothing when there is no empty primary yet or an assignment fails; the slots are then left
+// to cluster fix, as they were. It returns once the seed sees every slot covered, or after a few seconds.
+func (hr *HealthReconciler) recoverOrphanSlots(
+	ctx context.Context, seed *redis.Client, ordinalOfIP map[string]int, expectedIPs map[string]struct{},
+	password string, orphans []orphanSlots,
+) {
+	// The replacement of a lost primary may still be completing its handshake with the seed: look for
+	// an empty primary for a few seconds before giving up.
+	var groups []slotGroup
+	var targets []redis.ClusterNode
+	deadline := time.Now().Add(hr.runtimeConfig.ClusterMeetWait())
+	for {
+		view, err := seed.GetClusterNodes(ctx)
+		if err != nil {
+			hr.logger.Warn("Cannot read the cluster to cover the slots of a lost primary, leaving them to cluster fix",
+				"error", err)
+			return
+		}
+		if groups = uncoveredSlotGroups(view, orphans); len(groups) == 0 {
+			return
+		}
+		if targets = emptyPrimaries(view, expectedIPs); len(targets) > 0 || !time.Now().Before(deadline) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	if len(targets) == 0 {
+		hr.logger.Info("No empty primary to cover the slots of a lost primary, leaving them to cluster fix",
+			"lostPrimaries", len(groups))
+		return
+	}
+	sort.SliceStable(targets, func(i, j int) bool {
+		return ordinalOfIP[targets[i].IP] < ordinalOfIP[targets[j].IP]
+	})
+
+	assigned := false
+	used := map[string]bool{}
+	for i, group := range groups {
+		target := pickTarget(targets, ordinalOfIP, used, i, hr.lastOrdinal(group.id))
+		used[target.ID] = true
+		slots := group.slots
+		client := hr.clientFactory(clientAddress(target), password)
+		err := client.ClusterAddSlots(ctx, slots...)
+		_ = client.Close()
+		if err != nil {
+			hr.logger.Warn("Failed to cover the slots of a lost primary on an empty primary, leaving them to cluster fix",
+				"target", target.IP, "slots", len(slots), "error", err)
+			continue
+		}
+		assigned = true
+		hr.logger.Info("Covered the slots of a lost primary again on an empty primary",
+			"target", target.IP, "slots", len(slots), "first", slots[0], "last", slots[len(slots)-1])
+	}
+	if !assigned {
+		return
+	}
+
+	// cluster fix reads the cluster from the seed, which has to see the slots covered before it runs or it
+	// would hand them out again.
+	covered := time.Now().Add(recoverOrphanSlotsWait)
+	for time.Now().Before(covered) {
+		if info, err := seed.GetClusterInfo(ctx); err == nil && info.Raw()["cluster_slots_assigned"] == "16384" {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+// recoverOrphanSlotsWait is how long recoverOrphanSlots waits for the seed to see every slot covered.
+const recoverOrphanSlotsWait = 5 * time.Second
+
+// orphanSlots is a stale slot owner that was forgotten: its node ID and the slot field of its entry.
+type orphanSlots struct {
+	id    string
+	slots string
+}
+
+// slotGroup is the slots of a lost primary that nobody owns now, in slot order.
+type slotGroup struct {
+	id    string
+	slots []int
+}
+
+// uncoveredSlotGroups returns, for each lost primary, the slots that no node of the view owns now, in slot
+// order, and the groups sorted by their first slot.
+func uncoveredSlotGroups(view []redis.ClusterNode, orphans []orphanSlots) []slotGroup {
+	covered := make([]bool, clusterTotalSlots)
+	for _, cn := range view {
+		for _, r := range redis.OwnedSlotRanges(cn.Slots) {
+			for s := r.Start; s <= r.End; s++ {
+				covered[s] = true
+			}
+		}
+	}
+	var groups []slotGroup
+	for _, o := range orphans {
+		var slots []int
+		for _, r := range redis.OwnedSlotRanges(o.slots) {
+			for s := r.Start; s <= r.End; s++ {
+				if !covered[s] {
+					slots = append(slots, s)
+				}
+			}
+		}
+		if len(slots) > 0 {
+			groups = append(groups, slotGroup{id: o.id, slots: slots})
+		}
+	}
+	sort.Slice(groups, func(i, j int) bool { return groups[i].slots[0] < groups[j].slots[0] })
+	return groups
+}
+
+// pickTarget chooses the empty primary that takes the slots of a lost primary: the one on the ordinal where
+// its node was last seen (lastOrdinal, -1 when unknown) if it is still free, otherwise the first free one
+// (targets are in ordinal order), and when every one has taken a group, the next in turn.
+func pickTarget(
+	targets []redis.ClusterNode, ordinalOfIP map[string]int, used map[string]bool, turn, lastOrdinal int,
+) redis.ClusterNode {
+	if lastOrdinal >= 0 {
+		for _, t := range targets {
+			if !used[t.ID] && ordinalOfIP[t.IP] == lastOrdinal {
+				return t
+			}
+		}
+	}
+	for _, t := range targets {
+		if !used[t.ID] {
+			return t
+		}
+	}
+	return targets[turn%len(targets)]
+}
+
+// rememberOrdinals records the ordinal of the pod of every live node, by node ID.
+func (hr *HealthReconciler) rememberOrdinals(liveAt map[string]string, ordinalOfIP map[string]int) {
+	hr.ordinalsMu.Lock()
+	defer hr.ordinalsMu.Unlock()
+	if hr.ordinals == nil {
+		hr.ordinals = map[string]int{}
+	}
+	for id, ip := range liveAt {
+		if o, ok := ordinalOfIP[ip]; ok && o != math.MaxInt {
+			hr.ordinals[id] = o
+		}
+	}
+}
+
+// lastOrdinal returns the ordinal of the pod where the node was last seen, or -1.
+func (hr *HealthReconciler) lastOrdinal(id string) int {
+	hr.ordinalsMu.Lock()
+	defer hr.ordinalsMu.Unlock()
+	if o, ok := hr.ordinals[id]; ok {
+		return o
+	}
+	return -1
+}
+
+// emptyPrimaries returns the nodes of the view that can take over the slots of a lost primary: live pods that
+// are connected primaries with no slots, no open slot and no failure flag.
+func emptyPrimaries(view []redis.ClusterNode, expectedIPs map[string]struct{}) []redis.ClusterNode {
+	var out []redis.ClusterNode
+	for _, cn := range view {
+		if _, live := expectedIPs[cn.IP]; !live || cn.IP == "" || !strings.Contains(cn.Flags, "master") ||
+			strings.Contains(cn.Flags, "fail") || strings.Contains(cn.Flags, "noaddr") ||
+			strings.Contains(cn.Flags, "handshake") || cn.State != "connected" || strings.TrimSpace(cn.Slots) != "" {
+			continue
+		}
+		out = append(out, cn)
+	}
+	return out
+}
+
+// podOrdinal returns the StatefulSet ordinal at the end of a pod name, or MaxInt when it has none, so that
+// pods without one sort last.
+func podOrdinal(name string) int {
+	if i := strings.LastIndex(name, "-"); i >= 0 {
+		if n, err := strconv.Atoi(name[i+1:]); err == nil {
+			return n
+		}
+	}
+	return math.MaxInt
 }
 
 // clusterFixTimeout bounds every redis-cli --cluster fix invocation (membership healing here, and

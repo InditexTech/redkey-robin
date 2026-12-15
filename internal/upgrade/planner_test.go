@@ -679,6 +679,75 @@ func TestPlanStillWaitsWhenNoPodOfTheStepFollowsAnOwner(t *testing.T) {
 	}
 }
 
+// Without replicas nothing can take over a shard that is lost: when the pod that took it over from the
+// source (the extra pod) is lost while the source is recycled, both pods of the step are empty and the
+// slots of the shard are covered again on another pod. The step has no shard any more, and waiting for
+// one blocks the upgrade for ever: it starts over from the live topology.
+func TestPlanStartsOverWhenTheShardOfTheStepIsLostWithoutReplicas(t *testing.T) {
+	for _, phase := range []Phase{PhaseTransfer, PhaseRecycle} {
+		t.Run(string(phase), func(t *testing.T) {
+			s := newSim(t, 3, 0, true, canonical(3, 0))
+			for _, o := range []int{2, 3} { // the source was recycled, the destination is the extra pod: both empty
+				s.pods[o].current, s.pods[o].shard, s.pods[o].data = true, -1, -1
+			}
+			s.rec = &Record{Version: RecordVersion, Config: simConfig, ConfigUID: simUID, Phase: phase, Step: 2,
+				Source: []int{2}, Destination: []int{3}}
+
+			d := Plan(Input{Snapshot: s.snapshot(), Record: s.rec, Config: simConfig, ConfigUID: simUID})
+			if d.Blocked != "" || d.Record == nil || d.Record.Phase != PhaseTransfer || d.Record.Final {
+				t.Fatalf("the upgrade must start over with a new step, got %s", describe(d))
+			}
+			if slices.Contains(d.Record.Source, 2) || slices.Contains(d.Record.Source, 3) {
+				t.Fatalf("the new step must not move the lost shard, got %+v", d.Record)
+			}
+		})
+	}
+}
+
+// With replicas a replica may still be promoted, so an empty step is waited for as before.
+func TestPlanDoesNotStartOverWhenTheShardOfTheStepIsLostWithReplicas(t *testing.T) {
+	s := newSim(t, 3, 1, true, [][]int{{0, 4}, {1, 5}, {7, 6}})
+	s.pods[2].current, s.pods[3].current = true, true
+	s.rec = &Record{Version: RecordVersion, Config: simConfig, ConfigUID: simUID, Phase: PhaseRecycle, Step: 2,
+		Source: []int{2}, Destination: []int{3}}
+	d := Plan(Input{Snapshot: s.snapshot(), Record: s.rec, Config: simConfig, ConfigUID: simUID})
+	if d.Record != nil || d.Blocked == "" {
+		t.Fatalf("with replicas the planner must stop, got %s", describe(d))
+	}
+}
+
+// Without replicas every owner is a shard on its own. When the slots of a lost primary are covered again on the
+// extra pod while the source of the step still owns its own, the two pods of the step own slots and nothing will
+// make one of them give them up: the step is dropped and a new one starts with a free pod as the destination.
+func TestPlanStartsOverWhenTwoPodsOfTheStepOwnSlotsWithoutReplicas(t *testing.T) {
+	s := newSim(t, 4, 0, true, canonical(4, 0))
+	s.pods[2].current, s.pods[2].shard, s.pods[2].data = true, -1, -1 // the lost primary, back empty
+	s.pods[4].shard, s.pods[4].data = 2, 2                            // its slots were covered on the extra pod
+	s.rec = &Record{Version: RecordVersion, Config: simConfig, ConfigUID: simUID, Phase: PhaseTransfer, Step: 3,
+		Source: []int{3}, Destination: []int{4}}
+
+	d := Plan(Input{Snapshot: s.snapshot(), Record: s.rec, Config: simConfig, ConfigUID: simUID})
+	if d.Blocked != "" || d.Record == nil || !slices.Equal(d.Record.Destination, []int{2}) {
+		t.Fatalf("the upgrade must start over with the free pod as the destination, got %s", describe(d))
+	}
+}
+
+// Without replicas a replica is never expected. Healing points the temporary replica of a lost shard at a live
+// primary to be able to forget the lost one, so the destination of the step follows another shard: it is
+// released and the step goes on.
+func TestPlanReleasesADestinationThatFollowsAnotherShardWithoutReplicas(t *testing.T) {
+	s := newSim(t, 3, 0, true, canonical(3, 0))
+	s.pods[3].master, s.pods[3].masterID, s.pods[3].data = false, s.pods[0].id, 0
+	s.rec = &Record{Version: RecordVersion, Config: simConfig, ConfigUID: simUID, Phase: PhaseTransfer, Step: 2,
+		Source: []int{2}, Destination: []int{3}}
+
+	d := Plan(Input{Snapshot: s.snapshot(), Record: s.rec, Config: simConfig, ConfigUID: simUID})
+	want := []Action{{Kind: ActionReset, Pod: 3, Owner: 0}}
+	if d.Blocked != "" || !reflect.DeepEqual(d.Actions, want) {
+		t.Fatalf("the destination that follows pod 0 must be reset, got %s", describe(d))
+	}
+}
+
 // A primary that was cut off when the step opened is left out of the record. When it comes back it replicates the
 // pod that received its slots, so that shard has one replica more than replicasPerPrimary. That pod is not free and
 // is not a source: the next step needs two free pods and finds one.

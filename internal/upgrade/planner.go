@@ -397,6 +397,17 @@ func (p planner) shardOwner(rec *Record, d Decision) (int, Decision, bool) {
 	}
 	switch len(owners) {
 	case 1:
+		if t.snap.ReplicasPerPrimary == 0 {
+			// Without replicas a replica is never expected. Membership healing points the temporary
+			// replica of a lost shard at a live primary to be able to forget the lost one, so the
+			// destination may follow another shard: it holds nothing that is needed, and it is released.
+			for _, x := range rec.Destination {
+				if o, member := t.groupOf[x]; member && o != x && o != owners[0] {
+					d.Actions = []Action{{Kind: ActionReset, Pod: x, Owner: o}}
+					return -1, d, false
+				}
+			}
+		}
 		return owners[0], d, true
 	case 0:
 		if next, ok := p.adoptOwner(rec); ok {
@@ -411,9 +422,23 @@ func (p planner) shardOwner(rec *Record, d Decision) (int, Decision, bool) {
 				return -1, d, false
 			}
 		}
+		if t.snap.ReplicasPerPrimary == 0 {
+			// Without replicas nothing can take a lost shard over. An ephemeral primary that was lost
+			// (the one the shard had just moved to, while the source was being recycled) took its data
+			// with it, and its slots are served by other pods now: the step has no shard to move, and
+			// waiting for one would block the upgrade for ever. Start over from the live topology.
+			return -1, p.startStep(nil, d), false
+		}
 		d.Blocked = fmt.Sprintf("no pod of the shard being upgraded (pods %v and %v) owns slots any more",
 			rec.Source, rec.Destination)
 	default:
+		if t.snap.ReplicasPerPrimary == 0 {
+			// Without replicas each owner is a shard on its own, and nothing will make one of the pods
+			// of the step give its slots up: the slots of a lost primary were covered again on the
+			// destination while the source owns its own. The step has no single shard to move, and
+			// waiting for it would block the upgrade for ever: start over from the live topology.
+			return -1, p.startStep(nil, d), false
+		}
 		d.Blocked = fmt.Sprintf("pods %v of the step in progress all own slots; expected a single shard", owners)
 	}
 	return -1, d, false
