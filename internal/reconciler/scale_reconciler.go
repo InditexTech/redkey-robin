@@ -782,12 +782,28 @@ func (cr *ClusterReconciler) completeShrunkScaleDown(
 	if len(nodes) == 0 {
 		return reconcileAfterWaitInterval, nil
 	}
-	ok, err := cr.verifyCluster(ctx, nodes[0])
-	if err != nil || !ok {
+	kept, ok := keptNodesAfterScaleDown(nodes, targetTotal)
+	if !ok {
+		// A kept pod is down (a fault, a restart): nodes holds only the pods that answered.
+		cr.logger.Info("A kept node is not reachable yet after scale down, will retry",
+			"reachable", len(nodes), "expected", targetTotal)
+		return reconcileAfterWaitInterval, nil
+	}
+	healthy, err := cr.verifyCluster(ctx, kept[0])
+	if err != nil || !healthy {
 		cr.logger.Info("Cluster not yet healthy after scale down, will retry")
 		return reconcileAfterWaitInterval, nil
 	}
-	return cr.finishScaling(ctx, config, nodes[:targetTotal], "scale down")
+	return cr.finishScaling(ctx, config, kept, "scale down")
+}
+
+// keptNodesAfterScaleDown returns the nodes that a scale-down keeps, the first targetTotal, and false when
+// fewer nodes than that answered: a kept pod is down, so the scale-down cannot be completed yet.
+func keptNodesAfterScaleDown(nodes []*redis.Node, targetTotal int) ([]*redis.Node, bool) {
+	if len(nodes) < targetTotal {
+		return nil, false
+	}
+	return nodes[:targetTotal], true
 }
 
 // drainScaleDownPrimaries moves every slot off the primaries being removed (weight 0) onto
