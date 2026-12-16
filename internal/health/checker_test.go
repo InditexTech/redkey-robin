@@ -24,6 +24,8 @@ type fakeClusterClient struct {
 	clusterInfoErr  error
 	clusterNodesErr error
 	clusterCheckErr error
+	// clusterCheckCalls counts the cluster checks that were run through this node.
+	clusterCheckCalls int
 }
 
 func (f *fakeClusterClient) GetClusterInfo(context.Context) (*redis.ClusterInfo, error) {
@@ -41,6 +43,7 @@ func (f *fakeClusterClient) GetClusterNodes(context.Context) ([]redis.ClusterNod
 }
 
 func (f *fakeClusterClient) ClusterCheck(context.Context) (*redis.ClusterCheckResult, error) {
+	f.clusterCheckCalls++
 	if f.clusterCheckErr != nil {
 		return nil, f.clusterCheckErr
 	}
@@ -193,6 +196,35 @@ func TestChecker_CheckFailsHealthyWhenClusterCheckFails(t *testing.T) {
 	}
 	if report.ClusterCheckCommandOutputCode != 1 {
 		t.Fatalf("expected cluster check exit code 1, got %d", report.ClusterCheckCommandOutputCode)
+	}
+}
+
+// A cluster check that fails from a node that answered fails from every node when the cause is a node of the
+// cluster that does not answer (redis-cli connects to all of them), so the others are not tried: each would cost
+// a probeTimeout for the same failure (redkey-robin#128).
+func TestChecker_CheckDoesNotRepeatAFailedClusterCheckOnEveryNode(t *testing.T) {
+	nodes := testNodes()
+	views := healthyClusterNodes()
+	clients := map[string]*fakeClusterClient{
+		nodes[0].Addr: {clusterInfo: healthyClusterInfo(), clusterNodes: views, clusterCheckErr: errors.New("redis-cli timed out")},
+		nodes[1].Addr: {clusterInfo: healthyClusterInfo(), clusterNodes: views, clusterCheck: &redis.ClusterCheckResult{CommandCodeOutput: 0}},
+		nodes[2].Addr: {clusterInfo: healthyClusterInfo(), clusterNodes: views, clusterCheck: &redis.ClusterCheckResult{CommandCodeOutput: 0}},
+	}
+	checker := NewChecker(nil, fakeFactory(clients), 2*time.Second)
+
+	report, err := checker.Check(context.Background(), nodes, "", 3, 0)
+
+	if err == nil {
+		t.Fatal("the failure of the cluster check must be reported")
+	}
+	if report.ClusterCheckOK || report.Healthy {
+		t.Errorf("a cluster check that did not run cannot be healthy: %+v", report)
+	}
+	if !report.MembershipOK || !report.SlotsCoveredOK {
+		t.Errorf("the structural checks of the node that answered must remain: %+v", report)
+	}
+	if got := clients[nodes[1].Addr].clusterCheckCalls + clients[nodes[2].Addr].clusterCheckCalls; got != 0 {
+		t.Errorf("the cluster check was repeated on %d other nodes after it failed on the first one", got)
 	}
 }
 

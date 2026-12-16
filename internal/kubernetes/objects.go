@@ -246,6 +246,21 @@ func DeleteStatefulSetRetainingPVCs(ctx context.Context, c client.Client, cluste
 // GetPodAddresses returns a map of pod name → IP:port for the cluster's StatefulSet pods.
 // This uses pod IPs directly, which works both in-cluster and out-of-cluster (e.g. kind dev).
 func GetPodAddresses(ctx context.Context, c client.Client, clusterName, namespace string) (map[string]string, error) {
+	return podAddresses(ctx, c, clusterName, namespace, false)
+}
+
+// GetServingPodAddresses is GetPodAddresses without the pods that are being deleted. The address of a terminating
+// pod is about to stop answering, and its replacement has another IP and is not listed until it has one, so a node
+// list built with it makes every step of the health check and of the membership healing wait for the timeouts of
+// a dead address (redkey-robin#128). Use it where the list stands for the nodes that can be talked to; GetPodAddresses
+// stays for what needs to see every pod.
+func GetServingPodAddresses(ctx context.Context, c client.Client, clusterName, namespace string) (map[string]string, error) {
+	return podAddresses(ctx, c, clusterName, namespace, true)
+}
+
+func podAddresses(
+	ctx context.Context, c client.Client, clusterName, namespace string, skipTerminating bool,
+) (map[string]string, error) {
 	podList := &corev1.PodList{}
 	if err := c.List(ctx, podList,
 		client.InNamespace(namespace),
@@ -257,7 +272,7 @@ func GetPodAddresses(ctx context.Context, c client.Client, clusterName, namespac
 	addrs := make(map[string]string, len(podList.Items))
 	for i := range podList.Items {
 		pod := &podList.Items[i]
-		if pod.Status.PodIP == "" {
+		if pod.Status.PodIP == "" || (skipTerminating && pod.DeletionTimestamp != nil) {
 			continue
 		}
 		addrs[pod.Name] = fmt.Sprintf("%s:%d", pod.Status.PodIP, RedisPort)

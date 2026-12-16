@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: 2026 INDUSTRIA DE DISEÑO TEXTIL, S.A. (INDITEX, S.A.)
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package reconciler
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/inditextech/redkey-robin/internal/config"
+	"github.com/inditextech/redkey-robin/internal/health"
+	"github.com/inditextech/redkey-robin/internal/redis"
+)
+
+// blackholeAddr is an address from the range reserved for documentation (TEST-NET-1), to which nothing answers: a
+// connection to it does not fail at once, it waits for the dial timeout, as one to the address of a pod that is
+// gone does. Where there is no route to it the dial fails at once, and the test only checks the healing.
+const blackholeAddr = "192.0.2.1:6379"
+
+func newMembershipHealer() *HealthReconciler {
+	return NewHealthReconciler(nil, func(addr, password string) *redis.Client {
+		return redis.NewClient(addr, password)
+	}, config.NewRuntimeConfig(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+// seedListingAFailingNode starts a seed whose view lists a failing node that answers with another ID: a ghost
+// that membership healing must forget.
+func seedListingAFailingNode(t *testing.T) *stubNode {
+	t.Helper()
+	victim := startStubNode(t, otherNodeID)
+	seed := startStubNode(t, seedNodeID)
+	victimPort := strconv.Itoa(victim.port())
+	seed.nodes = strings.Join([]string{
+		fmt.Sprintf("%s %s myself,master - 0 0 1 connected 0-16383", seedNodeID, seed.addr()+"@1"+strconv.Itoa(seed.port())),
+		fmt.Sprintf("%s %s@1%s slave,fail %s 0 1 1 disconnected", victimNodeID, victim.addr(), victimPort, seedNodeID),
+	}, "\n") + "\n"
+	return seed
+}
+
+// The first pod of the list is the one that was just lost, so its address does not answer: the healing must go
+// on from a node that does and not wait on the dead one for the dial timeouts of its client, which ended the
+// cycle with an error after ~25 s (redkey-robin#128).
+func TestHealMembershipDoesNotNeedTheFirstNodeToAnswer(t *testing.T) {
+	seed := seedListingAFailingNode(t)
+
+	start := time.Now()
+	_, err := newMembershipHealer().HealMembership(context.Background(),
+		[]health.Node{{Name: "dead", Addr: blackholeAddr}, {Name: "seed", Addr: seed.addr()}}, "", false, true)
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("a node that does not answer must not fail the healing: %v", err)
+	}
+	if got := seed.forgotten(); len(got) != 1 || got[0] != victimNodeID {
+		t.Fatalf("the ghost was not forgotten from the node that answers: %v", got)
+	}
+	// One timeout to find out that the node does not answer, one more for the forget that is also sent to it, and
+	// the wait for the gossip that follows a change.
+	if limit := 2*membershipPeerOpTimeout + config.NewRuntimeConfig().ClusterMeetWait() + 2*time.Second; elapsed > limit {
+		t.Errorf("the healing took %s with a dead node first, want at most %s", elapsed.Round(100*time.Millisecond), limit)
+	}
+}
+
+func TestHealMembershipFailsWhenNoNodeAnswers(t *testing.T) {
+	_, err := newMembershipHealer().HealMembership(context.Background(),
+		[]health.Node{{Name: "a", Addr: "127.0.0.1:1"}, {Name: "b", Addr: "127.0.0.1:2"}}, "", false, true)
+
+	if err == nil {
+		t.Fatal("healing a cluster in which no node answers must fail")
+	}
+	if !strings.Contains(err.Error(), "any of the 2 nodes") {
+		t.Errorf("the error must say that no node answered, got %v", err)
+	}
+}
+
+func TestMoveToFront(t *testing.T) {
+	got := moveToFront([]string{"a", "b", "c", "d"}, 2)
+	if want := []string{"c", "a", "b", "d"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if got := moveToFront([]string{"a", "b"}, 0); !slices.Equal(got, []string{"a", "b"}) {
+		t.Errorf("the first one stays first, got %v", got)
+	}
+	in := []string{"a", "b", "c"}
+	moveToFront(in, 1)
+	if !slices.Equal(in, []string{"a", "b", "c"}) {
+		t.Errorf("the input must not change, got %v", in)
+	}
+}

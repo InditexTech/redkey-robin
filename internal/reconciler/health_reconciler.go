@@ -6,6 +6,7 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -269,6 +270,9 @@ func (hr *HealthReconciler) remediateMembership(ctx context.Context, _ *health.R
 // many peers are unreachable, so the reconcile loop keeps making progress and re-evaluates against a
 // fresh topology on the next cycle.
 const membershipPeerOpTimeout = 3 * time.Second
+
+// errViewNotRead is the error of a node whose view was not read because its read panicked.
+var errViewNotRead = errors.New("the cluster view of the node was not read")
 
 // forgetFromAllPeers issues CLUSTER FORGET <targetID> to every peer concurrently, each bounded by
 // membershipPeerOpTimeout so an unreachable peer fails fast instead of stalling the reconcile loop.
@@ -583,22 +587,21 @@ func isNoaddrSlotOwner(cn redis.ClusterNode) bool {
 		redis.OwnsSlots(cn.Slots)
 }
 
-// mergeNodeViews completes the seed's view with what the other nodes know that the seed does not. It
-// returns the whole topology (every distinct node any of them lists, with the slots and the primary
-// the seed lacks for the nodes it does know), which is where the replicas of a primary are looked up,
-// and the entries to consider for forgetting: the seed's, plus those other nodes list for nodes that
-// no live pod serves (no address, or an IP that is not a live pod). What the others list for a live
-// pod, including that it is failing, is left out: only the seed's judgement of a live node counts for
-// forgetting it. Nodes that cannot be queried are skipped. It also returns the view of every node
-// (the seed's first, nil for a node that could not be queried), which is what tells whether a node is
-// known to all the others.
-func (hr *HealthReconciler) mergeNodeViews(
-	ctx context.Context, seedView []redis.ClusterNode, nodes []health.Node, password string,
-	expectedIPs map[string]struct{},
-) (topology, candidates []redis.ClusterNode, views [][]redis.ClusterNode) {
+// readNodeViews reads CLUSTER NODES from every node at once, each bounded by membershipPeerOpTimeout, and
+// returns the view of each node and the error of the ones that could not be queried (nil for the ones that
+// answered), both indexed like nodes. The views are what tells which entries to forget and whether a node is
+// known to all the others; a node that does not answer, such as a pod that was lost after the list of pods
+// was read, costs one timeout and does not hold up the rest.
+func (hr *HealthReconciler) readNodeViews(
+	ctx context.Context, nodes []health.Node, password string,
+) (views [][]redis.ClusterNode, errs []error) {
 	views = make([][]redis.ClusterNode, len(nodes))
+	errs = make([]error, len(nodes))
+	for i := range errs {
+		errs[i] = errViewNotRead // what stays if the read of a node panics
+	}
 	var wg sync.WaitGroup
-	for i := 1; i < len(nodes); i++ {
+	for i := range nodes {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -607,26 +610,32 @@ func (hr *HealthReconciler) mergeNodeViews(
 			defer cancel()
 			client := hr.clientFactory(nodes[i].Addr, password)
 			defer func() { _ = client.Close() }()
-			view, err := client.GetClusterNodes(queryCtx)
-			if err != nil {
+			views[i], errs[i] = client.GetClusterNodes(queryCtx)
+			if errs[i] != nil {
+				views[i] = nil
 				hr.logger.Debug("Cannot read the cluster view of a node for membership healing",
-					"node", nodes[i].Name, "error", err)
-				return
+					"node", nodes[i].Name, "error", errs[i])
 			}
-			views[i] = view
 		}(i)
 	}
 	wg.Wait()
-
-	topology, candidates = mergeViews(seedView, views, expectedIPs)
-	if len(views) > 0 {
-		views[0] = seedView
-	}
-	return topology, candidates, views
+	return views, errs
 }
 
-// mergeViews is the pure part of mergeNodeViews: it merges the views of the other nodes into the
-// seed's.
+// moveToFront returns a copy of s with the element at index i first and the others in their order.
+func moveToFront[T any](s []T, i int) []T {
+	out := make([]T, 0, len(s))
+	out = append(out, s[i])
+	out = append(out, s[:i]...)
+	return append(out, s[i+1:]...)
+}
+
+// mergeViews merges the views of the other nodes into the seed's. It returns the whole topology (every
+// distinct node any of them lists, with the slots and the primary the seed lacks for the nodes it does know),
+// which is where the replicas of a primary are looked up, and the entries to consider for forgetting: the
+// seed's, plus those other nodes list for nodes that no live pod serves (no address, or an IP that is not a
+// live pod). What the others list for a live pod, including that it is failing, is left out: only the seed's
+// judgement of a live node counts for forgetting it. views[0], the seed's, is not read here.
 func mergeViews(
 	seedView []redis.ClusterNode, views [][]redis.ClusterNode, expectedIPs map[string]struct{},
 ) (topology, candidates []redis.ClusterNode) {
@@ -704,21 +713,33 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 		expectedIPs[extractIP(node.Addr)] = struct{}{}
 	}
 
-	// Use the first reachable node as the command executor.
+	// Use the first node that answers as the command executor. The pods are listed once, at the start of the
+	// cycle, so one of them may have been lost since (it is the one that is not there to answer): reading the
+	// seed from nodes[0] blocked the cycle for the dial timeouts of a dead address (~25 s) and ended it with an
+	// error, with the rest of the cluster waiting. Every node is asked at once, each bounded by
+	// membershipPeerOpTimeout, so a dead address costs one timeout wherever it is, and the views that are
+	// needed anyway to look for the entries to forget are read in the same pass.
+	views, viewErrs := hr.readNodeViews(ctx, nodes, password)
+	first := slices.IndexFunc(viewErrs, func(err error) bool { return err == nil })
+	if first < 0 {
+		return false, fmt.Errorf("getting cluster nodes from any of the %d nodes, the first from %s: %w",
+			len(nodes), nodes[0].Addr, viewErrs[0])
+	}
+	if first > 0 {
+		hr.logger.Warn("A node does not answer, healing the membership from another one",
+			"unreachable", nodes[0].Name, "seed", nodes[first].Name)
+		nodes, views = moveToFront(nodes, first), moveToFront(views, first)
+	}
 	seedAddr := nodes[0].Addr
 	seedClient := hr.clientFactory(seedAddr, password)
 	defer func() { _ = seedClient.Close() }()
-
-	clusterNodes, err := seedClient.GetClusterNodes(ctx)
-	if err != nil {
-		return false, fmt.Errorf("getting cluster nodes from seed %s: %w", seedAddr, err)
-	}
+	clusterNodes := views[0]
 
 	// The seed's view is what the meet below works from, but it is not the only one that can hold
 	// an entry to heal: a node restarted at the same address (an ephemeral pod whose container
 	// crashed) is a new node that has never heard of its previous ID, while the others keep it, with
 	// no address and with its slots. Read the entries to forget from every node.
-	topology, entries, views := hr.mergeNodeViews(ctx, clusterNodes, nodes, password, expectedIPs)
+	topology, entries := mergeViews(clusterNodes, append([][]redis.ClusterNode{nil}, views[1:]...), expectedIPs)
 	liveAt := liveNodeAddresses(views)
 	ordinalOfIP := make(map[string]int, len(nodes))
 	for _, n := range nodes {

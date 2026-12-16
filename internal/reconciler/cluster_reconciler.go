@@ -735,7 +735,7 @@ func (cr *ClusterReconciler) updateSubstatus(ctx context.Context, config *redisv
 // buildHealthNodes builds the health.Node list for the cluster from the current pod addresses,
 // shared by the periodic health check and the post-operation condition refresh.
 func (cr *ClusterReconciler) buildHealthNodes(ctx context.Context, config *redisv1.RedkeyConfig) ([]health.Node, error) {
-	podAddrs, err := kubernetes.GetPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
+	podAddrs, err := kubernetes.GetServingPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
 	if err != nil {
 		return nil, err
 	}
@@ -882,7 +882,7 @@ func (cr *ClusterReconciler) getPassword(ctx context.Context, config *redisv1.Re
 // hand slots to a freshly met, not-yet-classified node destined to become a replica;
 // scale-up meets its own new nodes with explicit roles.
 func (cr *ClusterReconciler) healTopology(ctx context.Context, config *redisv1.RedkeyConfig, meetMissing bool) (bool, error) {
-	podAddrs, err := kubernetes.GetPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
+	podAddrs, err := kubernetes.GetServingPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
 	if err != nil {
 		return false, fmt.Errorf("getting pod addresses for topology healing: %w", err)
 	}
@@ -916,7 +916,7 @@ func (cr *ClusterReconciler) ensureReplicaTopology(ctx context.Context, config *
 		return true, nil
 	}
 
-	podAddrs, err := kubernetes.GetPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
+	podAddrs, err := kubernetes.GetServingPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
 	if err != nil {
 		return false, fmt.Errorf("getting pod addresses for replica topology check: %w", err)
 	}

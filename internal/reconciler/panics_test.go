@@ -162,8 +162,9 @@ func TestMeetFromAllPeersContainsAPanicInOnePeer(t *testing.T) {
 	}
 }
 
-// A node whose view cannot be read is left with no view, as when it does not answer, and the others are read.
-func TestMergeNodeViewsContainsAPanicInOnePeer(t *testing.T) {
+// A node whose view cannot be read is left with no view and an error, as when it does not answer, and the others
+// are read.
+func TestReadNodeViewsContainsAPanicInOnePeer(t *testing.T) {
 	healthy := startStubNode(t, otherNodeID)
 	healthy.nodes = fmt.Sprintf("%s %s@1%d myself,master - 0 0 1 connected 0-16383\n", otherNodeID, healthy.addr(), healthy.port())
 	hr := newHealthReconcilerWith(panickingPeers(brokenPeer), io.Discard)
@@ -171,15 +172,14 @@ func TestMergeNodeViewsContainsAPanicInOnePeer(t *testing.T) {
 	nodes := []health.Node{
 		{Name: "seed", Addr: "127.0.0.1:1"}, {Name: "broken", Addr: brokenPeer}, {Name: "healthy", Addr: healthy.addr()},
 	}
-	seedView := []redis.ClusterNode{entry(seedNodeID, "127.0.0.1:1@16379", "myself,master", "-", "")}
 
-	_, _, views := hr.mergeNodeViews(context.Background(), seedView, nodes, "", map[string]struct{}{})
+	views, errs := hr.readNodeViews(context.Background(), nodes, "")
 
-	if views[1] != nil {
-		t.Errorf("the view of the node that panicked is %v, want none", views[1])
+	if views[1] != nil || errs[1] == nil {
+		t.Errorf("the node that panicked has the view %v and the error %v, want no view and an error", views[1], errs[1])
 	}
-	if len(views[2]) == 0 {
-		t.Error("the view of the healthy node was not read")
+	if len(views[2]) == 0 || errs[2] != nil {
+		t.Errorf("the view of the healthy node was not read: %v, %v", views[2], errs[2])
 	}
 	if got := panics.Count(panics.MembershipViews) - before; got != 1 {
 		t.Errorf("the panics counter grew by %v, want 1", got)
