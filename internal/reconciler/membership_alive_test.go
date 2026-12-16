@@ -29,9 +29,10 @@ type stubNode struct {
 	id    string
 	nodes string
 
-	mu     sync.Mutex
-	forgot []string
-	seen   []string
+	mu       sync.Mutex
+	forgot   []string
+	seen     []string
+	commands [][]string
 }
 
 func startStubNode(t *testing.T, id string) *stubNode {
@@ -71,6 +72,20 @@ func (s *stubNode) received(command string) bool {
 	return slices.Contains(s.seen, command)
 }
 
+// commandsOf returns the arguments of every command that starts with the given words (for instance
+// "CLUSTER SETSLOT"), in the order the node got them.
+func (s *stubNode) commandsOf(prefix string) [][]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out [][]string
+	for _, args := range s.commands {
+		if strings.ToUpper(strings.Join(args[:min(2, len(args))], " ")) == prefix {
+			out = append(out, args)
+		}
+	}
+	return out
+}
+
 func (s *stubNode) serve(conn net.Conn) {
 	defer func() { _ = conn.Close() }()
 	r := bufio.NewReader(conn)
@@ -82,6 +97,7 @@ func (s *stubNode) serve(conn net.Conn) {
 		command := strings.ToUpper(strings.Join(args[:min(2, len(args))], " "))
 		s.mu.Lock()
 		s.seen = append(s.seen, command)
+		s.commands = append(s.commands, args)
 		s.mu.Unlock()
 		switch command {
 		case "CLUSTER MYID":

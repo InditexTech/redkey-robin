@@ -42,6 +42,47 @@ func TestParseSlotRanges_RejectsUnsupportedTokens(t *testing.T) {
 	}
 }
 
+// The line of a node that holds an open slot carries its markers; the slots it lists are still its own.
+func TestParseOwnedSlotRanges(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want []SlotRange
+	}{
+		{"marker only", "[1234->-abc]", []SlotRange{}},
+		{"importing marker only", "[100-<-abc]", []SlotRange{}},
+		{"stable ranges with a marker", "0-5460 [100->-abc]", []SlotRange{{Start: 0, End: 5460}}},
+		{"markers between ranges", "0-10 [5->-a] 20-30 [25-<-b] 40", []SlotRange{{0, 10}, {20, 30}, {40, 40}}},
+		{"no markers is ParseSlotRanges", "0-1,2-3 6", []SlotRange{{0, 1}, {2, 3}, {6, 6}}},
+		{"empty", "", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseOwnedSlotRanges(tc.raw)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("got %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// A marker does not hide what is not a slot.
+func TestParseOwnedSlotRanges_StillRejectsMalformedTokens(t *testing.T) {
+	for _, raw := range []string{"0-5460 [100->-abc] 20-x", "[100->-abc] 16384", "[1->-a] 10-5", "abc [1->-a]"} {
+		if _, err := ParseOwnedSlotRanges(raw); err == nil {
+			t.Errorf("ParseOwnedSlotRanges(%q) must fail: a marker does not hide a malformed token", raw)
+		}
+	}
+}
+
 func TestParseSlotRanges_AcceptsSlotBoundaries(t *testing.T) {
 	ranges, err := ParseSlotRanges("0 16383 0-16383")
 	if err != nil {

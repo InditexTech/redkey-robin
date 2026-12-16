@@ -342,7 +342,7 @@ func slotsCovered(nodes []redis.ClusterNode) bool {
 		if !isPrimary(node) {
 			continue
 		}
-		parsed, err := redis.ParseSlotRanges(node.Slots)
+		parsed, err := redis.ParseOwnedSlotRanges(node.Slots)
 		if err != nil {
 			return false
 		}
@@ -383,7 +383,7 @@ func balanced(nodes []redis.ClusterNode) bool {
 		if !isPrimary(node) {
 			continue
 		}
-		parsed, err := redis.ParseSlotRanges(node.Slots)
+		parsed, err := redis.ParseOwnedSlotRanges(node.Slots)
 		if err != nil {
 			return false
 		}

@@ -1146,7 +1146,7 @@ func (hr *HealthReconciler) remediateSlotCoverage(ctx context.Context, report *h
 			hr.logger.Warn("Skipping primary with empty IP in slot coverage remediation", "nodeID", cn.ID, "addr", cn.Addr)
 			continue
 		}
-		ranges, err := redis.ParseSlotRanges(cn.Slots)
+		ranges, err := redis.ParseOwnedSlotRanges(cn.Slots)
 		if err != nil {
 			continue
 		}
@@ -1278,7 +1278,7 @@ func (hr *HealthReconciler) resolveSlotDisagreement(ctx context.Context, nodes [
 			if !strings.Contains(cn.Flags, "master") {
 				continue
 			}
-			ranges, err := redis.ParseSlotRanges(cn.Slots)
+			ranges, err := redis.ParseOwnedSlotRanges(cn.Slots)
 			if err != nil {
 				continue
 			}
@@ -1908,7 +1908,7 @@ func (hr *HealthReconciler) resolveConfigDisagreement(ctx context.Context, nodes
 			if !strings.Contains(cn.Flags, "master") {
 				continue
 			}
-			ranges, err := redis.ParseSlotRanges(cn.Slots)
+			ranges, err := redis.ParseOwnedSlotRanges(cn.Slots)
 			if err != nil {
 				continue
 			}

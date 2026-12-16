@@ -19,6 +19,19 @@ type SlotRange struct {
 
 // ParseSlotRanges parses a Redis slot specification into structured ranges.
 func ParseSlotRanges(raw string) ([]SlotRange, error) {
+	return parseSlotRanges(raw, false)
+}
+
+// ParseOwnedSlotRanges parses the slot field of a CLUSTER NODES entry, which Redis appends the importing
+// and migrating markers ("[slot->-id]", "[slot-<-id]") to on the line of the node that holds an open slot.
+// A slot that is open still belongs to the node that owns it until it is handed over, so the markers are
+// skipped and the ranges that are listed are its ownership; anything else that does not parse is still an
+// error, a marker does not hide it.
+func ParseOwnedSlotRanges(raw string) ([]SlotRange, error) {
+	return parseSlotRanges(raw, true)
+}
+
+func parseSlotRanges(raw string, skipMarkers bool) ([]SlotRange, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil, nil
@@ -29,6 +42,9 @@ func ParseSlotRanges(raw string) ([]SlotRange, error) {
 	})
 	ranges := make([]SlotRange, 0, len(tokens))
 	for _, token := range tokens {
+		if skipMarkers && strings.HasPrefix(token, "[") {
+			continue
+		}
 		rng, err := parseSlotToken(token)
 		if err != nil {
 			return nil, err
