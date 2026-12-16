@@ -259,6 +259,31 @@ func TestHandleFastScaling_RecreatesObjectsWhenMissing(t *testing.T) {
 	}
 }
 
+// --- keptNodesAfterScaleDown ---
+
+// A kept pod that is down is not in nodes, which holds only the pods that answered: the scale-down cannot be
+// completed with fewer nodes than the target, and slicing them used to panic.
+func TestKeptNodesAfterScaleDown(t *testing.T) {
+	nodes := func(n int) []*redis.Node {
+		out := make([]*redis.Node, 0, n)
+		for i := range n {
+			out = append(out, redis.NewNode(fmt.Sprintf("node-%d", i), fmt.Sprintf("10.0.0.%d:6379", i), ""))
+		}
+		return out
+	}
+
+	if kept, ok := keptNodesAfterScaleDown(nodes(2), 3); ok || kept != nil {
+		t.Fatalf("with a kept node down the scale-down cannot complete, got %d nodes (ok=%v)", len(kept), ok)
+	}
+	if kept, ok := keptNodesAfterScaleDown(nodes(3), 3); !ok || len(kept) != 3 {
+		t.Fatalf("with every kept node reachable it completes with them, got %d nodes (ok=%v)", len(kept), ok)
+	}
+	all := nodes(4)
+	if kept, ok := keptNodesAfterScaleDown(all, 3); !ok || len(kept) != 3 || kept[2] != all[2] {
+		t.Fatalf("it keeps the first nodes, got %d nodes (ok=%v)", len(kept), ok)
+	}
+}
+
 // --- hasReplicaNodes ---
 
 func TestHasReplicaNodes(t *testing.T) {
