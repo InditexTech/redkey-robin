@@ -1,0 +1,42 @@
+internal/redis/fuzz_test.go
+  s_00d6d1a4b466b8::t_f1bc0e8df03b6f 32-57
+internal/reconciler/membership_alive_test.go
+  s_00d6d1a4b466b8::t_4fd60bc4c7c242 100
+  s_00d6d1a4b466b8::t_f7f10713bb4f92 32-35
+  s_00d6d1a4b466b8::t_96a364eae9bd50 75-88
+internal/reconciler/health_reconciler.go
+  s_00d6d1a4b466b8::t_bda6401765f5c8 1281
+  s_00d6d1a4b466b8::t_eaf706b7d57726 1911
+  s_00d6d1a4b466b8::t_72440df678f9e3 1149
+internal/reconciler/slot_markers_test.go
+  s_00d6d1a4b466b8::t_0262e85cf8cc05 1-97,99-101,103-114
+  s_00d6d1a4b466b8::t_656ccd2c54fd45 98,102
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_25488b3ba9645f 18
+internal/health/checker.go
+  s_00d6d1a4b466b8::t_6eb54e2a855380 386
+  s_00d6d1a4b466b8::t_ccc326f7e304a8 345
+internal/redis/slot_ranges_test.go
+  s_00d6d1a4b466b8::t_271cbdf1001247 45-85
+internal/redis/slot_ranges.go
+  s_00d6d1a4b466b8::t_532149faba0358 22-34,46-47
+  s_00d6d1a4b466b8::t_826c1c60b46445 45
+internal/health/checker_coverage_test.go
+  s_00d6d1a4b466b8::t_f35731756ac403 215-229
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "3d9ea705ce0e6455d77871dda5a528ea5a7dbcb0",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
