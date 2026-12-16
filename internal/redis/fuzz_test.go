@@ -29,6 +29,32 @@ func FuzzParseSlotRanges(f *testing.F) {
 	})
 }
 
+// Appending the markers of an open slot never changes what a node owns, nor hides a token that is not a slot.
+func FuzzParseOwnedSlotRanges(f *testing.F) {
+	for _, s := range []string{"0-5460", "0-1,2-3 6", "", "[1234->-node]", "0-100 [5->-a]", "100-5", "16384", "x [1->-a]"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, raw string) {
+		const markers = " [1->-abc] [2-<-def]"
+		want, wantErr := ParseOwnedSlotRanges(raw)
+		got, gotErr := ParseOwnedSlotRanges(raw + markers)
+		if (wantErr == nil) != (gotErr == nil) {
+			t.Fatalf("ParseOwnedSlotRanges(%q): error %v, with markers appended %v", raw, wantErr, gotErr)
+		}
+		if wantErr != nil {
+			return
+		}
+		if len(want) != len(got) {
+			t.Fatalf("ParseOwnedSlotRanges(%q) = %v, with markers appended %v", raw, want, got)
+		}
+		for i := range want {
+			if want[i] != got[i] {
+				t.Fatalf("ParseOwnedSlotRanges(%q) = %v, with markers appended %v", raw, want, got)
+			}
+		}
+	})
+}
+
 func FuzzCountSlotsFromRanges(f *testing.F) {
 	for _, s := range []string{"", "42", "0-5460 10923-16383", "[123->-abc] 0-100", "100-5", "abc", "0-9223372036854775807"} {
 		f.Add(s)

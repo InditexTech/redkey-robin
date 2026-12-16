@@ -212,6 +212,21 @@ func TestSlotsCovered_FullCoverage(t *testing.T) {
 	}
 }
 
+// The node that holds an open slot lists its markers on its own line; the slots it owns are still covered.
+func TestSlotsCoveredAndBalanced_WithOpenSlotMarkers(t *testing.T) {
+	nodes := []redis.ClusterNode{
+		{ID: "id-1", Flags: "myself,master", State: "connected", Slots: "0-5460 [100->-id-2]"},
+		{ID: "id-2", Flags: "master", State: "connected", Slots: "5461-10921"},
+		{ID: "id-3", Flags: "master", State: "connected", Slots: "10922-16383 [12000-<-id-1]"},
+	}
+	if !slotsCovered(nodes) {
+		t.Fatal("a marker must not make the slots of its node look uncovered")
+	}
+	if !balanced(nodes) {
+		t.Fatal("a marker must not make the slots of its node look unbalanced")
+	}
+}
+
 // --- balanced tests ---
 
 func TestBalanced_EmptyPrimaries(t *testing.T) {
