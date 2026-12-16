@@ -6,11 +6,16 @@ package integration_test
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+
+	"github.com/inditextech/redkey-robin/internal/reconciler"
+	"github.com/inditextech/redkey-robin/internal/redis"
 )
 
 var _ = Describe("Stale node state on reused volumes (integration, real Redis)", Label("redis"), func() {
@@ -169,5 +174,81 @@ var _ = Describe("Stale node state on reused volumes (integration, real Redis)",
 		st := replica.state(ctx)
 		Expect(st.Pristine()).To(BeTrue(),
 			"no keys should be reloaded nor slots claimed after restart: %+v\nlog:\n%s", st, replica.log())
+	}, NodeTimeout(specTimeout))
+
+	// node connects a Robin node to a running server, as initNodes does for a pod.
+	node := func(ctx context.Context, s *redisServer) *redis.Node {
+		GinkgoHelper()
+		n := redis.NewNode(s.name, s.addr(), "")
+		Expect(n.Init(ctx, 5, 200*time.Millisecond)).To(Succeed())
+		DeferCleanup(n.Close)
+		return n
+	}
+
+	// podZeroRecreated leaves node 0 as a pod that was recreated after a fault: a new empty node, with
+	// no data nor nodes.conf as in an ephemeral pod, that was given the slots of the lost primary and has
+	// not met the others yet.
+	podZeroRecreated := func(ctx context.Context, n0 *redisServer, others ...*redisServer) {
+		GinkgoHelper()
+		oldID := n0.id(ctx)
+		Expect(n0.cmd.Process.Kill()).To(Succeed())
+		_ = n0.cmd.Wait()
+		n0.cmd = nil
+		Expect(os.RemoveAll(filepath.Join(n0.dir, "appendonlydir"))).To(Succeed())
+		Expect(os.RemoveAll(filepath.Join(n0.dir, "nodes.conf"))).To(Succeed())
+		n0.start()
+		forgetRedisNode(ctx, oldID, others...)
+		slots := make([]int, redisClusterSlots/3)
+		for i := range slots {
+			slots[i] = i
+		}
+		Expect(n0.client().ClusterAddSlots(ctx, slots...)).To(Succeed())
+		st := n0.state(ctx)
+		Expect(st.OwnsSlots).To(BeTrue())
+		Expect(st.KnownNodes).To(Equal(1), "the recreated pod must not know the others yet")
+	}
+
+	// The scale-up reads the membership from the pods that were in the cluster. Pod 0 was lost while the
+	// rebalance ran and its replacement owns slots before the gossip tells it who the others are; its
+	// view alone would take every live primary, the new one with the slots it received included, for a
+	// stale node and reset it with all its data.
+	It("does not take the live primaries for stale nodes when pod 0 was recreated and owns slots", func(ctx SpecContext) {
+		n0, n1, n2, n3 := startRedisServer("node-0"), startRedisServer("node-1"), startRedisServer("node-2"),
+			startRedisServer("node-3")
+		formRedisCluster(ctx, n0, n1, n2)
+		writeRedisKeys(ctx, n0, testKeys)
+
+		// The new primary of the scale-up has already received the slots of node 2, and its keys.
+		meetRedis(ctx, n0, n3)
+		waitRedisConverged(ctx, n0, n1, n2, n3)
+		reshardAllRedis(ctx, n2, n3)
+		Expect(n3.state(ctx).DBSize).To(BeNumerically(">", 0))
+
+		podZeroRecreated(ctx, n0, n1, n2, n3)
+		nodes := []*redis.Node{node(ctx, n0), node(ctx, n1), node(ctx, n2), node(ctx, n3)}
+
+		stale, err := reconciler.FindStaleScaleUpNodes(ctx, nodes[:1], nodes[1:])
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stale).To(HaveLen(3), "the view of the recreated pod alone makes every other node look stale")
+
+		stale, err = reconciler.FindStaleScaleUpNodes(ctx, nodes[:3], nodes[3:])
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stale).To(BeEmpty(), "the primary that received slots is listed by the pods that were in the cluster")
+		Expect(n3.state(ctx).DBSize).To(BeNumerically(">", 0))
+	}, NodeTimeout(specTimeout))
+
+	// A new pod that remounted a retained volume is still found when pod 0 was recreated.
+	It("finds a stale new pod when pod 0 was recreated and owns slots", func(ctx SpecContext) {
+		primaries, extra := rollingUpgradeLeavesStaleExtra(ctx)
+		n0, n1, n2 := primaries[0], primaries[1], primaries[2]
+		extra.start()
+		podZeroRecreated(ctx, n0, n1, n2)
+
+		nodes := []*redis.Node{node(ctx, n0), node(ctx, n1), node(ctx, n2), node(ctx, extra)}
+		stale, err := reconciler.FindStaleScaleUpNodes(ctx, nodes[:3], nodes[3:])
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stale).To(HaveLen(1))
+		Expect(stale[0].Node.Name).To(Equal("extra"))
+		Expect(stale[0].State.Pristine()).To(BeFalse())
 	}, NodeTimeout(specTimeout))
 })

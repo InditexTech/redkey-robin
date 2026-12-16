@@ -59,3 +59,32 @@ func TestClusterMembershipContains(t *testing.T) {
 		t.Error("expected unknown node not to be contained")
 	}
 }
+
+// The membership is the union of the views of the nodes that were in the cluster: a pod recreated
+// empty knows only itself, and must not make the others look like strangers.
+func TestClusterMembershipAddUnitesViews(t *testing.T) {
+	m := clusterMembership{ids: map[string]struct{}{}, handshakeIPs: map[string]struct{}{}}
+	m.add([]redis.ClusterNode{{ID: "n0", Flags: "myself,master"}})
+	m.add([]redis.ClusterNode{
+		{ID: "n1", Flags: "myself,master"},
+		{ID: "n2", Flags: "master"},
+		{ID: "n3", Flags: "master"},
+		{ID: "tmp", Flags: "handshake", IP: "10.0.0.9"},
+		{ID: "gone", Flags: "slave,noaddr"},
+	})
+
+	for _, id := range []string{"n0", "n1", "n2", "n3"} {
+		if !m.contains(id, "10.0.0.1:6379") {
+			t.Errorf("%s is listed by one of the views and must be a member", id)
+		}
+	}
+	if !m.contains("other", "10.0.0.9:6379") {
+		t.Error("a node in handshake must be matched by its IP")
+	}
+	if m.contains("gone", "10.0.0.7:6379") {
+		t.Error("an entry without an address is not a member")
+	}
+	if m.contains("old", "10.0.0.5:6379") {
+		t.Error("a node that no view lists is not a member")
+	}
+}

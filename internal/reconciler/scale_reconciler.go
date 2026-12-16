@@ -71,8 +71,11 @@ type scaleUpPlan struct {
 
 // handleScalingUp grows the cluster: it adds the new primaries and replicas, rebalances
 // the slots onto the new (empty) primaries, and finally attaches the replicas.
-// See docs/operator-guide/scaling.md (Scale Up flow) for the detailed protocol.
-func (cr *ClusterReconciler) handleScalingUp(ctx context.Context, config *redisv1.RedkeyConfig) (reconcileSchedule, error) {
+// See docs/operator-guide/scaling.md (Scale Up flow) for the detailed protocol. previous is the
+// configuration the cluster was running before this scale-up, which says which pods were in it.
+func (cr *ClusterReconciler) handleScalingUp(
+	ctx context.Context, config, previous *redisv1.RedkeyConfig,
+) (reconcileSchedule, error) {
 	if fastScalingEligible(config) {
 		return cr.handleFastScaling(ctx, config)
 	}
@@ -98,8 +101,13 @@ func (cr *ClusterReconciler) handleScalingUp(ctx context.Context, config *redisv
 	}
 
 	// Reset new pods that remounted a PVC retained by an earlier scale-down (deletePVC=false) and
-	// came up with a stale identity, so they are classified and met as brand-new empty nodes.
-	if reset, err := cr.sanitizeScaleUpNodes(ctx, nodes); err != nil {
+	// came up with a stale identity, so they are classified and met as brand-new empty nodes. Only the
+	// pods added by this scale-up can be stale, and the pods that were in the cluster say who is a member.
+	existing := 0
+	if previous != nil {
+		existing = totalNodes(previous)
+	}
+	if reset, err := cr.sanitizeScaleUpNodes(ctx, nodes, existing); err != nil {
 		return reconcileAfterInterval, fmt.Errorf("sanitizing new nodes for scale up: %w", err)
 	} else if reset {
 		return reconcileImmediately, nil

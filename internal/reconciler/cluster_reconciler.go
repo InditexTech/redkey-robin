@@ -110,7 +110,7 @@ func (cr *ClusterReconciler) ReconcileCluster(ctx context.Context, targetConfig 
 		return cr.handleReady(ctx, targetConfig, previousConfig)
 	case redisv1.ClusterStatusScalingUp:
 		// Scaling up: add primaries/replicas and rebalance slots onto the new nodes.
-		return cr.handleScalingUp(ctx, targetConfig)
+		return cr.handleScalingUp(ctx, targetConfig, previousConfig)
 	case redisv1.ClusterStatusScalingDown:
 		// Scaling down: drain and remove the highest-ordinal nodes, then shrink the StatefulSet.
 		return cr.handleScalingDown(ctx, targetConfig)

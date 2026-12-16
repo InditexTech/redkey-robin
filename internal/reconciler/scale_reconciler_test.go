@@ -111,7 +111,7 @@ func TestHandleScalingUp_ScalesStatefulSetAndWaitsForPods(t *testing.T) {
 
 	cr := NewClusterReconciler(fakeClient, "test-cluster", "default", config.NewRuntimeConfig())
 
-	schedule, err := cr.handleScalingUp(context.Background(), cfg)
+	schedule, err := cr.handleScalingUp(context.Background(), cfg, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

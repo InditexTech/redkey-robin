@@ -45,7 +45,7 @@ func shouldResetStaleNode(state redis.NodeState, isMember, mustBeMaster bool) bo
 	return !state.Pristine()
 }
 
-// clusterMembership is the seed's view of who belongs to the cluster.
+// clusterMembership is who belongs to the cluster, according to the nodes that were in it.
 type clusterMembership struct {
 	// ids holds the IDs of established members (no handshake, with an address).
 	ids map[string]struct{}
@@ -65,16 +65,8 @@ func (m clusterMembership) contains(id, addr string) bool {
 	return ok
 }
 
-// getClusterMembership returns the cluster membership as seen by seed.
-func getClusterMembership(ctx context.Context, seed *redis.Client) (clusterMembership, error) {
-	nodes, err := seed.GetClusterNodes(ctx)
-	if err != nil {
-		return clusterMembership{}, err
-	}
-	m := clusterMembership{
-		ids:          make(map[string]struct{}, len(nodes)),
-		handshakeIPs: make(map[string]struct{}),
-	}
+// add records the entries of one CLUSTER NODES view as members of the cluster.
+func (m clusterMembership) add(nodes []redis.ClusterNode) {
 	for _, n := range nodes {
 		if strings.Contains(n.Flags, "handshake") {
 			if n.IP != "" {
@@ -87,7 +79,43 @@ func getClusterMembership(ctx context.Context, seed *redis.Client) (clusterMembe
 		}
 		m.ids[n.ID] = struct{}{}
 	}
-	return m, nil
+}
+
+// getClusterMembership returns the cluster membership as the union of the views of the given nodes, and
+// whether any of them reports slots assigned (a formed cluster). The nodes are the ones that were in the
+// cluster before the operation, so none of them can carry stale state; the union, and not the view of
+// one of them, is what counts because a pod that was recreated empty is a cluster of one node until the
+// gossip reaches it, even when it already owns slots, and its view must not stand for the cluster. Nodes
+// that cannot be read are skipped; it fails only when none can.
+func getClusterMembership(ctx context.Context, clients []*redis.Client) (members clusterMembership, formed bool, err error) {
+	members = clusterMembership{
+		ids:          make(map[string]struct{}),
+		handshakeIPs: make(map[string]struct{}),
+	}
+	var lastErr error
+	read := 0
+	for _, c := range clients {
+		info, err := c.GetClusterInfo(ctx)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		nodes, err := c.GetClusterNodes(ctx)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		read++
+		if assigned := info.Raw()["cluster_slots_assigned"]; assigned != "" && assigned != "0" {
+			formed = true
+		}
+		members.add(nodes)
+	}
+	if read == 0 {
+		return members, false, fmt.Errorf("reading the view of any of the %d nodes that were in the cluster: %w",
+			len(clients), lastErr)
+	}
+	return members, formed, nil
 }
 
 // sanitizeExtraNodes resets the extra (N+1) upgrade pods that came up carrying stale cluster state
@@ -109,13 +137,18 @@ func (cr *ClusterReconciler) sanitizeExtraNodes(ctx context.Context, config *red
 	if err != nil {
 		return false, fmt.Errorf("getting pod addresses: %w", err)
 	}
-	seedAddr, ok := podAddrs[fmt.Sprintf("%s-0", cr.clusterName)]
-	if !ok {
-		return false, fmt.Errorf("pod %s-0 not found or has no IP", cr.clusterName)
+	// The membership comes from the pods that were in the cluster before the upgrade, not from pod 0
+	// alone: pod 0 may have been recreated empty by a fault and not know the others yet.
+	var clients []*redis.Client
+	for i := range originalTotal {
+		if addr, ok := podAddrs[fmt.Sprintf("%s-%d", cr.clusterName, i)]; ok {
+			clients = append(clients, redis.NewClient(addr, password))
+		}
 	}
-	seed := redis.NewClient(seedAddr, password)
-	members, err := getClusterMembership(ctx, seed)
-	_ = seed.Close()
+	members, _, err := getClusterMembership(ctx, clients)
+	for _, c := range clients {
+		_ = c.Close()
+	}
 	if err != nil {
 		return false, fmt.Errorf("getting cluster members: %w", err)
 	}
@@ -210,40 +243,72 @@ func (cr *ClusterReconciler) resetExtraNodesForRetention(ctx context.Context, co
 	}
 }
 
-// sanitizeScaleUpNodes resets the nodes that are not members of the live cluster but come up
-// carrying stale cluster state (a scale-up re-creating ordinals whose PVCs were retained by an
-// earlier scale-down). It only acts when the seed nodes[0] sees a formed cluster (slots assigned), so
-// it never interferes with an initial formation or a restore from persisted state. Reset nodes get
-// their new ID refreshed in place. It returns reset=true when at least one node was reset.
-func (cr *ClusterReconciler) sanitizeScaleUpNodes(ctx context.Context, nodes []*redis.Node) (bool, error) {
-	if len(nodes) == 0 {
-		return false, nil
+// StaleNode is a node that is not a member of the cluster but carries cluster state of its own.
+type StaleNode struct {
+	Node  *redis.Node
+	State redis.NodeState
+}
+
+// FindStaleScaleUpNodes returns the candidates, the pods that a scale-up added, that carry stale cluster
+// state (a scale-up re-creating ordinals whose PVCs were retained by an earlier scale-down) and must be
+// reset to a pristine empty master before they are met. It resets nothing.
+//
+// The membership is read from existing, the pods that were in the cluster before the scale-up, which
+// cannot carry stale state, and it is the union of their views: a pod that was recreated empty is a
+// cluster of one node until the gossip reaches it, even when it already owns slots, so no single view
+// stands for the cluster. A candidate that any of them lists is a member, with or without data, and is
+// never returned: a new primary that already received slots is one. It returns nothing when none of
+// them reports slots assigned, so it never interferes with an initial formation or a restore from
+// persisted state.
+func FindStaleScaleUpNodes(ctx context.Context, existing, candidates []*redis.Node) ([]StaleNode, error) {
+	if len(existing) == 0 || len(candidates) == 0 {
+		return nil, nil
 	}
-	seed := nodes[0]
-	info, err := seed.Client().GetClusterInfo(ctx)
+	clients := make([]*redis.Client, 0, len(existing))
+	for _, n := range existing {
+		clients = append(clients, n.Client())
+	}
+	members, formed, err := getClusterMembership(ctx, clients)
 	if err != nil {
-		return false, fmt.Errorf("getting cluster info from seed node %s: %w", seed.Name, err)
+		return nil, fmt.Errorf("getting cluster members: %w", err)
 	}
-	if assigned := info.Raw()["cluster_slots_assigned"]; assigned == "" || assigned == "0" {
-		return false, nil
-	}
-	members, err := getClusterMembership(ctx, seed.Client())
-	if err != nil {
-		return false, fmt.Errorf("getting cluster members: %w", err)
+	if !formed {
+		return nil, nil
 	}
 
-	var staleIDs []string
-	for _, n := range nodes {
+	var stale []StaleNode
+	for _, n := range candidates {
 		if members.contains(n.ID, n.Addr) {
 			continue
 		}
 		state, err := n.Client().GetNodeState(ctx)
 		if err != nil {
-			return false, fmt.Errorf("getting state of node %s: %w", n.Name, err)
+			return nil, fmt.Errorf("getting state of node %s: %w", n.Name, err)
 		}
-		if !shouldResetStaleNode(state, false, false) {
-			continue
+		if shouldResetStaleNode(state, false, false) {
+			stale = append(stale, StaleNode{Node: n, State: state})
 		}
+	}
+	return stale, nil
+}
+
+// sanitizeScaleUpNodes resets the new pods of a scale-up that are not members of the live cluster but
+// come up carrying stale cluster state (see FindStaleScaleUpNodes). nodes are all the pods of the target
+// topology in ordinal order and existing is how many of them were in the cluster before the scale-up:
+// only the ones after them can be reset, and the membership is read from the ones before. Reset nodes get
+// their new ID refreshed in place. It returns reset=true when at least one node was reset.
+func (cr *ClusterReconciler) sanitizeScaleUpNodes(ctx context.Context, nodes []*redis.Node, existing int) (bool, error) {
+	if existing <= 0 || existing >= len(nodes) {
+		return false, nil
+	}
+	stale, err := FindStaleScaleUpNodes(ctx, nodes[:existing], nodes[existing:])
+	if err != nil {
+		return false, err
+	}
+
+	var staleIDs []string
+	for _, s := range stale {
+		n, state := s.Node, s.State
 		cr.logger.Warn("Scale up: new pod carries stale cluster state (retained PVC), resetting it to a pristine empty master",
 			"pod", n.Name, "staleID", state.ID, "replica", state.IsReplica,
 			"knownNodes", state.KnownNodes, "ownsSlots", state.OwnsSlots, "keys", state.DBSize)
