@@ -726,6 +726,43 @@ func TestGetPodAddresses_IgnoresOtherClusters(t *testing.T) {
 	}
 }
 
+func TestGetServingPodAddresses_SkipsTerminatingPods(t *testing.T) {
+	now := metav1.Now()
+	pod := func(name, ip string, terminating bool) *corev1.Pod {
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: "default",
+				Labels: map[string]string{ClusterLabel: "test-cluster", ComponentLabel: ComponentRedis},
+			},
+			Status: corev1.PodStatus{PodIP: ip},
+		}
+		if terminating {
+			p.DeletionTimestamp = &now
+			p.Finalizers = []string{"test/keep"} // the fake client does not keep a deleted object without one
+		}
+		return p
+	}
+	fakeClient := fake.NewClientBuilder().WithScheme(testScheme).WithRuntimeObjects(
+		pod("test-cluster-0", "10.0.0.1", true), pod("test-cluster-1", "10.0.0.2", false), pod("test-cluster-2", "", false),
+	).Build()
+
+	serving, err := GetServingPodAddresses(context.Background(), fakeClient, "test-cluster", "default")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(serving) != 1 || serving["test-cluster-1"] != "10.0.0.2:6379" {
+		t.Fatalf("only the pod that is not being deleted and has an IP is serving, got %v", serving)
+	}
+
+	all, err := GetPodAddresses(context.Background(), fakeClient, "test-cluster", "default")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if all["test-cluster-0"] != "10.0.0.1:6379" {
+		t.Fatalf("GetPodAddresses must still list a terminating pod, got %v", all)
+	}
+}
+
 func TestBuildPDB(t *testing.T) {
 	cfg := testConfig()
 	cfg.Spec.Pdb.PdbSizeUnavailable = intstr.FromInt(1)

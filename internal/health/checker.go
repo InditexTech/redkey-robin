@@ -208,9 +208,17 @@ func (c *Checker) selectSeed(ctx context.Context, nodes []Node, password string)
 	for _, node := range nodes {
 		probe, err := c.probeNode(ctx, node.Addr, password)
 		if err != nil {
-			if probe != nil && structuralSeed == nil {
-				structuralSeed = probe
-				structuralSeed.partialErr = err
+			if probe != nil {
+				// The node answered CLUSTER INFO and CLUSTER NODES and what failed is redis-cli --cluster check,
+				// which opens a connection to every node that the cluster lists: it fails or times out the same way
+				// from any of them when one of those does not answer, as a pod that was just lost does not. Trying
+				// the others would cost one probeTimeout each (30 s with six nodes, redkey-robin#128) for the same
+				// failure, so the structural view of this node is the seed.
+				if structuralSeed == nil {
+					structuralSeed = probe
+					structuralSeed.partialErr = err
+				}
+				break
 			}
 			lastErr = err
 			continue
