@@ -59,6 +59,22 @@ func bestClusterView(views []clusterView) (clusterView, bool) {
 	return views[best], true
 }
 
+// bestViewIndex returns the position of the view that knows the most live members, the lowest position
+// winning a tie, or -1 when no view could be read (a nil view). It is bestClusterView over plain views, for
+// the callers that hold them next to the list of nodes they were read from.
+func bestViewIndex(views [][]redis.ClusterNode) int {
+	best, bestLive := -1, -1
+	for i, v := range views {
+		if v == nil {
+			continue
+		}
+		if live := (clusterView{members: v}).liveMembers(); live > bestLive {
+			best, bestLive = i, live
+		}
+	}
+	return best
+}
+
 // referenceView reads the CLUSTER NODES of every node and returns the most complete one, so cluster
 // membership and the node to issue cluster-wide commands from come from the live topology instead
 // of from the first node (ordinal 0), which may be an empty pod that has not rejoined. Nodes that

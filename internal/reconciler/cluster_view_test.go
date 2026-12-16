@@ -72,3 +72,27 @@ func TestBestClusterViewWithoutViews(t *testing.T) {
 		t.Fatal("expected no view")
 	}
 }
+
+func TestBestViewIndex(t *testing.T) {
+	full := []redis.ClusterNode{member("a", "master"), member("b", "master"), member("c", "master")}
+	alone := []redis.ClusterNode{member("new0", "myself,master")}
+
+	cases := []struct {
+		name  string
+		views [][]redis.ClusterNode
+		want  int
+	}{
+		{"all agree: the first wins the tie", [][]redis.ClusterNode{full, full, full}, 0},
+		{"ordinal 0 recreated empty: another view stands for the cluster", [][]redis.ClusterNode{alone, full, full}, 1},
+		{"a view that could not be read is skipped", [][]redis.ClusterNode{nil, alone, full}, 2},
+		{"no view", [][]redis.ClusterNode{nil, nil}, -1},
+		{"no nodes", nil, -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := bestViewIndex(tc.views); got != tc.want {
+				t.Fatalf("bestViewIndex = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}

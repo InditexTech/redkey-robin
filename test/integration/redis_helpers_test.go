@@ -309,3 +309,17 @@ func expectRedisKeysReadable(ctx context.Context, seed *redisServer, n int) {
 		}
 	})
 }
+
+// countRedisKeysReadable returns how many of the keys written by writeRedisKeys are served.
+func countRedisKeysReadable(ctx context.Context, seed *redisServer, n int) int {
+	GinkgoHelper()
+	cc := goredis.NewClusterClient(&goredis.ClusterOptions{Addrs: []string{seed.addr()}})
+	defer func() { _ = cc.Close() }()
+	readable := 0
+	for i := range n {
+		if cc.Get(ctx, fmt.Sprintf("key-%d", i)).Err() == nil {
+			readable++
+		}
+	}
+	return readable
+}
