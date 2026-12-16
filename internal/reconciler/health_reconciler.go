@@ -840,7 +840,19 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 	// its fix gives every slot that has no keys to a random primary, so the slots of one shard end up one
 	// by one over every node, the pods of a Rolling N+1 step among them (see recoverOrphanSlots).
 	if forgotSlotOwner {
-		if err := hr.recoverSlotCoverage(ctx, seedClient, met, ordinalOfIP, expectedIPs, password, orphans); err != nil {
+		// redis-cli --cluster fix gives every slot that nobody owns in the view it reads to a primary of that
+		// view, so it must not read it from a pod recreated empty, which is a cluster of one node until the
+		// gossip reaches it: it would take every slot that its view lacks for itself, and win them from the live
+		// primaries with the higher configEpoch once met, along with their keys. The slots are covered from the
+		// most complete view, which is the seed's unless the seed is such a pod.
+		slotSeed := seedClient
+		if best := bestViewIndex(views); best > 0 {
+			hr.logger.Info("Covering the slots of a lost primary from a more complete view than the seed's",
+				"seed", nodes[0].Name, "view", nodes[best].Name)
+			slotSeed = hr.clientFactory(nodes[best].Addr, password)
+			defer func() { _ = slotSeed.Close() }()
+		}
+		if err := hr.recoverSlotCoverage(ctx, slotSeed, met, ordinalOfIP, expectedIPs, password, orphans); err != nil {
 			return forgot || met, err
 		}
 	}

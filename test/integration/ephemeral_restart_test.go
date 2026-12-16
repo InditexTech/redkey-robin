@@ -93,12 +93,12 @@ var _ = Describe("Membership healing of an ephemeral primary restarted at the sa
 		oldSlots string
 	}
 
-	// build forms three primaries (and a replica of the first unless noReplica), writes keys, and
-	// restarts the first one with a new identity. It returns once the other nodes flag the old ID as
-	// noaddr while it still owns its slots. An unsyncedReplica never completes its first full
-	// synchronization, which the primary delays for good: it is what a replica that had just been
-	// attached holds when the primary restarts.
-	build := func(ctx context.Context, replica replicaMode) cluster {
+	// buildWith forms three primaries (and a replica of the first unless noReplica), writes keys, and
+	// restarts the first one with a new identity, met by the others when meet is set. It returns once the
+	// other nodes flag the old ID as noaddr while it still owns its slots. An unsyncedReplica never
+	// completes its first full synchronization, which the primary delays for good: it is what a replica
+	// that had just been attached holds when the primary restarts.
+	buildWith := func(ctx context.Context, replica replicaMode, meet bool) cluster {
 		GinkgoHelper()
 		requireRedisBinaries()
 		withReplica := replica != noReplica
@@ -130,7 +130,9 @@ var _ = Describe("Membership healing of an ephemeral primary restarted at the sa
 		cl.oldID = cl.restarted.id(ctx)
 		crashAndRestart(cl.restarted)
 		Expect(cl.restarted.id(ctx)).NotTo(Equal(cl.oldID), "the restarted node must have a new identity")
-		meetRedis(ctx, cl.b, cl.restarted)
+		if meet {
+			meetRedis(ctx, cl.b, cl.restarted)
+		}
 
 		eventuallyRedis(func(g Gomega) {
 			ghost, ok := knows(viewOf(ctx, cl.b), cl.oldID)
@@ -146,6 +148,11 @@ var _ = Describe("Membership healing of an ephemeral primary restarted at the sa
 		_, known := knows(viewOf(ctx, cl.restarted), cl.oldID)
 		Expect(known).To(BeFalse())
 		return cl
+	}
+
+	build := func(ctx context.Context, replica replicaMode) cluster {
+		GinkgoHelper()
+		return buildWith(ctx, replica, true)
 	}
 
 	// heal runs membership healing, with the first node as the seed, until it stops changing the
@@ -245,4 +252,65 @@ var _ = Describe("Membership healing of an ephemeral primary restarted at the sa
 			})
 		})
 	}
+
+	// slotSet returns the slots of a CLUSTER NODES slot field, without the migration markers.
+	slotSet := func(raw string) map[int]bool {
+		set := map[int]bool{}
+		for _, r := range redis.OwnedSlotRanges(raw) {
+			for s := r.Start; s <= r.End; s++ {
+				set[s] = true
+			}
+		}
+		return set
+	}
+
+	// ownSlots returns the slots that a node says it owns.
+	ownSlots := func(ctx context.Context, s *redisServer) map[int]bool {
+		GinkgoHelper()
+		node, ok := knows(viewOf(ctx, s), s.id(ctx))
+		Expect(ok).To(BeTrue(), "%s does not list itself", s.name)
+		return slotSet(node.Slots)
+	}
+
+	// A pod recreated empty that nobody has met is a cluster of one node, and healing reads the cluster from
+	// the first node of its list. Covering the slots of the lost primary and running redis-cli --cluster fix
+	// through that node made it take every slot that its view lacked, and win them from the live primaries
+	// with the lower configEpoch once the others met it, keys included.
+	It("leaves the slots of the live primaries alone when the seed is a recreated pod that nobody has met", func() {
+		ctx := context.Background()
+		cl := buildWith(ctx, noReplica, false)
+		bBefore, cBefore := ownSlots(ctx, cl.b), ownSlots(ctx, cl.c)
+		lost := slotSet(cl.oldSlots)
+
+		for range 6 {
+			if !healEphemeral(ctx, cl.restarted, cl.b, cl.c) {
+				break
+			}
+		}
+
+		By("the recreated node owns nothing that the live primaries owned")
+		for slot := range ownSlots(ctx, cl.restarted) {
+			Expect(lost).To(HaveKey(slot), "the recreated node took the slot %d of a live primary", slot)
+		}
+
+		By("the live primaries keep their slots and their keys once the recreated node is met")
+		meetRedis(ctx, cl.b, cl.restarted)
+		waitRedisConverged(ctx, cl.restarted, cl.b, cl.c)
+		eventuallyRedis(func(g Gomega) {
+			for _, c := range []struct {
+				s      *redisServer
+				before map[int]bool
+			}{{cl.b, bBefore}, {cl.c, cBefore}} {
+				now := ownSlots(ctx, c.s)
+				for slot := range c.before {
+					g.Expect(now).To(HaveKey(slot), "%s lost the slot %d", c.s.name, slot)
+				}
+			}
+			info, err := cl.b.client().GetClusterInfo(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(info.Raw()["cluster_slots_assigned"]).To(Equal("16384"))
+		})
+		// The lost primary held a third of the slots; the keys of the other two thirds are still there.
+		Expect(countRedisKeysReadable(ctx, cl.b, restartedKeys)).To(BeNumerically(">=", restartedKeys*55/100))
+	})
 })
