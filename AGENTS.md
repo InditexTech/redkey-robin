@@ -180,6 +180,8 @@ Requires the envtest binaries and `redis-server`/`redis-cli`. The target install
 make test-integration
 ```
 
+The suite starts real `redis-server` processes and takes about 12 minutes, more than Go's default test timeout of 10 minutes, so the target sets `-timeout 30m`. Override it with `make test-integration INTEGRATION_TEST_TIMEOUT=45m`. A command that runs the suite by hand (`go test ./test/integration/`) needs `-timeout` as well.
+
 Integration tests use CRDs from the sibling operator repository at `../redkey-operator/config/crd/bases` and run against envtest, not a real cluster. Specs labeled `redis` run Robin's Redis primitives against local `redis-server` processes, to cover behaviors miniredis cannot emulate (cluster gossip, persisted `nodes.conf`, AOF reloads); they take bin/redis-* first and fall back to `PATH`. Run only them with `go test ./test/integration/ -ginkgo.label-filter=redis`.
 
 ### All tests (unit + integration)
