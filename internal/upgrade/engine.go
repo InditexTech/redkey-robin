@@ -128,6 +128,7 @@ func (e *Engine) Step(ctx context.Context) (Result, error) {
 	}
 
 	snap := Inspect(ctx, e.cfg.Primaries, e.cfg.ReplicasPerPrimary, inputs, e.cfg.Password)
+	e.syncNoFailover(ctx, snap)
 	d := Plan(Input{Snapshot: snap, Record: rec, Config: e.cfg.ConfigName, ConfigUID: e.cfg.ConfigUID})
 
 	if d.Record != nil {
@@ -155,6 +156,53 @@ func (e *Engine) Step(ctx context.Context) (Result, error) {
 
 func (e *Engine) total() int {
 	return e.cfg.Primaries*(1+e.cfg.ReplicasPerPrimary) + 1 + e.cfg.ReplicasPerPrimary
+}
+
+// noFailoverParam is the Redis setting that keeps a replica from taking its primary's shard over by itself when the
+// primary is flagged as failing. A manual CLUSTER FAILOVER, which is how the engine hands a shard over, still works.
+const noFailoverParam = "cluster-replica-no-failover"
+
+// keepsPrimaryOnItsOwn reports whether the replicas of the upgrade must not take a shard over by themselves. A
+// persistent cluster without replicas has no failover outside an upgrade: a primary that is killed or cut off comes
+// back on its volume with every write that it acknowledged. During the upgrade the reserve pod is a replica of the
+// shard that it receives, and Redis would promote it when the primary is isolated or killed; the old primary then
+// rejoins as its replica and drops what it acknowledged meanwhile (redkey-robin#130). An ephemeral cluster loses the
+// data of a lost primary anyway, and one with replicas has failover by design.
+func (e *Engine) keepsPrimaryOnItsOwn() bool {
+	return !e.cfg.Ephemeral && e.cfg.ReplicasPerPrimary == 0
+}
+
+// setNoFailover turns the setting on or off in the pod at addr, when the cluster is one that needs it.
+func (e *Engine) setNoFailover(ctx context.Context, addr string, on bool) error {
+	if !e.keepsPrimaryOnItsOwn() || addr == "" {
+		return nil
+	}
+	value := "no"
+	if on {
+		value = "yes"
+	}
+	c := redis.NewClient(addr, e.cfg.Password)
+	defer func() { _ = c.Close() }()
+	return c.ConfigSet(ctx, noFailoverParam, value)
+}
+
+// syncNoFailover leaves the setting on in every reachable replica and off in every primary. The setting is not
+// persistent, so a replica that was restarted has the default, and a pod that became a primary must not carry it:
+// the replicas that a later change of the topology gives it would never take over a shard. A pod that cannot be
+// reached is left to the next step.
+func (e *Engine) syncNoFailover(ctx context.Context, snap Snapshot) {
+	if !e.keepsPrimaryOnItsOwn() {
+		return
+	}
+	for _, p := range snap.Pods {
+		if !p.Reachable {
+			continue
+		}
+		if err := e.setNoFailover(ctx, p.Addr, !p.Master); err != nil {
+			e.cfg.Logger.Warn("Rolling upgrade: failed to set "+noFailoverParam+", continuing",
+				"pod", p.Ordinal, "replica", !p.Master, "error", err)
+		}
+	}
 }
 
 func allPodsReady(inputs []PodInput, total int) bool {
@@ -244,6 +292,9 @@ func (e *Engine) attach(ctx context.Context, snap Snapshot, a Action) error {
 	if ps.Master && (ps.Slots > 0 || ps.Keys > 0) {
 		return fmt.Errorf("refusing to attach pod %d: it owns slots or holds keys", a.Pod)
 	}
+	if err := e.setNoFailover(ctx, snap.Pods[a.Pod].Addr, true); err != nil {
+		return fmt.Errorf("keeping pod %d from taking the shard over by itself: %w", a.Pod, err)
+	}
 	if !ps.Master && ps.MasterID == ts.ID {
 		return nil
 	}
@@ -280,6 +331,10 @@ func (e *Engine) failover(ctx context.Context, snap Snapshot, a Action) error {
 	}
 	if ps.Master || ps.MasterID != ts.ID || !ps.LinkUp || ps.Syncing {
 		return fmt.Errorf("refusing to fail over to pod %d: it is not a synced replica of pod %d", a.Pod, a.Target)
+	}
+	// The primary that hands the shard over is a replica from the failover on.
+	if err := e.setNoFailover(ctx, snap.Pods[a.Target].Addr, true); err != nil {
+		return fmt.Errorf("keeping pod %d from taking the shard back by itself: %w", a.Target, err)
 	}
 	c := redis.NewClient(snap.Pods[a.Pod].Addr, e.cfg.Password)
 	defer func() { _ = c.Close() }()

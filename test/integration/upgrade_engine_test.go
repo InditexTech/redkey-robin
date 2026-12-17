@@ -16,6 +16,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	goredis "github.com/redis/go-redis/v9"
+
 	"github.com/inditextech/redkey-robin/internal/redis"
 	"github.com/inditextech/redkey-robin/internal/upgrade"
 )
@@ -373,6 +375,28 @@ func (s *upgradeSim) failoverTo(ordinal int) {
 	s.waitLinked()
 }
 
+// noFailoverSetting returns the value of cluster-replica-no-failover of the server.
+func noFailoverSetting(ctx context.Context, srv *redisServer) string {
+	GinkgoHelper()
+	c := goredis.NewClient(&goredis.Options{Addr: srv.addr()})
+	defer func() { _ = c.Close() }()
+	values, err := c.ConfigGet(ctx, "cluster-replica-no-failover").Result()
+	Expect(err).NotTo(HaveOccurred())
+	return values["cluster-replica-no-failover"]
+}
+
+// ordinalOfNode returns the ordinal of the pod whose Redis node has the given ID.
+func (s *upgradeSim) ordinalOfNode(id string) int {
+	GinkgoHelper()
+	for o, p := range s.pods {
+		if !p.down && p.server.id(s.ctx) == id {
+			return o
+		}
+	}
+	Fail("no pod has the node " + id)
+	return -1
+}
+
 // ownerIn returns the ordinal among pods that owns slots, or -1.
 func (s *upgradeSim) ownerIn(pods []int) int {
 	for _, o := range pods {
@@ -420,6 +444,65 @@ var _ = Describe("Shard-by-shard Rolling N+1 upgrade engine (real Redis)", Label
 		before := s.shardRanges()
 		s.run(nil)
 		s.expectUpgraded(before)
+	})
+
+	// redkey-robin#130: the reserve is a replica of the shard it receives, and Redis would promote it by itself when the
+	// primary is isolated, losing what the primary acknowledged meanwhile. A cluster without replicas has no failover.
+	It("keeps the reserve of a persistent cluster without replicas from taking a shard over by itself", func() {
+		s := newUpgradeSim(ctx, 3, 0, false)
+		before := s.shardRanges()
+		isolated := false
+		sawReplica := false
+		s.run(func(*upgrade.Record) {
+			for o, p := range s.pods {
+				if p.down {
+					continue
+				}
+				st, err := p.server.client().GetSelfState(ctx)
+				if err != nil || st.Master {
+					continue
+				}
+				sawReplica = true
+				Expect(noFailoverSetting(ctx, p.server)).To(Equal("yes"), "pod %d is a replica that can take a shard over", o)
+				if isolated || !st.LinkUp || st.Syncing {
+					continue
+				}
+				// Its primary is lost for longer than the node timeout, as in a partition or a kill.
+				owner := s.ordinalOfNode(st.MasterID)
+				s.pods[owner].server.stop()
+				time.Sleep(12 * time.Second)
+				after, err := p.server.client().GetSelfState(ctx)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(after.Master).To(BeFalse(), "pod %d took the shard of pod %d over by itself", o, owner)
+				s.pods[owner].server.start()
+				s.waitConverged()
+				isolated = true
+			}
+		})
+		Expect(sawReplica && isolated).To(BeTrue(), "the upgrade never had a synced replica to isolate its primary from")
+		s.expectUpgraded(before)
+		for o, p := range s.pods {
+			Expect(noFailoverSetting(ctx, p.server)).To(Equal("no"), "pod %d keeps the setting of a replica", o)
+		}
+	})
+
+	It("leaves the setting of the replicas alone when the cluster has replicas or is ephemeral", func() {
+		for _, ephemeral := range []bool{true, false} {
+			replicas := 1
+			if ephemeral {
+				replicas = 0
+			}
+			s := newUpgradeSim(ctx, 3, replicas, ephemeral)
+			before := s.shardRanges()
+			s.run(func(*upgrade.Record) {
+				for o, p := range s.pods {
+					if !p.down {
+						Expect(noFailoverSetting(ctx, p.server)).To(Equal("no"), "pod %d (ephemeral=%v)", o, ephemeral)
+					}
+				}
+			})
+			s.expectUpgraded(before)
+		}
 	})
 
 	It("keeps every key when the source primary is deleted during a transfer (ephemeral)", func() {
