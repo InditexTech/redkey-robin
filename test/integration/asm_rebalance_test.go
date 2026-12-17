@@ -91,6 +91,15 @@ var _ = Describe("Atomic slot migration during a scale-down rebalance (real Redi
 
 		stallHandoff(ctx, b, false)
 		expectDrained(ctx, a, c, b)
+
+		// The tasks of the rebalance are readable the way the stall watch reads them.
+		tasks, err := a.client().ClusterMigrationTasks(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(tasks).NotTo(BeEmpty())
+		for _, task := range tasks {
+			Expect(task.ID).NotTo(BeEmpty())
+			Expect(task.Terminal()).To(BeTrue(), "task %s is %q", task.ID, task.State)
+		}
 	})
 
 	It("completes a migration whose source died, against the replica promoted in its place", func() {

@@ -81,8 +81,18 @@ func (c *Client) ClusterRebalanceWithWeights(ctx context.Context, weights map[st
 }
 
 func (c *Client) runRebalance(ctx context.Context, args []string) (*ClusterRebalanceResult, error) {
-	cmd := newRedisCLICommand(ctx, args, c.redisCLIEnv())
+	// A rebalance that waits for a slot migration that no node runs is cancelled with ErrRebalanceStalled (see
+	// watchRebalance), so that it does not hold the reconcile loop until the rebalance timeout.
+	runCtx, cancelRun := context.WithCancelCause(ctx)
+	defer cancelRun(nil)
+	cmd := newRedisCLICommand(runCtx, args, c.redisCLIEnv())
+	stopWatch := c.watchRebalance(runCtx, cancelRun)
 	cmd.Run()
+	stopWatch()
+
+	if cause := context.Cause(runCtx); ctx.Err() == nil && errors.Is(cause, ErrRebalanceStalled) {
+		return nil, fmt.Errorf("redis-cli --cluster rebalance on %s: %w", c.addr, cause)
+	}
 
 	if cmd.Err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {

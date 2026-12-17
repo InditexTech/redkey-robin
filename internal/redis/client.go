@@ -26,6 +26,8 @@ type Client struct {
 	client   *goredis.Client
 	addr     string
 	password string
+	// pollTasks replaces the read of the migration tasks of the cluster, for the tests of the stall watch.
+	pollTasks func(ctx context.Context) ([]MigrationTask, error)
 }
 
 // NewClient creates a new Redis client connected to the given address.
