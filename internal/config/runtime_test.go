@@ -387,3 +387,18 @@ func TestRebalanceTimeout_NilKeepsDefault(t *testing.T) {
 		t.Fatalf("expected rebalance timeout to remain 600s, got %v", rc.RebalanceTimeout())
 	}
 }
+
+func TestNoProgressThreshold_DefaultsToThirtyMinutesAndSurvivesARobinConfig(t *testing.T) {
+	rc := NewRuntimeConfig()
+	if rc.NoProgressThreshold() != 30*time.Minute {
+		t.Fatalf("expected no-progress threshold 30m, got %v", rc.NoProgressThreshold())
+	}
+
+	rc.SetNoProgressThreshold(45 * time.Minute)
+	rc.SetFromRobinConfig(&redisv1.RobinConfig{Cluster: &redisv1.RobinConfigCluster{ConnectionMaxRetries: new(5)}})
+	rc.SetFromRobinConfig(nil)
+
+	if rc.NoProgressThreshold() != 45*time.Minute {
+		t.Fatalf("a RobinConfig reset the bootstrap threshold to %v", rc.NoProgressThreshold())
+	}
+}
