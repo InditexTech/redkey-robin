@@ -236,7 +236,7 @@ func TestNoProgressMessageNamesAtMostFivePods(t *testing.T) {
 		pods = append(pods, kubernetes.PodSnapshot{Name: name, Problem: "Pending"})
 	}
 
-	message := noProgressMessage(config, progressT0, pods)
+	message := noProgressMessage(config, progressT0, pods, forcedBlock{})
 
 	if !strings.Contains(message, "c-5 (Pending) and 2 more") || strings.Contains(message, "c-6") {
 		t.Errorf("message %q, want five pods and \"and 2 more\"", message)
@@ -247,7 +247,7 @@ func TestNoProgressMessageWhenEveryPodIsReady(t *testing.T) {
 	config := makeConfigWithLabels("test-cluster-2", 2, redisv1.ConfigPhaseInProgress, 3, 0)
 	config.Status.Status = redisv1.ClusterStatusScalingDown
 
-	message := noProgressMessage(config, progressT0, []kubernetes.PodSnapshot{{Name: "c-0", Ready: true}})
+	message := noProgressMessage(config, progressT0, []kubernetes.PodSnapshot{{Name: "c-0", Ready: true}}, forcedBlock{})
 
 	want := "ScalingDown has made no progress since 2026-12-17T10:00:00Z; every pod is Ready, so look at the logs of Robin"
 	if message != want {

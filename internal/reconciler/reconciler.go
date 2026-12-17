@@ -46,9 +46,10 @@ type Reconciler struct {
 	logger            *slog.Logger
 
 	// progressTracker remembers when the configuration being applied last moved forward (redkey-robin#42), and now is
-	// its clock, which the tests replace.
+	// its clock, which the tests replace. forcedBlocked is why a forced configuration waits behind it, if one does.
 	progressTracker progress.Tracker
 	now             func() time.Time
+	forcedBlocked   forcedBlock
 }
 
 // metricsRuntimeSnapshot captures the relevant parts of the runtime configuration related to metrics, for comparison and logging purposes.

@@ -82,6 +82,17 @@ func (r *Reconciler) selectConfig(ctx context.Context) (previousConfig *redisv1.
 		return previous, lookahead.Selected, true, nil
 	}
 
+	// A forced configuration replaces the one that is InProgress when abandoning it is safe (redkey-robin#42).
+	forced, err := r.replaceWithForcedConfig(ctx, configs, previous, selected)
+	if err != nil {
+		r.logger.Error("Failed to replace the configuration in progress with the forced one, retrying on next cycle",
+			"error", err)
+		return nil, nil, false, err
+	}
+	if forced != nil {
+		return previous, forced, false, nil
+	}
+
 	// Attempt superseding to skip intermediate configs.
 	target := selected
 	supersedingResult := ApplySuperseding(configs, selected)

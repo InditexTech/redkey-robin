@@ -39,8 +39,9 @@ const (
 	// DefaultNoProgressThresholdSeconds is how long the configuration being applied can go without changing its
 	// status, its substatus or its pods before Robin reports that it makes no progress (redkey-robin#42). It only
 	// signals: Robin never abandons an operation because it takes long. It has to be longer than the slowest step
-	// of an operation, for instance the synchronization of a shard with a large dataset.
-	DefaultNoProgressThresholdSeconds = 1800
+	// of an operation, for instance the synchronization of a shard with a large dataset (minutes to tens of minutes),
+	// and being late costs little, because an upgrade that cannot add its pods has moved no data: an hour.
+	DefaultNoProgressThresholdSeconds = 3600
 )
 
 // DefaultRedisInfoKeys is the default list of Redis INFO keys to collect.

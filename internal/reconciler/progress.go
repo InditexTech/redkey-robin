@@ -57,7 +57,8 @@ func (r *Reconciler) reportProgress(ctx context.Context, config *redisv1.RedkeyC
 	case state.Since.IsZero() && alreadyStalled:
 		// Stalled before this Robin started to watch it: its message says since when, and nothing has changed.
 	default:
-		r.setProgressing(ctx, config, metav1.ConditionFalse, redisv1.ReasonNoProgress, noProgressMessage(config, state.Since, pods))
+		r.setProgressing(ctx, config, metav1.ConditionFalse, redisv1.ReasonNoProgress,
+			noProgressMessage(config, state.Since, pods, r.forcedBlocked))
 	}
 }
 
@@ -120,9 +121,10 @@ func progressFingerprint(config *redisv1.RedkeyConfig, pods []kubernetes.PodSnap
 }
 
 // noProgressMessage says what the stalled configuration is doing and what the pods that are not Ready report, which is
-// what the owner of the cluster needs to know to decide (for instance, an image that cannot be pulled). It does not
-// carry the time that has passed, so that it does not change, and cost a write, on every cycle.
-func noProgressMessage(config *redisv1.RedkeyConfig, since time.Time, pods []kubernetes.PodSnapshot) string {
+// what the owner of the cluster needs to know to decide (for instance, an image that cannot be pulled). When a forced
+// configuration waits behind it, it says why it cannot replace it. It does not carry the time that has passed, so that
+// it does not change, and cost a write, on every cycle.
+func noProgressMessage(config *redisv1.RedkeyConfig, since time.Time, pods []kubernetes.PodSnapshot, forced forcedBlock) string {
 	operation := config.Status.Status
 	if operation == "" {
 		operation = "The configuration"
@@ -139,12 +141,17 @@ func noProgressMessage(config *redisv1.RedkeyConfig, since time.Time, pods []kub
 		}
 	}
 	if len(problems) == 0 {
-		return message + "; every pod is Ready, so look at the logs of Robin"
+		message += "; every pod is Ready, so look at the logs of Robin"
+	} else {
+		more := ""
+		if len(problems) > maxProblemPods {
+			more = fmt.Sprintf(" and %d more", len(problems)-maxProblemPods)
+			problems = problems[:maxProblemPods]
+		}
+		message += "; pods that are not Ready: " + strings.Join(problems, ", ") + more
 	}
-	more := ""
-	if len(problems) > maxProblemPods {
-		more = fmt.Sprintf(" and %d more", len(problems)-maxProblemPods)
-		problems = problems[:maxProblemPods]
+	if forced.config != "" {
+		message += fmt.Sprintf("; the forced configuration %s cannot replace it because %s", forced.config, forced.reason)
 	}
-	return message + "; pods that are not Ready: " + strings.Join(problems, ", ") + more
+	return message
 }
