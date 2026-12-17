@@ -992,12 +992,16 @@ func hasReplicaNodes(nodes []*redis.Node) bool {
 // initAllNodes initializes every pod that currently belongs to the cluster (regardless
 // of the target topology) ordered by StatefulSet ordinal. Scale-down needs to talk to
 // the nodes that are about to be removed, which are not part of the target topology.
+// A pod that is being deleted is left out: its address is about to stop answering, and
+// waiting for it took the retries of Init (about 90 s) in a scale-down in which a pod had
+// been recreated (redkey-robin#132). handleScalingDown already expects fewer nodes than
+// pods while one is lost, and heals the membership before it counts them.
 func (cr *ClusterReconciler) initAllNodes(ctx context.Context, password string) ([]*redis.Node, error) {
 	clusterCfg := cr.runtimeConfig.ClusterConfig()
 	maxRetries := clusterCfg.ConnectionMaxRetries
 	backoff := time.Duration(clusterCfg.ConnectionBackOffSeconds) * time.Second
 
-	podAddrs, err := kubernetes.GetPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
+	podAddrs, err := kubernetes.GetServingPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
 	if err != nil {
 		return nil, fmt.Errorf("getting pod addresses: %w", err)
 	}
