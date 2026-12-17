@@ -7,6 +7,7 @@ package kubernetes
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -56,4 +57,35 @@ func RecreateRestartedPods(ctx context.Context, c client.Client, clusterName, na
 		}
 	}
 	return deleted, nil
+}
+
+// WhyPodWillNotAnswer says why the Redis node of a pod will not answer again at addr (IP:port), or "" when it may.
+// It is what a retry of a connection has to know to stop waiting (redkey-robin#138):
+//   - the pod no longer exists, is being deleted, or has another IP, so the address is stale or about to be;
+//   - the pod starts Redis through the restart guard and its container was restarted in place, so Redis stays
+//     stopped until Robin recreates the pod (see RecreateRestartedPods). The kubelet reports the restart some time
+//     after the crash, so a cycle that started right after it did not see it and went on to wait for a node that
+//     could not answer.
+//
+// A pod without the guard (a persistent cluster) is not on the list: its container starts Redis again at the same
+// address, and waiting for it is right.
+func WhyPodWillNotAnswer(ctx context.Context, c client.Client, clusterName, namespace, name, addr string) (string, error) {
+	pod := &corev1.Pod{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, pod); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Sprintf("pod %s no longer exists", name), nil
+		}
+		return "", fmt.Errorf("getting pod %s: %w", name, err)
+	}
+	if pod.DeletionTimestamp != nil {
+		return fmt.Sprintf("pod %s is being deleted", name), nil
+	}
+	if ip, _, ok := strings.Cut(addr, ":"); ok && pod.Status.PodIP != "" && pod.Status.PodIP != ip {
+		return fmt.Sprintf("pod %s has the IP %s now", name, pod.Status.PodIP), nil
+	}
+	if len(restartedGuardedPods([]corev1.Pod{*pod})) > 0 {
+		return fmt.Sprintf("the Redis container of pod %s was restarted in place and the restart guard keeps Redis "+
+			"stopped until the pod is recreated", name), nil
+	}
+	return "", nil
 }
