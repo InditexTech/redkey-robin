@@ -388,10 +388,10 @@ func TestRebalanceTimeout_NilKeepsDefault(t *testing.T) {
 	}
 }
 
-func TestNoProgressThreshold_DefaultsToThirtyMinutesAndSurvivesARobinConfig(t *testing.T) {
+func TestNoProgressThreshold_DefaultsToAnHourAndSurvivesARobinConfig(t *testing.T) {
 	rc := NewRuntimeConfig()
-	if rc.NoProgressThreshold() != 30*time.Minute {
-		t.Fatalf("expected no-progress threshold 30m, got %v", rc.NoProgressThreshold())
+	if rc.NoProgressThreshold() != time.Hour {
+		t.Fatalf("expected no-progress threshold 1h, got %v", rc.NoProgressThreshold())
 	}
 
 	rc.SetNoProgressThreshold(45 * time.Minute)
