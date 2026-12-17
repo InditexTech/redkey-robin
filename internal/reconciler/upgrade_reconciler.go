@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 	"github.com/inditextech/redkey-robin/internal/kubernetes"
@@ -692,10 +691,6 @@ func (cr *ClusterReconciler) extraPodOwningSlots(ctx context.Context, config *re
 // initNodesWithCount initializes a specific number of Redis nodes (for upgrade, which
 // may have more nodes than the spec's expected topology due to the extra node).
 func (cr *ClusterReconciler) initNodesWithCount(ctx context.Context, count int, password string) ([]*redis.Node, error) {
-	clusterCfg := cr.runtimeConfig.ClusterConfig()
-	maxRetries := clusterCfg.ConnectionMaxRetries
-	backoff := time.Duration(clusterCfg.ConnectionBackOffSeconds) * time.Second
-
 	// Pods that are being deleted are left out, as in initNodes (redkey-robin#132).
 	podAddrs, err := kubernetes.GetServingPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
 	if err != nil {
@@ -710,8 +705,8 @@ func (cr *ClusterReconciler) initNodesWithCount(ctx context.Context, count int, 
 			closeNodes(nodes)
 			return nil, fmt.Errorf("pod %s not found or has no IP", name)
 		}
-		node := redis.NewNode(name, addr, password)
-		if err := node.Init(ctx, maxRetries, backoff); err != nil {
+		node, err := cr.initNode(ctx, name, addr, password)
+		if err != nil {
 			cr.logger.Error("Failed to initialize node during upgrade", "node", name, "error", err)
 			closeNodes(nodes)
 			return nil, err

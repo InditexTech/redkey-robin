@@ -297,14 +297,39 @@ func informationalNumber(raw, field, nodeID, source string) int {
 	return n
 }
 
+// ConnectOption adjusts how CheckConnection and Node.Init retry.
+type ConnectOption func(*connectOptions)
+
+type connectOptions struct {
+	giveUp func(context.Context) error
+}
+
+// GiveUpWhen makes the retries stop as soon as check returns an error, which is then reported with the last error of
+// the connection. It is evaluated after every failed attempt, before waiting for the next one, so a node that is
+// known not to answer again at its address (its pod is being deleted, or was replaced) does not cost the whole retry
+// budget, which is minutes (redkey-robin#138). check returns nil to keep retrying.
+func GiveUpWhen(check func(context.Context) error) ConnectOption {
+	return func(o *connectOptions) { o.giveUp = check }
+}
+
 // CheckConnection pings Redis with retry and backoff.
-func (c *Client) CheckConnection(ctx context.Context, maxRetries int, backoff time.Duration) error {
+func (c *Client) CheckConnection(ctx context.Context, maxRetries int, backoff time.Duration, opts ...ConnectOption) error {
+	var options connectOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
 	var lastErr error
 	for i := range maxRetries {
 		if err := c.client.Ping(ctx).Err(); err == nil {
 			return nil
 		} else {
 			lastErr = err
+		}
+		if options.giveUp != nil {
+			if reason := options.giveUp(ctx); reason != nil {
+				return fmt.Errorf("gave up connecting to %s after %d of %d attempts: %w (last attempt: %w)",
+					c.addr, i+1, maxRetries, reason, lastErr)
+			}
 		}
 		if i < maxRetries-1 {
 			select {

@@ -7,6 +7,7 @@ package redis
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
@@ -459,5 +460,65 @@ func TestParseClusterNodes_WellFormedOutputLogsNothing(t *testing.T) {
 	}
 	if logs.Len() != 0 {
 		t.Errorf("well-formed output logged: %s", logs.String())
+	}
+}
+
+func TestCheckConnection_GivesUpAtOnceWhenToldTo(t *testing.T) {
+	c := NewClient("127.0.0.1:1", "")
+	c.client.Options().MaxRetries = 0
+	defer func() { _ = c.Close() }()
+
+	checks := 0
+	start := time.Now()
+	err := c.CheckConnection(context.Background(), 10, 30*time.Second, GiveUpWhen(func(context.Context) error {
+		checks++
+		return errors.New("the pod is gone")
+	}))
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if checks != 1 || elapsed > 2*time.Second {
+		t.Errorf("checked %d times in %v, want one check and no wait for the 30 s backoff", checks, elapsed)
+	}
+	for _, want := range []string{"gave up", "1 of 10 attempts", "the pod is gone", "127.0.0.1:1"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not say %q", err, want)
+		}
+	}
+}
+
+func TestCheckConnection_KeepsRetryingWhileTheGiveUpCheckAllows(t *testing.T) {
+	c := NewClient("127.0.0.1:1", "")
+	c.client.Options().MaxRetries = 0
+	defer func() { _ = c.Close() }()
+
+	checks := 0
+	err := c.CheckConnection(context.Background(), 3, 10*time.Millisecond, GiveUpWhen(func(context.Context) error {
+		checks++
+		return nil
+	}))
+
+	if err == nil || !strings.Contains(err.Error(), "failed to connect to 127.0.0.1:1 after 3 retries") {
+		t.Errorf("error %v, want the usual failure after the retries", err)
+	}
+	if checks != 3 {
+		t.Errorf("checked %d times, want once after each of the 3 failed attempts", checks)
+	}
+}
+
+func TestCheckConnection_DoesNotCheckAfterASuccess(t *testing.T) {
+	mr := miniredis.RunT(t)
+	c := NewClient(mr.Addr(), "")
+	defer func() { _ = c.Close() }()
+
+	err := c.CheckConnection(context.Background(), 3, 10*time.Millisecond, GiveUpWhen(func(context.Context) error {
+		t.Error("the check ran although the first attempt succeeded")
+		return errors.New("never")
+	}))
+
+	if err != nil {
+		t.Fatalf("expected success, got %v", err)
 	}
 }

@@ -42,8 +42,8 @@ func NewNode(name, addr, password string) *Node {
 
 // Init connects to the node, verifies connectivity with retries, and retrieves
 // the cluster node ID. It should be called once after creating the node.
-func (n *Node) Init(ctx context.Context, maxRetries int, backoff time.Duration) error {
-	if err := n.client.CheckConnection(ctx, maxRetries, backoff); err != nil {
+func (n *Node) Init(ctx context.Context, maxRetries int, backoff time.Duration, opts ...ConnectOption) error {
+	if err := n.client.CheckConnection(ctx, maxRetries, backoff, opts...); err != nil {
 		return fmt.Errorf("node %s: %w", n.Name, err)
 	}
 

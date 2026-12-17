@@ -997,10 +997,6 @@ func hasReplicaNodes(nodes []*redis.Node) bool {
 // been recreated (redkey-robin#132). handleScalingDown already expects fewer nodes than
 // pods while one is lost, and heals the membership before it counts them.
 func (cr *ClusterReconciler) initAllNodes(ctx context.Context, password string) ([]*redis.Node, error) {
-	clusterCfg := cr.runtimeConfig.ClusterConfig()
-	maxRetries := clusterCfg.ConnectionMaxRetries
-	backoff := time.Duration(clusterCfg.ConnectionBackOffSeconds) * time.Second
-
 	podAddrs, err := kubernetes.GetServingPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
 	if err != nil {
 		return nil, fmt.Errorf("getting pod addresses: %w", err)
@@ -1016,8 +1012,8 @@ func (cr *ClusterReconciler) initAllNodes(ctx context.Context, password string) 
 
 	var nodes []*redis.Node
 	for _, name := range names {
-		node := redis.NewNode(name, podAddrs[name], password)
-		if err := node.Init(ctx, maxRetries, backoff); err != nil {
+		node, err := cr.initNode(ctx, name, podAddrs[name], password)
+		if err != nil {
 			cr.logger.Error("Failed to initialize node", "node", name, "error", err)
 			closeNodes(nodes)
 			return nil, err

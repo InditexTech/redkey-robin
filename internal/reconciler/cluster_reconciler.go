@@ -6,6 +6,7 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -512,9 +513,6 @@ func (cr *ClusterReconciler) handleReady(ctx context.Context, config *redisv1.Re
 
 func (cr *ClusterReconciler) initNodes(ctx context.Context, config *redisv1.RedkeyConfig, password string) ([]*redis.Node, error) {
 	totalNodes := int(config.Spec.Primaries + (config.Spec.Primaries * config.Spec.ReplicasPerPrimary))
-	clusterCfg := cr.runtimeConfig.ClusterConfig()
-	maxRetries := clusterCfg.ConnectionMaxRetries
-	backoff := time.Duration(clusterCfg.ConnectionBackOffSeconds) * time.Second
 
 	// Use pod IPs for addressing — works both in-cluster and out-of-cluster (for debugging purposes). A pod that is
 	// being deleted is left out: its address is about to stop answering and Init would wait for its timeouts
@@ -532,9 +530,8 @@ func (cr *ClusterReconciler) initNodes(ctx context.Context, config *redisv1.Redk
 			closeNodes(nodes)
 			return nil, fmt.Errorf("pod %s not found or has no IP", name)
 		}
-		node := redis.NewNode(name, addr, password)
-
-		if err := node.Init(ctx, maxRetries, backoff); err != nil {
+		node, err := cr.initNode(ctx, name, addr, password)
+		if err != nil {
 			cr.logger.Error("Failed to initialize node", "node", name, "addr", addr, "error", err)
 			closeNodes(nodes)
 			return nil, err
@@ -542,6 +539,37 @@ func (cr *ClusterReconciler) initNodes(ctx context.Context, config *redisv1.Redk
 		nodes = append(nodes, node)
 	}
 	return nodes, nil
+}
+
+// initNode connects to the Redis node of a pod and reads its ID, retrying while it may still answer. The retries
+// last about a minute and a half (ConnectionMaxRetries times ConnectionBackOffSeconds), and they stop at once when
+// the pod cannot answer again at addr: it is being deleted or replaced, or it is an ephemeral pod whose Redis
+// container was restarted in place, which the restart guard keeps stopped until Robin recreates the pod. The pod
+// was listed before the retries, and the kubelet reports a restart some time after the crash, so waiting for a node
+// that has already been lost made a scale-down take two minutes (redkey-robin#138, and #132 for a pod that was being
+// deleted). The next cycle recreates the pod and goes on.
+func (cr *ClusterReconciler) initNode(ctx context.Context, name, addr, password string) (*redis.Node, error) {
+	clusterCfg := cr.runtimeConfig.ClusterConfig()
+	backoff := time.Duration(clusterCfg.ConnectionBackOffSeconds) * time.Second
+	giveUp := func(ctx context.Context) error {
+		reason, err := kubernetes.WhyPodWillNotAnswer(ctx, cr.client, cr.clusterName, cr.namespace, name, addr)
+		if err != nil {
+			// Not knowing is not a reason to stop: keep retrying.
+			cr.logger.Warn("Cannot tell whether the pod can still answer, retrying", "pod", name, "error", err)
+			return nil
+		}
+		if reason == "" {
+			return nil
+		}
+		return errors.New(reason)
+	}
+
+	node := redis.NewNode(name, addr, password)
+	if err := node.Init(ctx, clusterCfg.ConnectionMaxRetries, backoff, redis.GiveUpWhen(giveUp)); err != nil {
+		_ = node.Close()
+		return nil, err
+	}
+	return node, nil
 }
 
 func (cr *ClusterReconciler) meetNodes(ctx context.Context, nodes []*redis.Node) error {
