@@ -48,7 +48,7 @@ func (r *Reconciler) reportProgress(ctx context.Context, config *redisv1.RedkeyC
 	existing := meta.FindStatusCondition(config.Status.Conditions, redisv1.ConditionProgressing)
 	alreadyStalled := existing != nil && existing.Status == metav1.ConditionFalse
 	state := r.progressTracker.Observe(r.now(), config.Name, progressFingerprint(config, pods),
-		r.runtimeConfig.NoProgressThreshold(), alreadyStalled)
+		r.runtimeConfig.NoProgressThresholdFor(config.Spec.RobinConfig), alreadyStalled)
 	progress.SetState(state)
 
 	switch {

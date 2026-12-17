@@ -402,3 +402,25 @@ func TestNoProgressThreshold_DefaultsToAnHourAndSurvivesARobinConfig(t *testing.
 		t.Fatalf("a RobinConfig reset the bootstrap threshold to %v", rc.NoProgressThreshold())
 	}
 }
+
+func TestNoProgressThresholdFor_TheConfigurationWinsAndTheFlagIsTheDefault(t *testing.T) {
+	rc := NewRuntimeConfig()
+	rc.SetNoProgressThreshold(45 * time.Minute)
+
+	for name, tc := range map[string]struct {
+		cfg  *redisv1.RobinConfig
+		want time.Duration
+	}{
+		"no RobinConfig":    {nil, 45 * time.Minute},
+		"no reconciler":     {&redisv1.RobinConfig{}, 45 * time.Minute},
+		"field omitted":     {&redisv1.RobinConfig{Reconciler: &redisv1.RobinConfigReconciler{IntervalSeconds: new(5)}}, 45 * time.Minute},
+		"a value":           {&redisv1.RobinConfig{Reconciler: &redisv1.RobinConfigReconciler{NoProgressThresholdSeconds: new(7200)}}, 2 * time.Hour},
+		"zero turns it off": {&redisv1.RobinConfig{Reconciler: &redisv1.RobinConfigReconciler{NoProgressThresholdSeconds: new(0)}}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := rc.NoProgressThresholdFor(tc.cfg); got != tc.want {
+				t.Fatalf("threshold %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

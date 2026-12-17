@@ -281,16 +281,30 @@ func (rc *RuntimeConfig) ClusterMeetWait() time.Duration {
 	return rc.clusterMeetWait
 }
 
-// NoProgressThreshold returns how long the configuration being applied can go without progress before Robin
-// reports it. Zero or less turns the report off.
+// NoProgressThreshold returns the default of how long the configuration being applied can go without progress before
+// Robin reports it: the --no-progress-threshold flag. Zero or less turns the report off. NoProgressThresholdFor gives
+// the threshold of a configuration, which can set its own.
 func (rc *RuntimeConfig) NoProgressThreshold() time.Duration {
 	rc.mu.RLock()
 	defer rc.mu.RUnlock()
 	return rc.noProgressThreshold
 }
 
-// SetNoProgressThreshold sets the threshold of NoProgressThreshold. It is a bootstrap setting (the
-// --no-progress-threshold flag of Robin), so a RobinConfig does not reset it.
+// NoProgressThresholdFor returns how long the configuration whose Robin settings are cfg can go without progress
+// before Robin reports it. The configuration sets it with reconciler.noProgressThresholdSeconds; when it does not (the
+// RobinConfig, its Reconciler or the field is nil), the default of NoProgressThreshold applies. Zero turns the report
+// off. Unlike the other settings, it is read from the configuration being reported and not from the last applied one,
+// because it refers to the operation that is running: the update that triggers an upgrade can carry its threshold.
+func (rc *RuntimeConfig) NoProgressThresholdFor(cfg *redisv1.RobinConfig) time.Duration {
+	if cfg != nil && cfg.Reconciler != nil && cfg.Reconciler.NoProgressThresholdSeconds != nil {
+		return time.Duration(*cfg.Reconciler.NoProgressThresholdSeconds) * time.Second
+	}
+	return rc.NoProgressThreshold()
+}
+
+// SetNoProgressThreshold sets the default of NoProgressThreshold. It is a bootstrap setting (the
+// --no-progress-threshold flag of Robin) that a RobinConfig does not reset: the configurations that set their own
+// threshold are served by NoProgressThresholdFor.
 func (rc *RuntimeConfig) SetNoProgressThreshold(threshold time.Duration) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()

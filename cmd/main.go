@@ -75,8 +75,9 @@ func main() {
 	flag.DurationVar(&reconcileIntervalOnWait, "reconcile-interval-on-wait", defaultReconcileIntervalOnWait,
 		"Polling interval for the reconciliation loop while waiting for convergence")
 	flag.DurationVar(&noProgressThreshold, "no-progress-threshold", defaultNoProgressThreshold,
-		"How long the configuration being applied can go without progress before the Progressing condition of its "+
-			"RedkeyConfig is False with the reason NoProgress; 0 turns it off. It only reports, Robin never "+
+		"Default of how long the configuration being applied can go without progress before the Progressing "+
+			"condition of its RedkeyConfig is False with the reason NoProgress; 0 turns it off. A Redkey can set its "+
+			"own in spec.robin.config.reconciler.noProgressThresholdSeconds. It only reports, Robin never "+
 			"abandons an operation")
 	flag.BoolVar(&showVersion, "version", false, "Print the Robin version and exit")
 	flag.Parse()

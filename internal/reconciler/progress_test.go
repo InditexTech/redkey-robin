@@ -209,6 +209,40 @@ func TestReportProgress_NeverReportsWithAZeroThreshold(t *testing.T) {
 	}
 }
 
+// The threshold is the one the configuration in progress carries (the update that triggers the upgrade can set it), and
+// the flag only when it does not.
+func TestReportProgress_TheThresholdOfTheConfigurationInProgressWins(t *testing.T) {
+	withThreshold := func(seconds int) *redisv1.RedkeyConfig {
+		config := upgradeInProgress()
+		config.Spec.RobinConfig = &redisv1.RobinConfig{
+			Reconciler: &redisv1.RobinConfigReconciler{NoProgressThresholdSeconds: &seconds},
+		}
+		return config
+	}
+
+	t.Run("shorter than the flag", func(t *testing.T) {
+		r, now := progressReconciler(t, time.Hour, withThreshold(60), progressPod("test-cluster-3", false, "ImagePullBackOff"))
+		report(t, r, "test-cluster-2")
+		*now = progressT0.Add(59 * time.Second)
+		if got := progressingOf(report(t, r, "test-cluster-2")); got.Status != metav1.ConditionTrue {
+			t.Fatalf("before its threshold: %+v, want True", got)
+		}
+		*now = progressT0.Add(time.Minute)
+		if got := progressingOf(report(t, r, "test-cluster-2")); got.Status != metav1.ConditionFalse || got.Reason != redisv1.ReasonNoProgress {
+			t.Errorf("at its threshold, far below the flag: %+v, want Progressing=False/NoProgress", got)
+		}
+	})
+
+	t.Run("zero turns the report off though the flag is set", func(t *testing.T) {
+		r, now := progressReconciler(t, time.Minute, withThreshold(0), progressPod("test-cluster-3", false, "ImagePullBackOff"))
+		report(t, r, "test-cluster-2")
+		*now = progressT0.Add(24 * time.Hour)
+		if got := progressingOf(report(t, r, "test-cluster-2")); got.Status != metav1.ConditionTrue {
+			t.Errorf("with the report off in the configuration: %+v, want True", got)
+		}
+	})
+}
+
 func TestReportProgress_AConfigThatIsNotBeingAppliedHasNoCondition(t *testing.T) {
 	applied := makeConfigWithLabels("test-cluster-1", 1, redisv1.ConfigPhaseApplied, 3, 0)
 	// It was copied, with the rest of the status, from a configuration that stalled.
