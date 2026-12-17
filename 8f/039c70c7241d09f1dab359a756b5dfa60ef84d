@@ -1,0 +1,69 @@
+internal/progress/progress_test.go
+  s_00d6d1a4b466b8::t_9e3f6e971b4fe1 1-52,54-135
+  s_00d6d1a4b466b8::t_d04ee97f1f2f35 53
+AGENTS.md
+  s_00d6d1a4b466b8::t_48019614159afc 115
+  s_00d6d1a4b466b8::t_347be091e11ff2 51
+  s_00d6d1a4b466b8::t_20e546515b8580 331-340
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_d0bb3eeed0fe99 15
+internal/kubernetes/pod_progress_test.go
+  s_00d6d1a4b466b8::t_61c126734224ab 75-78
+  s_00d6d1a4b466b8::t_886e188ed257bc 99
+  s_00d6d1a4b466b8::t_a7ce0b1abc1298 1-74,79-98,100-110
+internal/reconciler/progress_test.go
+  s_00d6d1a4b466b8::t_becaa4dd093709 107
+  s_00d6d1a4b466b8::t_ae81946b02cddb 250
+  s_00d6d1a4b466b8::t_a0218f320aa41f 20
+  s_00d6d1a4b466b8::t_908e37563e60d3 156
+  s_00d6d1a4b466b8::t_8e7ed7d3dcbe22 1-19,21-106,109-155,157-232,237-249,251-256
+  s_00d6d1a4b466b8::t_3cc1874f7452ee 233-235
+  s_00d6d1a4b466b8::t_b5b2846845ed86 108
+  s_00d6d1a4b466b8::t_20188b347803a4 236
+internal/config/runtime.go
+  s_00d6d1a4b466b8::t_fb093a93e99d64 39-42
+  s_00d6d1a4b466b8::t_11887f0c752ba2 144
+  s_00d6d1a4b466b8::t_c0b6ca6058d388 283-298
+  s_00d6d1a4b466b8::t_dc363f97d04566 43
+  s_00d6d1a4b466b8::t_cea4e676d3c1e8 102
+internal/reconciler/progress.go
+  s_00d6d1a4b466b8::t_4a2764ffb90396 1-147,149
+  s_00d6d1a4b466b8::t_2c1a645ecae7c6 148,150
+cmd/main.go
+  s_00d6d1a4b466b8::t_6fdfedc037d53b 152
+  s_00d6d1a4b466b8::t_6c7722cf23a02c 178-181
+  s_00d6d1a4b466b8::t_cffb979983f7e3 77-78
+  s_00d6d1a4b466b8::t_d4a59b8b731ad5 28,36
+  s_00d6d1a4b466b8::t_9d96cffc14e791 63
+  s_00d6d1a4b466b8::t_54e0dbbd62c1af 79-80
+internal/kubernetes/pod_progress.go
+  s_00d6d1a4b466b8::t_ff1069e537adc3 1-80,86-103
+  s_00d6d1a4b466b8::t_08122600be4836 81-85
+README.md
+  s_00d6d1a4b466b8::t_2c39a9a442569b 40
+internal/progress/progress.go
+  s_00d6d1a4b466b8::t_f51b105e134c79 1-130
+internal/config/runtime_test.go
+  s_00d6d1a4b466b8::t_c553228edef9c7 390-404
+internal/reconciler/reconciler.go
+  s_00d6d1a4b466b8::t_023ea90d651781 351-353
+  s_00d6d1a4b466b8::t_a9fa422a5e5edd 19
+  s_00d6d1a4b466b8::t_74cfe3a8739878 47-51
+  s_00d6d1a4b466b8::t_f804a202fcc255 84
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "8f039c70c7241d09f1dab359a756b5dfa60ef84d",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
