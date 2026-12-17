@@ -696,7 +696,8 @@ func (cr *ClusterReconciler) initNodesWithCount(ctx context.Context, count int, 
 	maxRetries := clusterCfg.ConnectionMaxRetries
 	backoff := time.Duration(clusterCfg.ConnectionBackOffSeconds) * time.Second
 
-	podAddrs, err := kubernetes.GetPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
+	// Pods that are being deleted are left out, as in initNodes (redkey-robin#132).
+	podAddrs, err := kubernetes.GetServingPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
 	if err != nil {
 		return nil, fmt.Errorf("getting pod addresses: %w", err)
 	}

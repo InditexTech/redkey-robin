@@ -516,8 +516,10 @@ func (cr *ClusterReconciler) initNodes(ctx context.Context, config *redisv1.Redk
 	maxRetries := clusterCfg.ConnectionMaxRetries
 	backoff := time.Duration(clusterCfg.ConnectionBackOffSeconds) * time.Second
 
-	// Use pod IPs for addressing — works both in-cluster and out-of-cluster (for debugging purposes).
-	podAddrs, err := kubernetes.GetPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
+	// Use pod IPs for addressing — works both in-cluster and out-of-cluster (for debugging purposes). A pod that is
+	// being deleted is left out: its address is about to stop answering and Init would wait for its timeouts
+	// (redkey-robin#132); the missing pod fails the cycle at once and the next one sees its replacement.
+	podAddrs, err := kubernetes.GetServingPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
 	if err != nil {
 		return nil, fmt.Errorf("getting pod addresses: %w", err)
 	}
