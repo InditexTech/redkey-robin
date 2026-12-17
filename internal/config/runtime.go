@@ -36,6 +36,11 @@ const (
 	DefaultRebalanceTimeoutSeconds = 600
 	// DefaultClusterMeetWaitSeconds is the default wait time after MEET/FORGET for gossip convergence.
 	DefaultClusterMeetWaitSeconds = 5
+	// DefaultNoProgressThresholdSeconds is how long the configuration being applied can go without changing its
+	// status, its substatus or its pods before Robin reports that it makes no progress (redkey-robin#42). It only
+	// signals: Robin never abandons an operation because it takes long. It has to be longer than the slowest step
+	// of an operation, for instance the synchronization of a shard with a large dataset.
+	DefaultNoProgressThresholdSeconds = 1800
 )
 
 // DefaultRedisInfoKeys is the default list of Redis INFO keys to collect.
@@ -94,6 +99,7 @@ type RuntimeConfig struct {
 	clusterCommandTimeout            time.Duration
 	rebalanceTimeout                 time.Duration
 	clusterMeetWait                  time.Duration
+	noProgressThreshold              time.Duration
 	topology                         Topology
 	authSecret                       string
 
@@ -135,6 +141,7 @@ func NewRuntimeConfigWithReconcilerIntervals(interval, intervalOnError, interval
 		clusterCommandTimeout:            time.Duration(DefaultClusterCommandTimeoutSeconds) * time.Second,
 		rebalanceTimeout:                 time.Duration(DefaultRebalanceTimeoutSeconds) * time.Second,
 		clusterMeetWait:                  time.Duration(DefaultClusterMeetWaitSeconds) * time.Second,
+		noProgressThreshold:              time.Duration(DefaultNoProgressThresholdSeconds) * time.Second,
 	}
 }
 
@@ -271,6 +278,22 @@ func (rc *RuntimeConfig) ClusterMeetWait() time.Duration {
 	rc.mu.RLock()
 	defer rc.mu.RUnlock()
 	return rc.clusterMeetWait
+}
+
+// NoProgressThreshold returns how long the configuration being applied can go without progress before Robin
+// reports it. Zero or less turns the report off.
+func (rc *RuntimeConfig) NoProgressThreshold() time.Duration {
+	rc.mu.RLock()
+	defer rc.mu.RUnlock()
+	return rc.noProgressThreshold
+}
+
+// SetNoProgressThreshold sets the threshold of NoProgressThreshold. It is a bootstrap setting (the
+// --no-progress-threshold flag of Robin), so a RobinConfig does not reset it.
+func (rc *RuntimeConfig) SetNoProgressThreshold(threshold time.Duration) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	rc.noProgressThreshold = threshold
 }
 
 // SetTopology updates the stored topology used for node discovery.

@@ -25,6 +25,7 @@ import (
 	robinconfig "github.com/inditextech/redkey-robin/internal/config"
 	"github.com/inditextech/redkey-robin/internal/metrics"
 	"github.com/inditextech/redkey-robin/internal/panics"
+	"github.com/inditextech/redkey-robin/internal/progress"
 	"github.com/inditextech/redkey-robin/internal/reconciler"
 )
 
@@ -32,6 +33,7 @@ const (
 	defaultReconcileInterval        = time.Duration(robinconfig.DefaultReconcilerIntervalSeconds) * time.Second
 	defaultReconcileIntervalOnError = time.Duration(robinconfig.DefaultReconcilerIntervalOnErrorSeconds) * time.Second
 	defaultReconcileIntervalOnWait  = time.Duration(robinconfig.DefaultReconcilerIntervalOnWaitSeconds) * time.Second
+	defaultNoProgressThreshold      = time.Duration(robinconfig.DefaultNoProgressThresholdSeconds) * time.Second
 
 	// panicRestartDelay is how long a long-lived goroutine (the reconciler, the metrics collector and the metrics
 	// server) waits to start again after it panicked, so that a condition that always panics is not a hot loop.
@@ -58,6 +60,7 @@ func main() {
 	var reconcileInterval time.Duration
 	var reconcileIntervalOnError = defaultReconcileIntervalOnError
 	var reconcileIntervalOnWait = defaultReconcileIntervalOnWait
+	var noProgressThreshold = defaultNoProgressThreshold
 
 	flag.StringVar(&clusterName, "cluster-name", "", "Name of the Redkey this Robin instance manages (required)")
 	flag.StringVar(&namespace, "namespace", "", "Namespace of the Redkey (required)")
@@ -71,6 +74,10 @@ func main() {
 		"Polling interval for the reconciliation loop when an error occurs")
 	flag.DurationVar(&reconcileIntervalOnWait, "reconcile-interval-on-wait", defaultReconcileIntervalOnWait,
 		"Polling interval for the reconciliation loop while waiting for convergence")
+	flag.DurationVar(&noProgressThreshold, "no-progress-threshold", defaultNoProgressThreshold,
+		"How long the configuration being applied can go without progress before the Progressing condition of its "+
+			"RedkeyConfig is False with the reason NoProgress; 0 turns it off. It only reports, Robin never "+
+			"abandons an operation")
 	flag.BoolVar(&showVersion, "version", false, "Print the Robin version and exit")
 	flag.Parse()
 
@@ -142,6 +149,7 @@ func main() {
 	// by the RedkeyConfig CRD profiling.enabled field once the
 	// reconciler reads the config, allowing hot-toggle without pod restart.
 	runtimeConfig.SetProfilingEnabled(enablePprof)
+	runtimeConfig.SetNoProgressThreshold(noProgressThreshold)
 
 	// Start the reconciliation loop
 	rec := reconciler.NewReconciler(
@@ -165,6 +173,10 @@ func main() {
 	}
 	if err := panics.Register(crmetrics.Registry); err != nil {
 		logger.Error("Unable to register the recovered panics metric", "error", err)
+		os.Exit(1)
+	}
+	if err := progress.Register(crmetrics.Registry); err != nil {
+		logger.Error("Unable to register the configuration progress metrics", "error", err)
 		os.Exit(1)
 	}
 

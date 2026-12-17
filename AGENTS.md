@@ -48,6 +48,7 @@ Key paths to understand before changing code:
 - `internal/kubernetes/`: Kubernetes client helpers and cluster interactions.
 - `internal/metrics/`: Prometheus collection and export logic.
 - `internal/panics/`: the shared panic recovery (`Recover`, `Supervise`) and the `redkey_robin_panics_total` counter.
+- `internal/progress/`: the tracker that decides when the configuration being applied has made no progress, and the `redkey_robin_config_progressing` and `redkey_robin_config_no_progress_seconds` gauges.
 - `internal/reconciler/`: config selection, state transitions, and reconciliation loop.
 - `internal/upgrade/`: shard-by-shard Rolling N+1 engine (pure planner, step record, executor).
 - `internal/redis/`: Redis connectivity, INFO/CLUSTER parsing, and helpers.
@@ -111,7 +112,7 @@ make run                                 # runs Robin locally
 make run CLUSTER_NAME=mycluster NAMESPACE=mynamespace
 ```
 
-Robin requires `--cluster-name` and `--namespace`. It also exposes `--metrics-bind-address`, `--reconcile-interval`, `--reconcile-interval-on-error`, and `--reconcile-interval-on-wait`.
+Robin requires `--cluster-name` and `--namespace`. It also exposes `--metrics-bind-address`, `--reconcile-interval`, `--reconcile-interval-on-error`, `--reconcile-interval-on-wait` and `--no-progress-threshold`.
 
 ### Container image
 
@@ -326,6 +327,16 @@ An ephemeral node keeps `nodes.conf` and its data in the container (`dir /tmp`, 
 ### Atomic slot migration (scaling only)
 
 `redis-cli` 8.10+ uses atomic slot migration (`CLUSTER MIGRATION IMPORT`) for `--cluster rebalance/reshard` when every node runs Redis 8.4+. The task runs inside Redis and outlives `redis-cli`: a retry while it runs fails with `overlapping import exists`, and a task whose source dies re-resolves to the promoted replica and completes (see `test/integration/asm_rebalance_test.go`). The plain retry of `rebalanceWithRetry` is therefore enough.
+
+### An operation that takes long is reported, never abandoned (`Progressing`)
+
+Robin applies the `RedkeyConfig`s one at a time, and an `InProgress` one hides the ones behind it, so a configuration that cannot complete (an upgrade to an image that cannot be pulled) wedges the cluster. There is no timeout that fits a 20-shard upgrade with large datasets and a typo in an image tag, so Robin never abandons an operation because it takes long (redkey-robin#42). What it does is say it. At the end of every cycle `Reconciler.reportProgress` (`internal/reconciler/progress.go`) writes the positive condition `Progressing` on the configuration that is `InProgress`, which the operator mirrors onto the `Redkey`:
+
+- `True`/`Progressing` while it moves forward; `False`/`NoProgress` with a message when it has not for `--no-progress-threshold` (30 minutes by default, 0 turns it off). The message names the status and substatus, since when, and the pods that are not Ready and why (`redis-cluster-6 (ImagePullBackOff)`), at most five.
+- "Moves forward" is a change of the fingerprint of `progressFingerprint`: the status, the substatus, the partition, and the pods of the cluster with their UID, whether they are Ready and whether they are being deleted. A pod that restarted in place is not Ready for it, so a crash loop is not progress. A step of an upgrade changes the substatus, and a pod that is replaced changes the UID.
+- The tracker (`internal/progress`) lives in memory. A restart of Robin does not hide a stall: the first observation of a configuration whose condition is `False` keeps it until the fingerprint changes. A configuration that is not `InProgress` has no `Progressing` condition (it is copied from one configuration to the next with the rest of the status), and the operator reports it as `True/Idle`.
+- The condition is written only when it changes, so the message does not carry the time that has passed, and `ErrImagePull` and `ImagePullBackOff`, which the kubelet alternates, are one problem. The gauges `redkey_robin_config_progressing` (1, or 0 when stalled) and `redkey_robin_config_no_progress_seconds` are registered on the controller-runtime registry, not on the resettable one.
+- It changes neither the phase, nor the status, nor what Robin does. The threshold is the flag of the process, because a per-Redkey value needs a field in `RobinConfig` of the operator API.
 
 ### Shutdown / Close Convention
 

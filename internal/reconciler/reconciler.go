@@ -16,6 +16,7 @@ import (
 	"github.com/inditextech/redkey-robin/internal/config"
 	"github.com/inditextech/redkey-robin/internal/kubernetes"
 	"github.com/inditextech/redkey-robin/internal/panics"
+	"github.com/inditextech/redkey-robin/internal/progress"
 )
 
 const (
@@ -43,6 +44,11 @@ type Reconciler struct {
 	runtimeConfig     *config.RuntimeConfig
 	clusterReconciler *ClusterReconciler
 	logger            *slog.Logger
+
+	// progressTracker remembers when the configuration being applied last moved forward (redkey-robin#42), and now is
+	// its clock, which the tests replace.
+	progressTracker progress.Tracker
+	now             func() time.Time
 }
 
 // metricsRuntimeSnapshot captures the relevant parts of the runtime configuration related to metrics, for comparison and logging purposes.
@@ -75,6 +81,7 @@ func NewReconciler(c client.Client, clusterName, namespace string, runtimeConfig
 		runtimeConfig:     runtimeConfig,
 		clusterReconciler: NewClusterReconciler(c, clusterName, namespace, runtimeConfig),
 		logger:            slog.Default().With("component", "reconciler", "cluster", clusterName),
+		now:               time.Now,
 	}
 }
 
@@ -340,6 +347,9 @@ func (r *Reconciler) reconcile(ctx context.Context) (schedule reconcileSchedule,
 	if !onReconcilingError {
 		r.applyRobinConfig(targetConfig, previousConfig)
 	}
+
+	// Say whether the configuration moves forward. It never changes what Robin does.
+	r.reportProgress(ctx, targetConfig)
 
 	// If the target config was just applied during this cycle and there are still
 	// other configurations waiting to be processed (Pending or not yet initialised),
