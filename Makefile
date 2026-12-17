@@ -138,9 +138,12 @@ coverage: test ## HTML coverage from unit tests only.
 	go tool cover -html=cover.out -o coverage.html
 
 # We use count=1 to disable test caching and force the tests to run every time.
+# The suite starts real redis-server processes and takes more than Go's default test timeout of 10m (about 12 minutes
+# locally), so the timeout is explicit: it is a safety net against a hang, not a budget.
+INTEGRATION_TEST_TIMEOUT ?= 30m
 .PHONY: test-integration
 test-integration: fmt vet setup-envtest redis ## Run integration tests (envtest and real redis-server processes).
-	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test ./test/integration/ -v -count=1
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test ./test/integration/ -v -count=1 -timeout $(INTEGRATION_TEST_TIMEOUT)
 
 .PHONY: test-all
 test-all: test test-integration ## Run all tests (unit + integration).
