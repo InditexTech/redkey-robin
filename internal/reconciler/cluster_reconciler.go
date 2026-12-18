@@ -829,14 +829,7 @@ const conditionReplicasLinked = "ReplicasLinked"
 // cluster stays Ready while the health-reconciler heals or rebalances. Failures are non-critical:
 // the next reconciliation cycle refreshes the state.
 func (cr *ClusterReconciler) applyHealthStatus(ctx context.Context, config *redisv1.RedkeyConfig, report *health.Report) {
-	setHealthCondition(config, redisv1.ConditionHealthy, report.Healthy, "AllChecksPassed", "SomeChecksFailed")
-	setHealthCondition(config, redisv1.ConditionMembershipHealthy, report.MembershipOK, "MembershipConsistent", "MembershipInconsistent")
-	setHealthCondition(config, redisv1.ConditionSlotsCovered, report.SlotsCoveredOK, "AllSlotsAssigned", "SlotsUncovered")
-	setHealthCondition(config, redisv1.ConditionSlotsBalanced, report.BalancedOK, "SlotsBalanced", "SlotsUnbalanced")
-	setHealthCondition(config, redisv1.ConditionReplicasBalanced, report.ReplicaSpreadOK, "ReplicasBalanced", "ReplicasUnbalanced")
-	setHealthCondition(config, conditionReplicasLinked, report.ReplicaLinksOK, "ReplicasLinked", "ReplicaLinkDown")
-	setHealthCondition(config, redisv1.ConditionClusterCheckPassing, report.ClusterCheckOK, "ClusterCheckPassed", "ClusterCheckFailed")
-
+	applyHealthConditions(config, report)
 	if report.Healthy {
 		config.Status.Substatus.Status = ""
 	} else {
@@ -848,9 +841,68 @@ func (cr *ClusterReconciler) applyHealthStatus(ctx context.Context, config *redi
 	}
 }
 
+// applyHealthConditions sets the Healthy rollup and one condition per health axis from the report.
+func applyHealthConditions(config *redisv1.RedkeyConfig, report *health.Report) {
+	setHealthCondition(config, redisv1.ConditionHealthy, report.Healthy, "AllChecksPassed", "SomeChecksFailed", "")
+	setHealthCondition(config, redisv1.ConditionMembershipHealthy, report.MembershipOK, "MembershipConsistent", "MembershipInconsistent", "")
+	setHealthCondition(config, redisv1.ConditionSlotsCovered, report.SlotsCoveredOK, "AllSlotsAssigned", "SlotsUncovered",
+		slotsCoveredMessage(report, config.Spec.Ephemeral))
+	setHealthCondition(config, redisv1.ConditionSlotsBalanced, report.BalancedOK, "SlotsBalanced", "SlotsUnbalanced", "")
+	setHealthCondition(config, redisv1.ConditionReplicasBalanced, report.ReplicaSpreadOK, "ReplicasBalanced", "ReplicasUnbalanced", "")
+	setHealthCondition(config, conditionReplicasLinked, report.ReplicaLinksOK, "ReplicasLinked", "ReplicaLinkDown", "")
+	setHealthCondition(config, redisv1.ConditionClusterCheckPassing, report.ClusterCheckOK, "ClusterCheckPassed", "ClusterCheckFailed", "")
+}
+
+// maxReportedSlotOwners is how many failing slot owners the SlotsCovered message names; it says how many more there are.
+const maxReportedSlotOwners = 3
+
+// slotsCoveredMessage says, when SlotsCovered is False, which slots no primary owns and which primaries own slots that
+// nobody serves, so the owner of the cluster knows what is wrong without reading CLUSTER NODES. A node whose pod is gone
+// on a persistent cluster is never forgotten by Robin, which waits for it to come back with its data, so the message
+// says how to bring it back (redkey-robin#145). It has no times and treats `fail?` and `fail` alike, so it does not
+// change, and cost a status write, on every cycle.
+func slotsCoveredMessage(report *health.Report, ephemeral bool) string {
+	if report.SlotsCoveredOK {
+		return ""
+	}
+	var parts []string
+	if len(report.UncoveredSlots) > 0 {
+		parts = append(parts, fmt.Sprintf("slots %s (%d) are not assigned to any primary",
+			redis.FormatSlotRanges(report.UncoveredSlots, 5), redis.CountSlots(report.UncoveredSlots)))
+	}
+	gone := false
+	for i, o := range report.UnservedOwners {
+		if i == maxReportedSlotOwners {
+			parts = append(parts, fmt.Sprintf("%d more primaries own slots that are not served",
+				len(report.UnservedOwners)-maxReportedSlotOwners))
+			break
+		}
+		addr, state := o.IP, "is failing"
+		if o.NoAddr || addr == "" {
+			addr, state = "no address", "has no address"
+		}
+		where := ""
+		if !o.Pod {
+			where = " and is not a pod of the cluster"
+			gone = true
+		}
+		parts = append(parts, fmt.Sprintf("slots %s (%d) are owned by node %s (%s), which %s%s",
+			redis.FormatSlotRanges(o.Slots, 5), redis.CountSlots(o.Slots), o.ID, addr, state, where))
+	}
+	if gone && !ephemeral {
+		parts = append(parts, "Robin keeps the slots of a node of a persistent cluster until it comes back with its "+
+			"data: bring its pod back, for instance by scaling the StatefulSet back up")
+	}
+	if len(parts) == 0 {
+		// A slot field that could not be read, or a slot with two owners.
+		return "the slot ownership in CLUSTER NODES is inconsistent"
+	}
+	return strings.Join(parts, "; ")
+}
+
 // setHealthCondition upserts a boolean health condition on the config, mapping ok=true to
-// ConditionTrue with trueReason and ok=false to ConditionFalse with falseReason.
-func setHealthCondition(config *redisv1.RedkeyConfig, condType string, ok bool, trueReason, falseReason string) {
+// ConditionTrue with trueReason and ok=false to ConditionFalse with falseReason, with the given message.
+func setHealthCondition(config *redisv1.RedkeyConfig, condType string, ok bool, trueReason, falseReason, message string) {
 	status := metav1.ConditionFalse
 	reason := falseReason
 	if ok {
@@ -861,6 +913,7 @@ func setHealthCondition(config *redisv1.RedkeyConfig, condType string, ok bool, 
 		Type:               condType,
 		Status:             status,
 		Reason:             reason,
+		Message:            message,
 		ObservedGeneration: config.Generation,
 	})
 }

@@ -10,8 +10,8 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"net"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -26,9 +26,32 @@ const (
 
 var membershipFailFlags = map[string]struct{}{
 	"fail":      {},
+	"fail?":     {},
 	"handshake": {},
 	"noaddr":    {},
 	"pfail":     {},
+}
+
+// unservedOwnerFlags are the flags that make the slots of their primary not served: Redis prints `fail?` for a node it
+// suspects (PFAIL) and `fail` once the cluster agrees, and never marks a node without an address (`noaddr`) as failing.
+var unservedOwnerFlags = map[string]struct{}{
+	"fail":   {},
+	"fail?":  {},
+	"pfail":  {},
+	"noaddr": {},
+}
+
+// SlotOwnerIssue is a primary that owns slots in the seed's view and is flagged failing or without an address: its slots
+// are assigned, but no node serves them.
+type SlotOwnerIssue struct {
+	ID string
+	// IP is the address of the node in the seed's view, empty when it has none.
+	IP    string
+	Slots []redis.SlotRange
+	// NoAddr is true when the node has no address (`noaddr`), false when it is flagged failing.
+	NoAddr bool
+	// Pod is true when its IP is the address of a pod of the cluster: false for a node whose pod is gone.
+	Pod bool
 }
 
 // Node identifies a cluster node that should participate in the health check.
@@ -55,8 +78,15 @@ type Report struct {
 	ClusterInfo  *redis.ClusterInfo
 	ClusterNodes []redis.ClusterNode
 
-	MembershipOK    bool
-	SlotsCoveredOK  bool
+	MembershipOK bool
+	// SlotsCoveredOK is true when every slot is owned by one primary that serves it: UncoveredSlots and
+	// UnservedOwners are empty and no slot has two owners.
+	SlotsCoveredOK bool
+	// UncoveredSlots are the slots that no primary owns in the seed's view.
+	UncoveredSlots []redis.SlotRange
+	// UnservedOwners are the primaries that own slots and are flagged failing or without an address in the seed's
+	// view. `cluster_state` counts the slots of a node that is only suspected (`fail?`) or has no address as served.
+	UnservedOwners  []SlotOwnerIssue
 	ReplicaSpreadOK bool
 	// ReplicaLinksOK is true when every replica has its link to its primary up, that is, holds a
 	// complete copy of its shard. ReplicaSpreadOK only says the replicas are attached to the right
@@ -125,7 +155,7 @@ func (c *Checker) Check(ctx context.Context, nodes []Node, password string, desi
 	report.ClusterCheckOK = seed.clusterCheck.CommandCodeOutput == 0
 
 	report.MembershipOK = c.checkMembership(ctx, nodes, password, seed.clusterNodes)
-	report.SlotsCoveredOK = slotsCovered(seed.clusterNodes)
+	report.SlotsCoveredOK, report.UncoveredSlots, report.UnservedOwners = slotCoverage(seed.clusterNodes, nodeHosts(nodes))
 	report.ReplicaSpreadOK = replicaSpreadOK(seed.clusterNodes, desiredPrimaries, desiredReplicasPerPrimary)
 	report.ReplicaLinksOK, report.UnlinkedReplicas = c.checkReplicaLinks(ctx, nodes, password, seed.clusterNodes)
 	report.BalancedOK = balanced(seed.clusterNodes)
@@ -323,12 +353,7 @@ func visibleNodeIDs(nodes []redis.ClusterNode) (map[string]struct{}, bool) {
 }
 
 func hasFailingFlag(flags string) bool {
-	for _, flag := range splitFlags(flags) {
-		if _, exists := membershipFailFlags[flag]; exists {
-			return true
-		}
-	}
-	return false
+	return hasAnyFlag(flags, membershipFailFlags)
 }
 
 func splitFlags(flags string) []string {
@@ -344,45 +369,79 @@ func splitFlags(flags string) []string {
 	return filtered
 }
 
-func slotsCovered(nodes []redis.ClusterNode) bool {
-	ranges := make([]redis.SlotRange, 0)
+// slotCoverage reports whether every slot is owned by exactly one primary that serves it, the slots that no primary
+// owns, and the primaries that own slots but are flagged failing or without an address. podIPs are the addresses of
+// the pods of the cluster, which tell an owner whose pod is gone. A slot field that cannot be parsed or a slot with
+// two owners makes it false.
+func slotCoverage(nodes []redis.ClusterNode, podIPs map[string]struct{}) (bool, []redis.SlotRange, []SlotOwnerIssue) {
+	var owners [clusterTotalSlots]int
+	ok := true
+	var unserved []SlotOwnerIssue
 	for _, node := range nodes {
 		if !isPrimary(node) {
 			continue
 		}
-		parsed, err := redis.ParseOwnedSlotRanges(node.Slots)
+		ranges, err := redis.ParseOwnedSlotRanges(node.Slots)
 		if err != nil {
-			return false
+			ok = false
+			continue
 		}
-		ranges = append(ranges, parsed...)
-	}
-	if len(ranges) == 0 {
-		return false
-	}
-
-	sort.Slice(ranges, func(i, j int) bool {
-		if ranges[i].Start == ranges[j].Start {
-			return ranges[i].End < ranges[j].End
+		for _, rng := range ranges {
+			for s := rng.Start; s <= rng.End; s++ {
+				owners[s]++
+				if owners[s] > 1 {
+					ok = false
+				}
+			}
 		}
-		return ranges[i].Start < ranges[j].Start
-	})
-
-	if ranges[0].Start != 0 {
-		return false
-	}
-
-	currentEnd := -1
-	for _, rng := range ranges {
-		if rng.Start <= currentEnd {
-			return false
+		if len(ranges) == 0 || !hasAnyFlag(node.Flags, unservedOwnerFlags) {
+			continue
 		}
-		if rng.Start != currentEnd+1 {
-			return false
-		}
-		currentEnd = rng.End
+		_, pod := podIPs[node.IP]
+		unserved = append(unserved, SlotOwnerIssue{
+			ID:     node.ID,
+			IP:     node.IP,
+			Slots:  ranges,
+			NoAddr: hasAnyFlag(node.Flags, map[string]struct{}{"noaddr": {}}),
+			Pod:    node.IP != "" && pod,
+		})
 	}
 
-	return currentEnd == clusterTotalSlots-1
+	var uncovered []redis.SlotRange
+	for s := 0; s < clusterTotalSlots; s++ {
+		if owners[s] > 0 {
+			continue
+		}
+		if n := len(uncovered); n > 0 && uncovered[n-1].End == s-1 {
+			uncovered[n-1].End = s
+		} else {
+			uncovered = append(uncovered, redis.SlotRange{Start: s, End: s})
+		}
+	}
+	return ok && len(uncovered) == 0 && len(unserved) == 0, uncovered, unserved
+}
+
+// nodeHosts returns the hosts of the addresses of the nodes.
+func nodeHosts(nodes []Node) map[string]struct{} {
+	ips := make(map[string]struct{}, len(nodes))
+	for _, n := range nodes {
+		host, _, err := net.SplitHostPort(n.Addr)
+		if err != nil {
+			host = n.Addr
+		}
+		ips[host] = struct{}{}
+	}
+	return ips
+}
+
+// hasAnyFlag reports whether the CLUSTER NODES flags contain any of the given ones.
+func hasAnyFlag(flags string, want map[string]struct{}) bool {
+	for _, flag := range splitFlags(flags) {
+		if _, ok := want[flag]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func balanced(nodes []redis.ClusterNode) bool {

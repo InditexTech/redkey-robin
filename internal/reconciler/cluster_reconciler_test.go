@@ -11,10 +11,12 @@ import (
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 	"github.com/inditextech/redkey-robin/internal/config"
+	"github.com/inditextech/redkey-robin/internal/health"
 	"github.com/inditextech/redkey-robin/internal/kubernetes"
 	"github.com/inditextech/redkey-robin/internal/redis"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -491,5 +493,74 @@ func TestClusterReconciler_ReconcileAuthRotation_RotatesAndUpdatesConfigMap(t *t
 	}
 	if !found || pw != "new-pass" {
 		t.Fatalf("expected ConfigMap password 'new-pass' (found=%v), got '%s'", found, pw)
+	}
+}
+
+// A cluster with 2730 slots on a deleted node reported SlotsCovered=True with no message for three hours (#145): the
+// condition is False now, and its message says which slots, which node, and, on a persistent cluster whose node is
+// not a pod any more, how to bring it back.
+func TestApplyHealthConditions_SlotsCoveredMessage(t *testing.T) {
+	gone := health.SlotOwnerIssue{
+		ID: "3c2c49dc882af0bb26236f891a2850c6db02b50e", NoAddr: true,
+		Slots: []redis.SlotRange{{Start: 1366, End: 4095}},
+	}
+	failing := health.SlotOwnerIssue{ID: "id-2", IP: "10.0.0.2", Pod: true, Slots: []redis.SlotRange{{Start: 5000, End: 5000}}}
+	cases := []struct {
+		name      string
+		report    health.Report
+		ephemeral bool
+		want      string
+	}{
+		{"covered", health.Report{SlotsCoveredOK: true}, false, ""},
+		{
+			name:   "a persistent node whose pod is gone",
+			report: health.Report{UnservedOwners: []health.SlotOwnerIssue{gone}},
+			want: "slots 1366-4095 (2730) are owned by node 3c2c49dc882af0bb26236f891a2850c6db02b50e (no address), " +
+				"which has no address and is not a pod of the cluster; Robin keeps the slots of a node of a persistent " +
+				"cluster until it comes back with its data: bring its pod back, for instance by scaling the StatefulSet back up",
+		},
+		{
+			name:      "an ephemeral node whose pod is gone",
+			report:    health.Report{UnservedOwners: []health.SlotOwnerIssue{gone}},
+			ephemeral: true,
+			want: "slots 1366-4095 (2730) are owned by node 3c2c49dc882af0bb26236f891a2850c6db02b50e (no address), " +
+				"which has no address and is not a pod of the cluster",
+		},
+		{
+			name: "slots without owner and a failing pod",
+			report: health.Report{
+				UncoveredSlots: []redis.SlotRange{{Start: 0, End: 9}, {Start: 20, End: 20}},
+				UnservedOwners: []health.SlotOwnerIssue{failing},
+			},
+			want: "slots 0-9,20 (11) are not assigned to any primary; slots 5000 (1) are owned by node id-2 (10.0.0.2), " +
+				"which is failing",
+		},
+		{
+			name:   "more failing owners than it names",
+			report: health.Report{UnservedOwners: []health.SlotOwnerIssue{failing, failing, failing, failing, failing}},
+			want: "slots 5000 (1) are owned by node id-2 (10.0.0.2), which is failing; " +
+				"slots 5000 (1) are owned by node id-2 (10.0.0.2), which is failing; " +
+				"slots 5000 (1) are owned by node id-2 (10.0.0.2), which is failing; " +
+				"2 more primaries own slots that are not served",
+		},
+		{"slots with two owners", health.Report{}, false, "the slot ownership in CLUSTER NODES is inconsistent"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testClusterConfig(redisv1.ClusterStatusReady)
+			cfg.Spec.Ephemeral = tc.ephemeral
+			applyHealthConditions(cfg, &tc.report)
+			cond := meta.FindStatusCondition(cfg.Status.Conditions, redisv1.ConditionSlotsCovered)
+			if cond == nil {
+				t.Fatal("no SlotsCovered condition")
+			}
+			wantStatus := metav1.ConditionFalse
+			if tc.report.SlotsCoveredOK {
+				wantStatus = metav1.ConditionTrue
+			}
+			if cond.Status != wantStatus || cond.Message != tc.want {
+				t.Fatalf("SlotsCovered = %s %q, want %s %q", cond.Status, cond.Message, wantStatus, tc.want)
+			}
+		})
 	}
 }

@@ -116,3 +116,25 @@ func CountSlots(ranges []SlotRange) int {
 	}
 	return total
 }
+
+// FormatSlotRanges writes the ranges as CLUSTER NODES does, separated by commas ("0-99,200"). When there are more than
+// limit ranges it writes the first limit and "and N more"; a limit of 0 or less writes them all.
+func FormatSlotRanges(ranges []SlotRange, limit int) string {
+	shown := ranges
+	if limit > 0 && len(ranges) > limit {
+		shown = ranges[:limit]
+	}
+	parts := make([]string, 0, len(shown))
+	for _, rng := range shown {
+		if rng.Start == rng.End {
+			parts = append(parts, strconv.Itoa(rng.Start))
+		} else {
+			parts = append(parts, fmt.Sprintf("%d-%d", rng.Start, rng.End))
+		}
+	}
+	out := strings.Join(parts, ",")
+	if len(shown) < len(ranges) {
+		out += fmt.Sprintf(" and %d more", len(ranges)-len(shown))
+	}
+	return out
+}
