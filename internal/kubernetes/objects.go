@@ -565,7 +565,7 @@ func buildStatefulSet(clusterName, namespace string, config *redisv1.RedkeyConfi
 								{Name: "gossip", ContainerPort: RedisGossipPort},
 							},
 							Command:        []string{"redis-server", "/conf/redis.conf"},
-							LivenessProbe:  createProbe(15, 5),
+							LivenessProbe:  createLivenessProbe(),
 							ReadinessProbe: createProbe(10, 5),
 							VolumeMounts: []corev1.VolumeMount{
 								{Name: "config", MountPath: "/conf"},
@@ -837,6 +837,55 @@ func mergeMeta(spec, override, base map[string]string) map[string]string {
 		return nil
 	}
 	return out
+}
+
+// The liveness probe of the Redis container. A Redis whose event loop does not answer for a minute (six failures in a
+// row, one every 10 s) is restarted; a single command or a fork can block it for seconds, not for a minute.
+const (
+	livenessInitialDelaySeconds = 15
+	livenessPeriodSeconds       = 10
+	livenessTimeoutSeconds      = 5
+	livenessFailureThreshold    = 6
+	// livenessPingSeconds bounds the PING of the probe below the timeout of the probe, so that the probe itself
+	// reports why it failed and leaves no redis-cli behind.
+	livenessPingSeconds = livenessTimeoutSeconds - 1
+)
+
+// LivenessScript is the liveness probe of the Redis container: Redis is alive when it answers a PING on the given port
+// within the given seconds, whatever it answers (PONG, or an error such as NOAUTH, LOADING, MASTERDOWN or BUSY: a node
+// that needs a password, loads its data or runs a long script is alive). It is not alive when it does not answer or
+// does not accept the connection.
+//
+// A tcpSocket probe does not see a Redis whose event loop is blocked: the kernel completes the connections that Redis
+// does not accept until the listen backlog is full, which took 16 minutes in redkey-robin#147. redis-cli exits with 0
+// when Redis replies, also with an error (only -e changes that), but a failure is told apart by what it prints, not
+// by the exit code alone, so a redis-cli that exits otherwise on an error reply does not restart a live Redis. Without redis-cli in the image the probe cannot check Redis and passes; without timeout
+// the kubelet bounds the probe.
+func LivenessScript(port, seconds int) string {
+	return fmt.Sprintf(`command -v redis-cli >/dev/null 2>&1 || exit 0
+t=""
+command -v timeout >/dev/null 2>&1 && t="timeout %[2]d"
+out=$($t redis-cli -h 127.0.0.1 -p %[1]d PING 2>&1) && exit 0
+case "$out" in
+  ""|"Could not connect"*|"Error:"*)
+    echo "redis does not answer PING within %[2]ds: ${out:-no reply}"
+    exit 1
+    ;;
+esac
+exit 0
+`, port, seconds)
+}
+
+func createLivenessProbe() *corev1.Probe {
+	return &corev1.Probe{
+		ProbeHandler: corev1.ProbeHandler{
+			Exec: &corev1.ExecAction{Command: []string{"sh", "-c", LivenessScript(RedisPort, livenessPingSeconds)}},
+		},
+		InitialDelaySeconds: livenessInitialDelaySeconds,
+		PeriodSeconds:       livenessPeriodSeconds,
+		TimeoutSeconds:      livenessTimeoutSeconds,
+		FailureThreshold:    livenessFailureThreshold,
+	}
 }
 
 func createProbe(initial, period int32) *corev1.Probe {

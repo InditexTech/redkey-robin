@@ -163,6 +163,48 @@ func TestApplyStatefulSetOverride_RedisContainerResources(t *testing.T) {
 	}
 }
 
+func TestApplyStatefulSetOverride_ProbeHandlerReplacesTheBaseOne(t *testing.T) {
+	base := buildStatefulSet("test-cluster", "default", testConfig(), testOwner())
+	override := &redisv1.PartialStatefulSet{
+		Spec: &redisv1.PartialStatefulSetSpec{
+			Template: &redisv1.PartialPodTemplateSpec{
+				Spec: redisv1.PartialPodSpec{
+					Containers: []corev1.Container{{
+						Name: "redis",
+						// A handler of another type, and only a threshold for the readiness probe.
+						LivenessProbe: &corev1.Probe{
+							ProbeHandler: corev1.ProbeHandler{
+								TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt(RedisPort)},
+							},
+							FailureThreshold: 12,
+						},
+						ReadinessProbe: &corev1.Probe{PeriodSeconds: 30},
+					}},
+				},
+			},
+		},
+	}
+
+	result, err := applyStatefulSetOverride(base, override, "test-cluster", nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	c := result.Spec.Template.Spec.Containers[0]
+	liveness := c.LivenessProbe
+	if liveness.Exec != nil || liveness.TCPSocket == nil {
+		t.Fatalf("the liveness probe must have only the handler of the override, got %+v", liveness.ProbeHandler)
+	}
+	if liveness.FailureThreshold != 12 || liveness.PeriodSeconds != livenessPeriodSeconds {
+		t.Errorf("the thresholds of the override must merge with the base ones, got failure=%d period=%d",
+			liveness.FailureThreshold, liveness.PeriodSeconds)
+	}
+	readiness := c.ReadinessProbe
+	if readiness.TCPSocket == nil || readiness.PeriodSeconds != 30 {
+		t.Errorf("an override without a handler must keep the base one, got %+v", readiness)
+	}
+}
+
 func TestApplyStatefulSetOverride_SidecarKeepsRedisFirst(t *testing.T) {
 	base := buildStatefulSet("test-cluster", "default", testConfig(), testOwner())
 	override := &redisv1.PartialStatefulSet{
