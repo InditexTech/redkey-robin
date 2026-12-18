@@ -83,6 +83,9 @@ func applyStatefulSetOverride(base *appsv1.StatefulSet, override *redisv1.Partia
 
 	restoreRedisContainer(result, baseContainers)
 	restoreRequiredVolumes(result, baseVolumes)
+	if overrideSpec != nil && overrideSpec.Template != nil {
+		replaceOverriddenProbeHandlers(result, overrideSpec.Template.Spec.Containers)
+	}
 
 	// Storage is owned by the operator; only honour override-provided templates.
 	if overrideSpec == nil || len(overrideSpec.VolumeClaimTemplates) == 0 {
@@ -202,6 +205,36 @@ func restoreRedisContainer(result *appsv1.StatefulSet, baseContainers []corev1.C
 	if redisIdx != 0 {
 		containers[0], containers[redisIdx] = containers[redisIdx], containers[0]
 	}
+}
+
+// replaceOverriddenProbeHandlers gives each probe that an override sets with a handler (exec, httpGet, tcpSocket or
+// grpc) only that handler. The strategic merge combines the handler of the override with the one of the base, and a
+// probe with two handlers is invalid: an override with a tcpSocket liveness probe would otherwise add it to the exec
+// one of the Redis container. The thresholds of the override still merge with those of the base.
+func replaceOverriddenProbeHandlers(result *appsv1.StatefulSet, overrideContainers []corev1.Container) {
+	for i := range overrideContainers {
+		oc := &overrideContainers[i]
+		for j := range result.Spec.Template.Spec.Containers {
+			rc := &result.Spec.Template.Spec.Containers[j]
+			if rc.Name != oc.Name {
+				continue
+			}
+			replaceProbeHandler(rc.LivenessProbe, oc.LivenessProbe)
+			replaceProbeHandler(rc.ReadinessProbe, oc.ReadinessProbe)
+			replaceProbeHandler(rc.StartupProbe, oc.StartupProbe)
+		}
+	}
+}
+
+func replaceProbeHandler(merged, override *corev1.Probe) {
+	if merged == nil || override == nil {
+		return
+	}
+	h := override.ProbeHandler
+	if h.Exec == nil && h.HTTPGet == nil && h.TCPSocket == nil && h.GRPC == nil {
+		return
+	}
+	merged.ProbeHandler = h
 }
 
 // restoreRequiredVolumes guarantees that the operator-managed volumes ("config"
