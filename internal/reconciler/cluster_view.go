@@ -7,6 +7,7 @@ package reconciler
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/inditextech/redkey-robin/internal/redis"
@@ -73,6 +74,64 @@ func bestViewIndex(views [][]redis.ClusterNode) int {
 		}
 	}
 	return best
+}
+
+// UnservedSlotOwners reads the CLUSTER NODES of every member and returns the entries that own slots and either are
+// not one of the members (by node ID) or are flagged failing (`fail`, `fail?`) or without address (`noaddr`) in some
+// view, one per node ID. It fails when a member cannot be read: the view that is missing may be the one that lists
+// such an owner.
+//
+// `cluster_state:ok` does not tell this. A node that has just gone away (a pod being deleted) is not even `fail?`
+// until cluster-node-timeout passes, so its slots still count as served, and Redis never marks a node without an
+// address as failing. An operation that ends on `cluster_state:ok` alone can therefore end with slots on a node
+// whose pod will not come back (redkey-robin#144).
+func UnservedSlotOwners(ctx context.Context, members []*redis.Node) ([]redis.ClusterNode, error) {
+	views := make([][]redis.ClusterNode, 0, len(members))
+	for _, n := range members {
+		view, err := n.Client().GetClusterNodes(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("reading the cluster view of %s: %w", n.Name, err)
+		}
+		views = append(views, view)
+	}
+	return unservedSlotOwners(views, members), nil
+}
+
+// unservedSlotOwners is UnservedSlotOwners over views that have already been read.
+func unservedSlotOwners(views [][]redis.ClusterNode, members []*redis.Node) []redis.ClusterNode {
+	memberIDs := make(map[string]struct{}, len(members))
+	for _, n := range members {
+		memberIDs[n.ID] = struct{}{}
+	}
+	var owners []redis.ClusterNode
+	seen := make(map[string]struct{})
+	for _, view := range views {
+		for _, cn := range view {
+			if cn.ID == "" || !redis.OwnsSlots(cn.Slots) || !hasAnyFlag(cn.Flags, "master") {
+				continue
+			}
+			if _, done := seen[cn.ID]; done {
+				continue
+			}
+			_, member := memberIDs[cn.ID]
+			if member && !hasAnyFlag(cn.Flags, "fail", "fail?", "noaddr") {
+				continue
+			}
+			seen[cn.ID] = struct{}{}
+			owners = append(owners, cn)
+		}
+	}
+	return owners
+}
+
+// hasAnyFlag reports whether the comma-separated CLUSTER NODES flags contain any of the given flags.
+func hasAnyFlag(flags string, want ...string) bool {
+	for _, f := range strings.Split(flags, ",") {
+		if slices.Contains(want, f) {
+			return true
+		}
+	}
+	return false
 }
 
 // referenceView reads the CLUSTER NODES of every node and returns the most complete one, so cluster

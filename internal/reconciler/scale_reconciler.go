@@ -157,7 +157,7 @@ func (cr *ClusterReconciler) handleScalingUp(
 
 	// Phase 4: validate.
 	cr.updateSubstatus(ctx, config, redisv1.SubstatusVerifying)
-	ok, err = cr.verifyCluster(ctx, topo.reference)
+	ok, err = cr.verifyCluster(ctx, topo.reference, nodes)
 	if err != nil {
 		cr.logger.Error("Failed to verify cluster after scale up", "error", err)
 		return reconcileAfterWaitInterval, nil
@@ -726,6 +726,12 @@ func (cr *ClusterReconciler) handleScalingDown(ctx context.Context, config *redi
 	if !cr.drainScaleDownPrimaries(ctx, config, plan) {
 		return reconcileAfterWaitInterval, nil
 	}
+	// The plan and the drain only see the pods that answered. A primary that the shrink removes and whose pod is being
+	// deleted (a node drain, a fault) is not among them and may still own slots: forgetting the removed nodes and
+	// shrinking the StatefulSet now would leave those slots on a node that never comes back (redkey-robin#144).
+	if !cr.onlyKeptNodesOwnSlots(ctx, keep) {
+		return reconcileAfterWaitInterval, nil
+	}
 
 	// Phase 2: remove the surplus nodes — replicas first to avoid spurious failovers,
 	// then the now-empty primaries — propagating CLUSTER FORGET across the survivors.
@@ -761,7 +767,7 @@ func (cr *ClusterReconciler) handleScalingDown(ctx context.Context, config *redi
 		return reconcileAfterWaitInterval, nil
 	}
 	cr.updateSubstatus(ctx, config, redisv1.SubstatusVerifying)
-	ok, err := cr.verifyCluster(ctx, keep[0])
+	ok, err := cr.verifyCluster(ctx, keep[0], keep)
 	if err != nil || !ok {
 		cr.logger.Info("Cluster not yet healthy after scale down, will retry")
 		return reconcileAfterWaitInterval, nil
@@ -770,26 +776,33 @@ func (cr *ClusterReconciler) handleScalingDown(ctx context.Context, config *redi
 	return cr.finishScaling(ctx, config, keep, "scale down")
 }
 
-// completeShrunkScaleDown handles a scale-down whose surplus nodes are already gone: it makes
-// sure the StatefulSet matches the target size and verifies the cluster.
+// completeShrunkScaleDown handles a scale-down in which no pod that the shrink removes answered: either they are gone
+// or they are being deleted. It completes the scale-down only when every kept pod answers and the cluster no longer
+// gives slots to any other node; then it makes sure the StatefulSet matches the target size and verifies the cluster.
+//
+// A primary that is being deleted in the middle of its drain is not among nodes, but it still owns slots and the
+// StatefulSet, which still has the old size, recreates its pod. Shrinking the StatefulSet then would leave its slots on
+// a node that never comes back, and on a persistent cluster without replicas, whose node is never forgotten while it
+// owns slots, the cluster would stay down for them (redkey-robin#144). Waiting lets the pod come back, and the next
+// cycle drains it.
 func (cr *ClusterReconciler) completeShrunkScaleDown(
 	ctx context.Context, config *redisv1.RedkeyConfig, nodes []*redis.Node, targetTotal int,
 ) (reconcileSchedule, error) {
 	cr.updateSubstatus(ctx, config, redisv1.SubstatusVerifying)
-	if err := kubernetes.ScaleStatefulSet(ctx, cr.client, cr.clusterName, cr.namespace, int32(targetTotal)); err != nil {
-		return reconcileAfterInterval, fmt.Errorf("scaling StatefulSet down: %w", err)
-	}
-	if len(nodes) == 0 {
-		return reconcileAfterWaitInterval, nil
-	}
-	kept, ok := keptNodesAfterScaleDown(nodes, targetTotal)
+	kept, ok := keptNodesAfterScaleDown(nodes, targetTotal, cr.ordinalOf)
 	if !ok {
 		// A kept pod is down (a fault, a restart): nodes holds only the pods that answered.
 		cr.logger.Info("A kept node is not reachable yet after scale down, will retry",
 			"reachable", len(nodes), "expected", targetTotal)
 		return reconcileAfterWaitInterval, nil
 	}
-	healthy, err := cr.verifyCluster(ctx, kept[0])
+	if !cr.onlyKeptNodesOwnSlots(ctx, kept) {
+		return reconcileAfterWaitInterval, nil
+	}
+	if err := kubernetes.ScaleStatefulSet(ctx, cr.client, cr.clusterName, cr.namespace, int32(targetTotal)); err != nil {
+		return reconcileAfterInterval, fmt.Errorf("scaling StatefulSet down: %w", err)
+	}
+	healthy, err := cr.verifyCluster(ctx, kept[0], kept)
 	if err != nil || !healthy {
 		cr.logger.Info("Cluster not yet healthy after scale down, will retry")
 		return reconcileAfterWaitInterval, nil
@@ -797,13 +810,36 @@ func (cr *ClusterReconciler) completeShrunkScaleDown(
 	return cr.finishScaling(ctx, config, kept, "scale down")
 }
 
-// keptNodesAfterScaleDown returns the nodes that a scale-down keeps, the first targetTotal, and false when
-// fewer nodes than that answered: a kept pod is down, so the scale-down cannot be completed yet.
-func keptNodesAfterScaleDown(nodes []*redis.Node, targetTotal int) ([]*redis.Node, bool) {
-	if len(nodes) < targetTotal {
+// keptNodesAfterScaleDown returns the nodes that a scale-down keeps, those on the ordinals below targetTotal, and false
+// when one of those ordinals did not answer: a kept pod is down, so the scale-down cannot be completed yet. A node on
+// an ordinal that the shrink removes is never taken for a kept one, whatever its position in nodes.
+func keptNodesAfterScaleDown(nodes []*redis.Node, targetTotal int, ordinalOf func(string) int) ([]*redis.Node, bool) {
+	kept := make([]*redis.Node, 0, targetTotal)
+	for _, n := range nodes {
+		if ordinalOf(n.Name) < targetTotal {
+			kept = append(kept, n)
+		}
+	}
+	if len(kept) < targetTotal {
 		return nil, false
 	}
-	return nodes[:targetTotal], true
+	return kept, true
+}
+
+// onlyKeptNodesOwnSlots reports whether, in the view of every kept node, every slot is owned by a kept node that is not
+// failing (UnservedSlotOwners). It logs the owners that make it false, and a view that cannot be read makes it false.
+func (cr *ClusterReconciler) onlyKeptNodesOwnSlots(ctx context.Context, kept []*redis.Node) bool {
+	owners, err := UnservedSlotOwners(ctx, kept)
+	if err != nil {
+		cr.logger.Warn("Scale down: cannot check who owns the slots, will retry", "error", err)
+		return false
+	}
+	if len(owners) > 0 {
+		cr.logUnservedSlotOwners("Scale down: a node that is not kept, or that is failing, still owns slots; "+
+			"waiting for it to come back and be drained", owners)
+		return false
+	}
+	return true
 }
 
 // drainScaleDownPrimaries moves every slot off the primaries being removed (weight 0) onto
