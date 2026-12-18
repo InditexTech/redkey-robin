@@ -7,6 +7,7 @@ package health
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -162,6 +163,11 @@ func TestVisibleNodeIDs_ValidNodes(t *testing.T) {
 
 // --- slotsCovered tests ---
 
+func slotsCovered(nodes []redis.ClusterNode) bool {
+	ok, _, _ := slotCoverage(nodes, nil)
+	return ok
+}
+
 func TestSlotsCovered_OverlappingRanges(t *testing.T) {
 	// Overlapping ranges should fail
 	nodes := []redis.ClusterNode{
@@ -224,6 +230,78 @@ func TestSlotsCoveredAndBalanced_WithOpenSlotMarkers(t *testing.T) {
 	}
 	if !balanced(nodes) {
 		t.Fatal("a marker must not make the slots of its node look unbalanced")
+	}
+}
+
+// A cluster whose slots were owned by a deleted node reported SlotsCovered=True for three hours: every slot was
+// assigned, to a node flagged fail and without an address (#145). The slots of a primary that is suspected (fail?),
+// failing or without an address are not served.
+func TestSlotCoverage_UnservedOwners(t *testing.T) {
+	pods := map[string]struct{}{"10.0.0.1": {}, "10.0.0.2": {}, "10.0.0.3": {}}
+	view := func(third redis.ClusterNode) []redis.ClusterNode {
+		return []redis.ClusterNode{
+			{ID: "id-1", IP: "10.0.0.1", Flags: "myself,master", State: "connected", Slots: "0-1365 8192-12287"},
+			{ID: "id-2", IP: "10.0.0.2", Flags: "master", State: "connected", Slots: "4096-8191"},
+			third,
+			{ID: "id-4", IP: "10.0.0.4", Flags: "slave,fail", State: "disconnected", Primary: "id-2"},
+			{ID: "id-5", IP: "10.0.0.5", Flags: "master,fail", State: "disconnected"},
+		}
+	}
+	owner := func(ip, flags string) redis.ClusterNode {
+		return redis.ClusterNode{ID: "id-3", IP: ip, Flags: flags, State: "connected", Slots: "1366-4095 12288-16383"}
+	}
+	cases := []struct {
+		name       string
+		third      redis.ClusterNode
+		wantOK     bool
+		wantNoAddr bool
+		wantPod    bool
+	}{
+		{"every owner serves its slots", owner("10.0.0.3", "master"), true, false, false},
+		{"an owner that is suspected", owner("10.0.0.3", "master,fail?"), false, false, true},
+		{"an owner that is failing", owner("10.0.0.3", "master,fail"), false, false, true},
+		{"an owner whose pod is gone", owner("10.0.0.9", "master,fail"), false, false, false},
+		{"an owner without an address", owner("", "master,fail,noaddr"), false, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, uncovered, unserved := slotCoverage(view(tc.third), pods)
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v, want %v", ok, tc.wantOK)
+			}
+			if len(uncovered) != 0 {
+				t.Fatalf("every slot is assigned, got uncovered %v", uncovered)
+			}
+			if tc.wantOK {
+				if len(unserved) != 0 {
+					t.Fatalf("expected no unserved owner, got %+v", unserved)
+				}
+				return
+			}
+			want := []redis.SlotRange{{Start: 1366, End: 4095}, {Start: 12288, End: 16383}}
+			if len(unserved) != 1 || unserved[0].ID != "id-3" || !slices.Equal(unserved[0].Slots, want) ||
+				unserved[0].NoAddr != tc.wantNoAddr || unserved[0].Pod != tc.wantPod {
+				t.Fatalf("unserved = %+v, want id-3 with %v, NoAddr=%v, Pod=%v", unserved, want, tc.wantNoAddr, tc.wantPod)
+			}
+		})
+	}
+}
+
+func TestSlotCoverage_UncoveredRanges(t *testing.T) {
+	nodes := []redis.ClusterNode{
+		{ID: "id-1", Flags: "master", State: "connected", Slots: "0-100"},
+		{ID: "id-2", Flags: "master", State: "connected", Slots: "102-15999"},
+	}
+	ok, uncovered, unserved := slotCoverage(nodes, nil)
+	want := []redis.SlotRange{{Start: 101, End: 101}, {Start: 16000, End: 16383}}
+	if ok || !slices.Equal(uncovered, want) || len(unserved) != 0 {
+		t.Fatalf("got ok=%v uncovered=%v unserved=%+v, want false %v none", ok, uncovered, unserved, want)
+	}
+}
+
+func TestVisibleNodeIDs_SuspectedFlag(t *testing.T) {
+	if _, ok := visibleNodeIDs([]redis.ClusterNode{{ID: "id-1", Flags: "master,fail?", State: "connected"}}); ok {
+		t.Fatal("a node that Redis suspects (fail?) is not a healthy member")
 	}
 }
 

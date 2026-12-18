@@ -115,3 +115,23 @@ func TestParseSlotRanges_RejectsInvalidSlots(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatSlotRanges(t *testing.T) {
+	ranges := []SlotRange{{0, 99}, {200, 200}, {300, 310}, {400, 400}}
+	cases := []struct {
+		limit int
+		want  string
+	}{
+		{0, "0-99,200,300-310,400"},
+		{4, "0-99,200,300-310,400"},
+		{2, "0-99,200 and 2 more"},
+	}
+	for _, tc := range cases {
+		if got := FormatSlotRanges(ranges, tc.limit); got != tc.want {
+			t.Fatalf("FormatSlotRanges(limit %d) = %q, want %q", tc.limit, got, tc.want)
+		}
+	}
+	if got := FormatSlotRanges(nil, 5); got != "" {
+		t.Fatalf("FormatSlotRanges(nil) = %q, want empty", got)
+	}
+}
