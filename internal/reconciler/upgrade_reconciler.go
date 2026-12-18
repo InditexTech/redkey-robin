@@ -208,7 +208,7 @@ func (cr *ClusterReconciler) handleFastUpgradeFormCluster(ctx context.Context, c
 	// slot coverage) before declaring success. Immediately after CLUSTER ADDSLOTS the
 	// cluster needs a brief moment to mark all slots as covered and transition to ok;
 	// marking the config Applied prematurely surfaces a transient cluster_state:fail.
-	clusterOK, err := cr.verifyCluster(ctx, nodes[0])
+	clusterOK, err := cr.verifyCluster(ctx, nodes[0], nodes)
 	if err != nil {
 		return reconcileAfterInterval, fmt.Errorf("verifying cluster after fast upgrade: %w", err)
 	}

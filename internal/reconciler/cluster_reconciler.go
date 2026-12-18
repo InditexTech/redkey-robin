@@ -418,7 +418,7 @@ func (cr *ClusterReconciler) formCluster(ctx context.Context, config *redisv1.Re
 	}
 
 	// Step 4: Verify cluster state
-	clusterOK, err := cr.verifyCluster(ctx, nodes[0])
+	clusterOK, err := cr.verifyCluster(ctx, nodes[0], nodes)
 	if err != nil {
 		cr.logger.Error("Failed to verify cluster", "error", err)
 		return false
@@ -722,7 +722,10 @@ func (cr *ClusterReconciler) clusterAlreadyFormed(ctx context.Context, config *r
 	return primariesWithSlots == expectedPrimaries && replicas == expectedReplicas, nil
 }
 
-func (cr *ClusterReconciler) verifyCluster(ctx context.Context, seedNode *redis.Node) (bool, error) {
+// verifyCluster reports whether the cluster that an operation leaves is complete: the seed reports cluster_state:ok
+// with every slot covered, and every slot owner in its view is one of members and is not failing or without address
+// (UnservedSlotOwners). members are the nodes that the operation leaves in the cluster.
+func (cr *ClusterReconciler) verifyCluster(ctx context.Context, seedNode *redis.Node, members []*redis.Node) (bool, error) {
 	info, err := seedNode.Client().GetClusterInfo(ctx)
 	if err != nil {
 		return false, err
@@ -737,7 +740,22 @@ func (cr *ClusterReconciler) verifyCluster(ctx context.Context, seedNode *redis.
 			"slotsOK", info.SlotsOK, "expected", clusterTotalSlots)
 		return false, nil
 	}
+	view, err := seedNode.Client().GetClusterNodes(ctx)
+	if err != nil {
+		return false, err
+	}
+	if owners := unservedSlotOwners([][]redis.ClusterNode{view}, members); len(owners) > 0 {
+		cr.logUnservedSlotOwners("Slots are owned by a node that is failing or is not a pod of the cluster", owners)
+		return false, nil
+	}
 	return true, nil
+}
+
+// logUnservedSlotOwners logs each owner that UnservedSlotOwners returned.
+func (cr *ClusterReconciler) logUnservedSlotOwners(msg string, owners []redis.ClusterNode) {
+	for _, o := range owners {
+		cr.logger.Info(msg, "nodeID", o.ID, "addr", o.Addr, "flags", o.Flags, "slots", o.Slots)
+	}
 }
 
 // --- Status updates ---

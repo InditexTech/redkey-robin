@@ -7,6 +7,7 @@ package reconciler
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
@@ -156,7 +157,9 @@ func TestHandleScalingUp_RoutedViaReconcile(t *testing.T) {
 
 // --- handleScalingDown ---
 
-func TestHandleScalingDown_ShrinksStatefulSetWhenNodesAlreadyGone(t *testing.T) {
+// With no pod answering nothing says that the pods the shrink removes own no slots, so the StatefulSet is left alone:
+// shrinking it would delete them for good (#144).
+func TestHandleScalingDown_DoesNotShrinkWithoutTheKeptNodes(t *testing.T) {
 	cfg := scalingTestConfig(redisv1.ClusterStatusScalingDown, 3, 0)
 	owner := testOwnerCluster()
 	sts := makeStatefulSet(5) // larger than target, no pods
@@ -181,8 +184,8 @@ func TestHandleScalingDown_ShrinksStatefulSetWhenNodesAlreadyGone(t *testing.T) 
 	if err != nil {
 		t.Fatalf("unexpected error reading replicas: %v", err)
 	}
-	if replicas != 3 {
-		t.Fatalf("expected StatefulSet scaled down to 3, got %d", replicas)
+	if replicas != 5 {
+		t.Fatalf("expected the StatefulSet to keep its 5 replicas, got %d", replicas)
 	}
 }
 
@@ -262,25 +265,49 @@ func TestHandleFastScaling_RecreatesObjectsWhenMissing(t *testing.T) {
 // --- keptNodesAfterScaleDown ---
 
 // A kept pod that is down is not in nodes, which holds only the pods that answered: the scale-down cannot be
-// completed with fewer nodes than the target, and slicing them used to panic.
+// completed without it, and slicing the nodes used to panic (#125). The kept nodes are those on the surviving
+// ordinals, not the first ones that answered: with a kept pod down and a removed one still answering, the removed
+// one was taken for a kept one (#144).
 func TestKeptNodesAfterScaleDown(t *testing.T) {
-	nodes := func(n int) []*redis.Node {
-		out := make([]*redis.Node, 0, n)
-		for i := range n {
-			out = append(out, redis.NewNode(fmt.Sprintf("node-%d", i), fmt.Sprintf("10.0.0.%d:6379", i), ""))
+	cr := NewClusterReconciler(nil, "test-cluster", "default", config.NewRuntimeConfig())
+	nodes := func(ordinals ...int) []*redis.Node {
+		out := make([]*redis.Node, 0, len(ordinals))
+		for _, i := range ordinals {
+			out = append(out, redis.NewNode(fmt.Sprintf("test-cluster-%d", i), fmt.Sprintf("10.0.0.%d:6379", i), ""))
+		}
+		return out
+	}
+	names := func(ns []*redis.Node) []string {
+		out := make([]string, 0, len(ns))
+		for _, n := range ns {
+			out = append(out, n.Name)
 		}
 		return out
 	}
 
-	if kept, ok := keptNodesAfterScaleDown(nodes(2), 3); ok || kept != nil {
-		t.Fatalf("with a kept node down the scale-down cannot complete, got %d nodes (ok=%v)", len(kept), ok)
+	cases := []struct {
+		name     string
+		ordinals []int
+		wantOK   bool
+		want     []string
+	}{
+		{"no node answered", nil, false, nil},
+		{"a kept node is down", []int{0, 1}, false, nil},
+		{"a kept node is down and a removed one answers", []int{0, 2, 3}, false, nil},
+		{"every kept node answers", []int{0, 1, 2}, true, []string{"test-cluster-0", "test-cluster-1", "test-cluster-2"}},
+		{"a removed node still answers", []int{0, 1, 2, 3}, true,
+			[]string{"test-cluster-0", "test-cluster-1", "test-cluster-2"}},
 	}
-	if kept, ok := keptNodesAfterScaleDown(nodes(3), 3); !ok || len(kept) != 3 {
-		t.Fatalf("with every kept node reachable it completes with them, got %d nodes (ok=%v)", len(kept), ok)
-	}
-	all := nodes(4)
-	if kept, ok := keptNodesAfterScaleDown(all, 3); !ok || len(kept) != 3 || kept[2] != all[2] {
-		t.Fatalf("it keeps the first nodes, got %d nodes (ok=%v)", len(kept), ok)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kept, ok := keptNodesAfterScaleDown(nodes(tc.ordinals...), 3, cr.ordinalOf)
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v, want %v (kept %v)", ok, tc.wantOK, names(kept))
+			}
+			if !slices.Equal(names(kept), tc.want) {
+				t.Fatalf("kept = %v, want %v", names(kept), tc.want)
+			}
+		})
 	}
 }
 
