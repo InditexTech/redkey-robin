@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,12 +34,30 @@ var (
 type MigrationTask struct {
 	ID    string
 	State string
+	// Operation is "import" on the node that imports the slots and "migrate" on the node they come from.
+	Operation string
+	Slots     string
+	// Source and Dest are the IDs of the nodes the slots move between. A task resolves its source again from the
+	// owner of the slots when it retries, so after a failover it imports from the promoted replica.
+	Source    string
+	Dest      string
+	LastError string
+	Retries   int
 }
 
 // Terminal reports whether the task is over: the only states redis-cli waits for are completed and canceled, and a
 // task that failed is retried by Redis, so it is still running.
 func (t MigrationTask) Terminal() bool {
 	return t.State == "completed" || t.State == "canceled"
+}
+
+// ClusterMigrationCancel cancels a slot migration task on this node. Cancelling it on the node that migrates the slots
+// does not stop the node that imports them, which keeps retrying until it is cancelled there.
+func (c *Client) ClusterMigrationCancel(ctx context.Context, id string) error {
+	if err := c.client.Do(ctx, "CLUSTER", "MIGRATION", "CANCEL", "ID", id).Err(); err != nil {
+		return fmt.Errorf("CLUSTER MIGRATION CANCEL ID %s on %s: %w", id, c.addr, err)
+	}
+	return nil
 }
 
 // ClusterMigrationTasks returns the slot migration tasks that this node knows, which are those it is the source or the
@@ -73,7 +92,11 @@ func parseMigrationTasks(reply any) []MigrationTask {
 			}
 		}
 		if id := fields["id"]; id != "" {
-			tasks = append(tasks, MigrationTask{ID: id, State: fields["state"]})
+			retries, _ := strconv.Atoi(fields["retries"])
+			tasks = append(tasks, MigrationTask{
+				ID: id, State: fields["state"], Operation: fields["operation"], Slots: fields["slots"],
+				Source: fields["source"], Dest: fields["dest"], LastError: fields["last_error"], Retries: retries,
+			})
 		}
 	}
 	return tasks

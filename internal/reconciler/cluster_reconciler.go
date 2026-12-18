@@ -37,6 +37,7 @@ type ClusterReconciler struct {
 	runtimeConfig    *robinconfig.RuntimeConfig
 	logger           *slog.Logger
 	healthReconciler *HealthReconciler
+	orphans          *OrphanMigrations
 }
 
 // NewClusterReconciler creates a new ClusterReconciler.
@@ -66,6 +67,7 @@ func NewClusterReconciler(c client.Client, clusterName, namespace string, runtim
 		runtimeConfig:    runtimeConfig,
 		logger:           logger,
 		healthReconciler: healthReconciler,
+		orphans:          NewOrphanMigrations(orphanMigrationLimit, logger),
 	}
 }
 
@@ -91,6 +93,7 @@ func (cr *ClusterReconciler) ReconcileCluster(ctx context.Context, targetConfig 
 	if targetConfig.Spec.Ephemeral {
 		cr.recreateRestartedPods(ctx, targetConfig)
 	}
+	cr.sweepOrphanMigrations(ctx, targetConfig)
 
 	switch targetConfig.Status.Status {
 	case "":
@@ -128,6 +131,28 @@ func (cr *ClusterReconciler) ReconcileCluster(ctx context.Context, targetConfig 
 		cr.logger.Info("Unhandled cluster status, skipping", "status", targetConfig.Status.Status)
 		return reconcileAfterInterval, nil
 	}
+}
+
+// sweepOrphanMigrations cancels the slot migration tasks that have kept failing (see OrphanMigrations). It runs at the
+// start of every cycle, before any rebalance of the cycle, and does nothing while the cluster is in maintenance or being
+// scaled to zero.
+func (cr *ClusterReconciler) sweepOrphanMigrations(ctx context.Context, config *redisv1.RedkeyConfig) {
+	if cr.orphans == nil {
+		return
+	}
+	switch config.Status.Status {
+	case redisv1.ClusterStatusMaintenance, redisv1.ClusterStatusScalingToZero:
+		return
+	}
+	podAddrs, err := kubernetes.GetServingPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
+	if err != nil || len(podAddrs) == 0 {
+		return
+	}
+	addrs := make([]string, 0, len(podAddrs))
+	for _, addr := range podAddrs {
+		addrs = append(addrs, addr)
+	}
+	cr.orphans.Sweep(ctx, addrs, cr.getPassword(ctx, config))
 }
 
 // recreateRestartedPods deletes the pods of an ephemeral cluster whose Redis container was restarted in

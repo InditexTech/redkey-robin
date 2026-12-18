@@ -23,7 +23,7 @@ func TestParseMigrationTasks_ReadsBothProtocols(t *testing.T) {
 		[]any{"id", "aaa", "slots", "0-10", "state", "completed"},
 		[]any{"id", "bbb", "state", "streaming"},
 	}
-	want := []MigrationTask{{ID: "aaa", State: "completed"}, {ID: "bbb", State: "streaming"}}
+	want := []MigrationTask{{ID: "aaa", State: "completed", Slots: "0-10"}, {ID: "bbb", State: "streaming"}}
 
 	for name, reply := range map[string]any{"RESP3": resp3, "RESP2": resp2} {
 		got := parseMigrationTasks(reply)
@@ -95,6 +95,21 @@ func TestStallDetector(t *testing.T) {
 			t.Fatal("it must stall a minute after the last activity")
 		}
 	})
+}
+
+func TestParseMigrationTasks_ReadsEveryField(t *testing.T) {
+	reply := []any{[]any{
+		"id", "496d", "slots", "200-300", "source", "8b8e", "dest", "d826", "operation", "import", "state", "failed",
+		"last_error", "Main channel - Failed to sync with source node: Connection refused", "retries", "4",
+		"create_time", "1797599065651",
+	}}
+	want := MigrationTask{
+		ID: "496d", State: "failed", Operation: "import", Slots: "200-300", Source: "8b8e", Dest: "d826",
+		LastError: "Main channel - Failed to sync with source node: Connection refused", Retries: 4,
+	}
+	if got := parseMigrationTasks(reply); len(got) != 1 || got[0] != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
 }
 
 // withStallWatch makes the watch quick for a test and restores it afterwards.
