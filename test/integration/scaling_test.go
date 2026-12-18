@@ -5,6 +5,8 @@
 package integration_test
 
 import (
+	"time"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -174,7 +176,9 @@ var _ = Describe("Cluster Scaling (integration)", func() {
 	})
 
 	Describe("Scale down", func() {
-		It("shrinks the StatefulSet to the new node count when primaries decrease", func() {
+		// With no Redis pod answering nothing says that the pods the shrink removes own no slots, so the StatefulSet
+		// keeps its size: shrinking it would delete them for good (redkey-robin#144).
+		It("keeps the StatefulSet while no kept pod answers when primaries decrease", func() {
 			scalingOwner(3, 0, nil)
 			scalingStatefulSet(6)
 			createAppliedConfig("scale-down-1", 6, 0)
@@ -182,9 +186,9 @@ var _ = Describe("Cluster Scaling (integration)", func() {
 			startScalingReconciler()
 
 			expectConfigStatus("scale-down-2", redisv1.ClusterStatusScalingDown)
-			// With no live Redis pods the handler observes zero current nodes and shrinks
-			// the StatefulSet straight to the target size.
-			expectStatefulSetReplicas(3)
+			Consistently(func(g Gomega) {
+				g.Expect(statefulSetReplicas(g)).To(Equal(int32(6)))
+			}, 5*time.Second, interval).Should(Succeed())
 		})
 	})
 

@@ -5,6 +5,7 @@
 package reconciler
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/inditextech/redkey-robin/internal/redis"
@@ -92,6 +93,81 @@ func TestBestViewIndex(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := bestViewIndex(tc.views); got != tc.want {
 				t.Fatalf("bestViewIndex = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// A scale-down completed while a primary that it removes still owned slots: the pod was being deleted, so it was not
+// among the nodes, and cluster_state was still ok because the node was not even fail? yet (#144).
+func TestUnservedSlotOwners(t *testing.T) {
+	owner := func(id, flags, slots string) redis.ClusterNode {
+		return redis.ClusterNode{ID: id, Flags: flags, Slots: slots}
+	}
+	members := []*redis.Node{{Name: "c-0", ID: "a"}, {Name: "c-1", ID: "b"}, {Name: "c-2", ID: "c"}}
+	healthy := []redis.ClusterNode{
+		owner("a", "myself,master", "0-5460"), owner("b", "master", "5461-10922"), owner("c", "master", "10923-16383"),
+		owner("r", "slave", ""),
+	}
+	ids := func(owners []redis.ClusterNode) []string {
+		out := make([]string, 0, len(owners))
+		for _, o := range owners {
+			out = append(out, o.ID)
+		}
+		return out
+	}
+
+	cases := []struct {
+		name  string
+		views [][]redis.ClusterNode
+		want  []string
+	}{
+		{"every owner is a healthy member", [][]redis.ClusterNode{healthy, healthy}, []string{}},
+		{
+			name: "a removed primary that is still connected owns slots",
+			views: [][]redis.ClusterNode{{
+				owner("a", "myself,master", "0-4095"), owner("b", "master", "5461-10922"),
+				owner("c", "master", "10923-16383"), owner("d", "master", "4096-5460"),
+			}},
+			want: []string{"d"},
+		},
+		{
+			name: "only one view still lists the removed owner",
+			views: [][]redis.ClusterNode{healthy, {
+				owner("a", "master", "0-4095"), owner("b", "myself,master", "5461-10922"),
+				owner("c", "master", "10923-16383"), owner("d", "master", "4096-5460"),
+			}},
+			want: []string{"d"},
+		},
+		{
+			name: "a member that owns slots is failing or has no address",
+			views: [][]redis.ClusterNode{{
+				owner("a", "myself,master", "0-5460"), owner("b", "master,fail?", "5461-10922"),
+				owner("c", "master,noaddr", "10923-16383"),
+			}, {
+				owner("a", "master,fail", "0-5460"), owner("b", "myself,master", "5461-10922"),
+			}},
+			want: []string{"b", "c", "a"},
+		},
+		{
+			name: "failing replicas and slotless primaries are not owners",
+			views: [][]redis.ClusterNode{append(slices.Clone(healthy),
+				owner("x", "slave,fail", ""), owner("y", "master,fail,noaddr", ""), owner("z", "master", "[100-<-a]"))},
+			want: []string{},
+		},
+		{
+			name: "an owner listed by several views is returned once",
+			views: [][]redis.ClusterNode{
+				append(slices.Clone(healthy[1:]), owner("d", "master,fail", "0-5460")),
+				append(slices.Clone(healthy[1:]), owner("d", "master,fail", "0-5460")),
+			},
+			want: []string{"d"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ids(unservedSlotOwners(tc.views, members)); !slices.Equal(got, tc.want) {
+				t.Fatalf("unservedSlotOwners = %v, want %v", got, tc.want)
 			}
 		})
 	}
