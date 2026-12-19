@@ -45,6 +45,10 @@ and its purpose.
 - Be sure to link the corresponding issue in your pull request to maintain proper tracking of contributions.
 - Remember to add license and copyright information following the [REUSE Specification](https://reuse.software/spec/#copyright-and-licensing-information).
 
+## Tests and lint
+
+Major new functionality must include automated tests for the new behavior. For code changes, run `make lint` and `make test-all` before opening a pull request. See the [testing instructions](./AGENTS.md#testing-instructions) for prerequisites and commands.
+
 ## Development
 
 For development, build, deployment, and debugging workflows, follow the [Redkey Operator developer guide](https://github.com/InditexTech/redkey-operator/blob/main/docs/developer-guide/development-guide.md), which covers both projects.
