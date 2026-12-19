@@ -124,6 +124,8 @@ make docker-buildx             # cross-platform build (linux/amd64 + linux/arm64
 
 Override the image tag with `IMG=<registry>/<name>:<tag>`.
 
+The base images (`golang`, `debian`) and the frontend of the `# syntax` line are pinned by digest, and refreshed by hand (the `Dockerfile` says how; Dependabot only takes security updates in this repository). The `golang` image only bootstraps the build: `GOTOOLCHAIN=go${GOLANG_VERSION}` makes `go` download that exact toolchain and a guard fails the build if the Go in use is another one, so `GOLANG_VERSION` (`Makefile` and `ARG` of the `Dockerfile`) is the only place that sets the Go version of the image.
+
 The image bundles a `redis-cli` built from a pinned Redis version, controlled by `REDIS_CLIENT_VERSION` in the `Makefile` (with a matching default `ARG REDIS_CLIENT_VERSION` in the `Dockerfile`). Whenever the Redis server version is bumped in the samples or Helm charts, align `REDIS_CLIENT_VERSION` to the same version so the bundled `redis-cli` matches the deployed Redis server. Likewise, keep the `defaultRedisImage` fallback in `internal/kubernetes/objects.go` (used when a cluster does not specify an image) aligned with that same Redis version.
 
 ### Fast verification
