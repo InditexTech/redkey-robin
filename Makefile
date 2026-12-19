@@ -205,11 +205,13 @@ docker-push: ##	Push docker image (uses `${IMG}` image name).
 # To adequately provide solutions that are compatible with multiple platforms, you should consider using this option.
 PLATFORMS ?= linux/amd64,linux/arm64
 .PHONY: docker-buildx
+# A failed build or push fails the target, and the builder is removed anyway: a leading `-` on the build made make
+# ignore its failure, and the release went on without the image.
 docker-buildx: test-all ## Build and push docker image for the manager for cross-platform support
 	- $(CONTAINER_TOOL) buildx create --name redkey-robin-builder
 	$(CONTAINER_TOOL) buildx use redkey-robin-builder
-	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) --annotation "index:org.opencontainers.image.description=Redkey Robin" --build-context redkey-operator=$(abspath $(OPERATOR_DIR)) --build-arg VERSION=$(VERSION) --tag ${IMG} --tag $(IMAGE_TAG_BASE):latest .
-	- $(CONTAINER_TOOL) buildx rm redkey-robin-builder
+	status=0; $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) --annotation "index:org.opencontainers.image.description=Redkey Robin" --build-context redkey-operator=$(abspath $(OPERATOR_DIR)) --build-arg VERSION=$(VERSION) --tag ${IMG} --tag $(IMAGE_TAG_BASE):latest . || status=$$?; \
+	$(CONTAINER_TOOL) buildx rm redkey-robin-builder; exit $$status
 
 
 ##@ Dependencies
