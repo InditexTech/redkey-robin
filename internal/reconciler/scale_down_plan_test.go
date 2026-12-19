@@ -54,13 +54,15 @@ func TestPlanScaleDown(t *testing.T) {
 	cases := []struct {
 		name                          string
 		nodes                         []*redis.Node
-		primaries, total              int
+		primaries, r, total           int
 		keep, drain, failover, remove []string
 		replicas                      []string
+		attach                        []string // "node>primary"
 		wantErr                       bool
 	}{
 		{
 			name:      "canonical 3P/1R to 2P/1R",
+			r:         1,
 			nodes:     scaleDownLayout("0:M", "1:M", "2:M", "3:R0", "4:R1", "5:R2"),
 			primaries: 2, total: 4,
 			keep: []string{"c-0", "c-1"}, drain: []string{"c-2"}, replicas: []string{"c-2", "c-3"},
@@ -68,6 +70,7 @@ func TestPlanScaleDown(t *testing.T) {
 		},
 		{
 			name:      "primaries on removed ordinals are failed over to surviving replicas first",
+			r:         1,
 			nodes:     scaleDownLayout("0:M", "1:R4", "2:R5", "3:R0", "4:M", "5:M"),
 			primaries: 2, total: 4,
 			keep: []string{"c-0"}, drain: []string{"c-5"}, failover: []string{"c-1"},
@@ -75,6 +78,7 @@ func TestPlanScaleDown(t *testing.T) {
 		},
 		{
 			name:      "after the failover, the shard on the removed ordinal is drained",
+			r:         1,
 			nodes:     scaleDownLayout("0:M", "1:M", "2:R5", "3:R0", "4:R1", "5:M"),
 			primaries: 2, total: 4,
 			keep: []string{"c-0", "c-1"}, drain: []string{"c-5"}, replicas: []string{"c-2", "c-3"},
@@ -82,6 +86,7 @@ func TestPlanScaleDown(t *testing.T) {
 		},
 		{
 			name:      "replicas only: 3P/2R to 3P/1R with a primary on a removed ordinal",
+			r:         1,
 			nodes:     scaleDownLayout("0:M", "1:M", "2:R8", "3:R0", "4:R0", "5:R1", "6:R1", "7:R8", "8:M"),
 			primaries: 3, total: 6,
 			keep: []string{"c-0", "c-1"}, failover: []string{"c-2"},
@@ -89,12 +94,14 @@ func TestPlanScaleDown(t *testing.T) {
 		},
 		{
 			name:      "an empty primary that survives becomes a replica",
+			r:         1,
 			nodes:     scaleDownLayout("0:M", "1:M", "2:E", "3:R0", "4:R1"),
 			primaries: 2, total: 4,
 			keep: []string{"c-0", "c-1"}, replicas: []string{"c-2", "c-3"}, remove: []string{"c-4"},
 		},
 		{
 			name:      "a kept shard without any surviving pod cannot be kept",
+			r:         1,
 			nodes:     scaleDownLayout("0:M", "1:R0", "2:M", "3:R2"),
 			primaries: 2, total: 2,
 			wantErr: true,
@@ -104,6 +111,7 @@ func TestPlanScaleDown(t *testing.T) {
 			// back empty after its pod was lost) is the only way to reach the target: the slots of the
 			// removed ordinals move onto it (Robin#116).
 			name:      "a surviving primary without slots is kept when too few survivors own slots",
+			r:         0,
 			nodes:     scaleDownLayout("0:M", "1:M", "2:E", "3:M", "4:M", "5:M", "6:M", "7:M", "8:M", "9:M"),
 			primaries: 3, total: 3,
 			keep:  []string{"c-0", "c-1", "c-2"},
@@ -111,6 +119,7 @@ func TestPlanScaleDown(t *testing.T) {
 		},
 		{
 			name:      "several surviving primaries without slots are kept, lowest ordinals first",
+			r:         0,
 			nodes:     scaleDownLayout("0:E", "1:M", "2:E", "3:M", "4:M"),
 			primaries: 3, total: 3,
 			keep:  []string{"c-0", "c-1", "c-2"},
@@ -118,15 +127,41 @@ func TestPlanScaleDown(t *testing.T) {
 		},
 		{
 			name:      "a shard that a surviving replica can keep is preferred to a primary without slots",
+			r:         1,
 			nodes:     scaleDownLayout("0:M", "1:E", "2:R3", "3:M", "4:R0"),
 			primaries: 2, total: 3,
 			keep: []string{"c-0"}, failover: []string{"c-2"},
 			replicas: []string{"c-1"}, remove: []string{"c-3", "c-4"},
 		},
+		{
+			// Run 50189930533 (redkey-robin#148): 3P/2R to 3P/1R, the primary of a shard and both its replicas are on
+			// removed ordinals, and a surviving pod came back empty. It takes the shard by replication; no slot moves.
+			name:      "replicas only: a shard with no surviving pod is handed to a surviving empty primary",
+			nodes:     scaleDownLayout("0:M", "1:M", "2:E", "3:R0", "4:R1", "5:R0", "6:R7", "7:M", "8:R7"),
+			primaries: 3, r: 1, total: 6,
+			keep: []string{"c-0", "c-1"}, attach: []string{"c-2>c-7"},
+			replicas: []string{"c-3", "c-4", "c-5"}, remove: []string{"c-6", "c-7", "c-8"},
+		},
+		{
+			// Once attached, the empty pod is a surviving replica of the shard: the next pass fails it over.
+			name:      "replicas only: the attached pod is then promoted",
+			nodes:     scaleDownLayout("0:M", "1:M", "2:R7", "3:R0", "4:R1", "5:R0", "6:R7", "7:M", "8:R7"),
+			primaries: 3, r: 1, total: 6,
+			keep: []string{"c-0", "c-1"}, failover: []string{"c-2"},
+			replicas: []string{"c-3", "c-4", "c-5"}, remove: []string{"c-6", "c-7", "c-8"},
+		},
+		{
+			// Fewer primaries: the shards past the target are still drained, onto the kept ones.
+			name:      "a scale-down of primaries attaches the kept shard and drains the dropped one",
+			nodes:     scaleDownLayout("0:M", "1:E", "2:R0", "3:R0", "4:R5", "5:M", "6:M", "7:R6"),
+			primaries: 2, r: 1, total: 4,
+			keep: []string{"c-0"}, attach: []string{"c-1>c-5"}, drain: []string{"c-6"},
+			replicas: []string{"c-2", "c-3"}, remove: []string{"c-4", "c-5", "c-7"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			p := planScaleDown(tc.nodes, tc.primaries, tc.total, testOrdinalOf)
+			p := planScaleDown(tc.nodes, tc.primaries, tc.r, tc.total, testOrdinalOf)
 			if (p.err != nil) != tc.wantErr {
 				t.Fatalf("err = %v, wantErr %v", p.err, tc.wantErr)
 			}
@@ -149,6 +184,13 @@ func TestPlanScaleDown(t *testing.T) {
 			check("failovers", p.failovers, tc.failover)
 			check("keepReplicas", p.keepReplicas, tc.replicas)
 			check("removeReplicas", p.removeReplicas, tc.remove)
+			attaches := make([]string, 0, len(p.attaches))
+			for _, a := range p.attaches {
+				attaches = append(attaches, a.node.Name+">"+a.owner.Name)
+			}
+			if want := tc.attach; fmt.Sprint(attaches) != fmt.Sprint(append([]string{}, want...)) {
+				t.Errorf("attaches = %v, want %v", attaches, want)
+			}
 		})
 	}
 }

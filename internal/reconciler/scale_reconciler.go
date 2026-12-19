@@ -6,6 +6,7 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -444,8 +445,17 @@ type scaleDownPlan struct {
 	// failovers are surviving replicas to promote, with a coordinated failover, because the primary
 	// of their (kept) shard sits on an ordinal the shrink deletes. They run before any drain.
 	failovers []*redis.Node
+	// attaches hand a kept shard that has no pod on a surviving ordinal to a surviving primary without slots by
+	// replication: the pod becomes a replica of the shard's primary, and once it is synced the shard is one with a
+	// surviving replica, which a coordinated failover moves onto it (redkey-robin#148). They run before any drain.
+	attaches []scaleDownAttach
 	// err reports a layout the scale-down cannot reach without losing a shard's data.
 	err error
+}
+
+// scaleDownAttach makes node a replica of owner, the primary of a kept shard that has no pod on a surviving ordinal.
+type scaleDownAttach struct {
+	node, owner *redis.Node
 }
 
 // countWithoutSlots returns how many of the nodes own no slots.
@@ -453,29 +463,79 @@ func countWithoutSlots(nodes []*redis.Node) int {
 	return len(slices.DeleteFunc(slices.Clone(nodes), func(n *redis.Node) bool { return redis.OwnsSlots(n.Slots) }))
 }
 
+// scaleDownShard is a shard of planScaleDown: its primary, its replicas, how it can be kept (0: its primary survives,
+// 1: a replica survives, 2: nothing survives) and its lowest ordinal.
+type scaleDownShard struct {
+	owner    *redis.Node
+	replicas []*redis.Node
+	class    int
+	minOrd   int
+}
+
+// completeWithEmptySurvivors completes the kept shards of a plan with the surviving primaries without slots, when the
+// shards that can be kept as they are (kept of them) are fewer than targetPrimaries. With replicas, each takes one of
+// the unservable shards by replication (attaches); otherwise, or when there are more of them, it receives slots in the
+// drain. It records an error when there are too few.
+func (p *scaleDownPlan) completeWithEmptySurvivors(
+	unservable []*scaleDownShard, keep map[*redis.Node]bool, kept, targetPrimaries, replicasPerPrimary, targetTotal int,
+	survives func(*redis.Node) bool, ordinalOf func(string) int,
+) {
+	first := unservable[0]
+	var empty []*redis.Node
+	for _, n := range p.currentPrimaries {
+		if !redis.OwnsSlots(n.Slots) && survives(n) {
+			empty = append(empty, n)
+		}
+	}
+	slices.SortStableFunc(empty, func(a, b *redis.Node) int { return ordinalOf(a.Name) - ordinalOf(b.Name) })
+	// A change of replicas must not move slots (redkey-robin#148): with replicas, a surviving primary without
+	// slots takes a whole shard by replication and failover, as a surviving replica of it would. A cluster
+	// without replicas drains instead: a replica there could take the shard over by itself while its primary
+	// is cut off, and the writes that the primary acknowledged meanwhile would be lost (redkey-robin#130).
+	if replicasPerPrimary > 0 {
+		for len(unservable) > 0 && len(empty) > 0 && kept < targetPrimaries {
+			sh, n := unservable[0], empty[0]
+			unservable, empty = unservable[1:], empty[1:]
+			p.attaches = append(p.attaches, scaleDownAttach{node: n, owner: sh.owner})
+			p.drainPrimaries = slices.DeleteFunc(p.drainPrimaries, func(d *redis.Node) bool { return d == sh.owner })
+			keep[n] = true
+			kept++
+		}
+	}
+	for _, n := range empty {
+		if kept >= targetPrimaries {
+			break
+		}
+		p.keepPrimaries = append(p.keepPrimaries, n)
+		keep[n] = true
+		kept++
+	}
+	if kept < targetPrimaries {
+		p.err = fmt.Errorf("no pod of the shard served by %s survives the scale-down to %d pods, "+
+			"and there is no surviving primary without slots to take its slots", first.owner.Name, targetTotal)
+	}
+}
+
 // planScaleDown classifies nodes by their current role and decides which shards survive. Decisions
 // are topology-aware, not ordinal-based, to handle clusters where failovers have shuffled roles, but
 // they respect which ordinals survive the shrink. Shards are kept in this order: those whose primary
 // survives, then those with a surviving replica (which is promoted first), lowest ordinals first, and,
-// only when that leaves too few, the surviving primaries without slots, which receive the slots of
-// the dropped shards.
-func planScaleDown(nodes []*redis.Node, targetPrimaries, targetTotal int, ordinalOf func(string) int) scaleDownPlan {
+// only when that leaves too few, the surviving primaries without slots. In a cluster with replicas such a
+// primary takes a shard that has no pod on a surviving ordinal by replication (attaches), so no slot moves;
+// otherwise, or when there are more of them than such shards, it receives the slots of the dropped shards.
+func planScaleDown(
+	nodes []*redis.Node, targetPrimaries, replicasPerPrimary, targetTotal int, ordinalOf func(string) int,
+) scaleDownPlan {
 	var p scaleDownPlan
 	survives := func(n *redis.Node) bool { return ordinalOf(n.Name) < targetTotal }
 
-	type shard struct {
-		owner    *redis.Node
-		replicas []*redis.Node
-		class    int // 0: primary survives, 1: a replica survives, 2: nothing survives
-		minOrd   int
-	}
-	var shards []*shard
-	byID := map[string]*shard{}
+	var shards []*scaleDownShard
+	byID := map[string]*scaleDownShard{}
 	for _, n := range nodes {
 		if n.IsPrimary() {
 			p.currentPrimaries = append(p.currentPrimaries, n)
 			if redis.OwnsSlots(n.Slots) {
-				sh := &shard{owner: n, minOrd: ordinalOf(n.Name)}
+				sh := &scaleDownShard{owner: n, minOrd: ordinalOf(n.Name)}
 				shards = append(shards, sh)
 				byID[n.ID] = sh
 			}
@@ -499,7 +559,7 @@ func planScaleDown(nodes []*redis.Node, targetPrimaries, targetTotal int, ordina
 			sh.class = 2
 		}
 	}
-	slices.SortStableFunc(shards, func(a, b *shard) int {
+	slices.SortStableFunc(shards, func(a, b *scaleDownShard) int {
 		if a.class != b.class {
 			return a.class - b.class
 		}
@@ -508,9 +568,10 @@ func planScaleDown(nodes []*redis.Node, targetPrimaries, targetTotal int, ordina
 
 	keep := map[*redis.Node]bool{}
 	kept := 0
-	// unservable is the first shard that has no pod on a surviving ordinal. Its slots can only be kept
-	// by moving them onto another primary, so it is dropped (drained) like the shards past the target.
-	var unservable *shard
+	// unservable are the shards, below the target, that have no pod on a surviving ordinal. Their slots can
+	// only be kept by handing them to another pod, by replication or by moving them, so they are dropped
+	// (drained) like the shards past the target unless a surviving primary without slots takes them over.
+	var unservable []*scaleDownShard
 	for _, sh := range shards {
 		if kept >= targetPrimaries {
 			p.drainPrimaries = append(p.drainPrimaries, sh.owner)
@@ -527,38 +588,23 @@ func planScaleDown(nodes []*redis.Node, targetPrimaries, targetTotal int, ordina
 			kept++
 		default:
 			p.drainPrimaries = append(p.drainPrimaries, sh.owner)
-			if unservable == nil {
-				unservable = sh
-			}
+			unservable = append(unservable, sh)
 		}
 	}
 	// Too few shards can be kept: the surviving primaries without slots complete the set, and the slots
 	// of the dropped shards move onto them (the rebalance of the drain includes empty primaries). A
 	// cluster without replicas gets here when a pod of a surviving ordinal came back empty. Only when
 	// there are not enough of them either would the scale-down lose data.
-	if unservable != nil && kept < targetPrimaries {
-		var empty []*redis.Node
-		for _, n := range p.currentPrimaries {
-			if !redis.OwnsSlots(n.Slots) && survives(n) {
-				empty = append(empty, n)
-			}
-		}
-		slices.SortStableFunc(empty, func(a, b *redis.Node) int { return ordinalOf(a.Name) - ordinalOf(b.Name) })
-		for _, n := range empty {
-			if kept >= targetPrimaries {
-				break
-			}
-			p.keepPrimaries = append(p.keepPrimaries, n)
-			keep[n] = true
-			kept++
-		}
-		if kept < targetPrimaries {
-			p.err = fmt.Errorf("no pod of the shard served by %s survives the scale-down to %d pods, "+
-				"and there is no surviving primary without slots to take its slots", unservable.owner.Name, targetTotal)
-		}
+	if len(unservable) > 0 && kept < targetPrimaries {
+		p.completeWithEmptySurvivors(unservable, keep, kept, targetPrimaries, replicasPerPrimary, targetTotal,
+			survives, ordinalOf)
+	}
+	attached := func(n *redis.Node) bool {
+		return slices.ContainsFunc(p.attaches, func(a scaleDownAttach) bool { return a.node == n })
 	}
 	for _, n := range nodes {
 		switch {
+		case attached(n):
 		case keep[n] || slices.Contains(p.failovers, n) || slices.Contains(p.drainPrimaries, n) && !survives(n):
 		case survives(n):
 			p.keepReplicas = append(p.keepReplicas, n)
@@ -603,11 +649,23 @@ func orderReplicasForPrimaries(primaries, replicas []*redis.Node, replicasPerPri
 	return append(out, rest...)
 }
 
+// errReplicaNotSynced is returned by failOverToSurvivors for a replica that is still synchronizing.
+var errReplicaNotSynced = errors.New("the surviving replica has not finished its sync yet")
+
 // failOverToSurvivors promotes, with a coordinated CLUSTER FAILOVER, the surviving replica of every
 // kept shard whose primary sits on an ordinal the shrink deletes. It returns once every promotion
 // completed, or an error to retry on the next reconcile.
 func (cr *ClusterReconciler) failOverToSurvivors(ctx context.Context, replicas []*redis.Node) error {
 	for _, n := range replicas {
+		// A replica that has not finished its sync holds no complete copy of the shard: promoting it would lose
+		// data, and Redis refuses while its link is down. A replica attached by this scale-down gets here first.
+		st, err := n.Client().GetSelfState(ctx)
+		if err != nil {
+			return err
+		}
+		if st.Master || !st.LinkUp || st.Syncing {
+			return fmt.Errorf("%w: %s", errReplicaNotSynced, n.Name)
+		}
 		cr.logger.Info("Scale down: promoting a surviving replica before the shrink", "replica", n.Name)
 		if err := n.Client().ClusterFailover(ctx); err != nil {
 			return err
@@ -687,7 +745,7 @@ func (cr *ClusterReconciler) handleScalingDown(ctx context.Context, config *redi
 		return cr.completeShrunkScaleDown(ctx, config, nodes, targetTotal)
 	}
 
-	plan := planScaleDown(nodes, targetPrimaries, targetTotal, cr.ordinalOf)
+	plan := planScaleDown(nodes, targetPrimaries, int(config.Spec.ReplicasPerPrimary), targetTotal, cr.ordinalOf)
 	if plan.err != nil {
 		cr.logger.Error("Scale down cannot proceed without losing data", "error", plan.err)
 		return reconcileAfterInterval, nil
@@ -697,11 +755,31 @@ func (cr *ClusterReconciler) handleScalingDown(ctx context.Context, config *redi
 	// surviving replica with a coordinated failover, so the shrink never kills a serving primary.
 	if len(plan.failovers) > 0 {
 		cr.updateSubstatus(ctx, config, upgrade.SubstatusFailingOver)
-		if err := cr.failOverToSurvivors(ctx, plan.failovers); err != nil {
+		if err := cr.failOverToSurvivors(ctx, plan.failovers); errors.Is(err, errReplicaNotSynced) {
+			cr.logger.Info("Scale down: waiting for a surviving replica to finish its sync", "reason", err)
+			return reconcileAfterWaitInterval, nil
+		} else if err != nil {
 			cr.logger.Warn("Scale down: failover to a surviving replica failed, will retry", "error", err)
 			return reconcileAfterWaitInterval, nil
 		}
 		return reconcileImmediately, nil
+	}
+
+	// Phase 0, continued: a kept shard with no pod on a surviving ordinal is handed to a surviving primary without
+	// slots by replication. Once that pod is a replica of the shard, the next pass sees a shard with a surviving
+	// replica and fails it over, so the change of replicas moves no slot (redkey-robin#148).
+	if len(plan.attaches) > 0 {
+		cr.updateSubstatus(ctx, config, redisv1.SubstatusAttachingReplicas)
+		for _, a := range plan.attaches {
+			cr.logger.Info("Scale down: handing a shard with no surviving pod to a surviving primary without slots",
+				"node", a.node.Name, "primary", a.owner.Name, "slots", a.owner.Slots)
+			if err := a.node.Client().ClusterReplicate(ctx, a.owner.ID); err != nil {
+				cr.logger.Warn("Scale down: failed to attach a surviving primary without slots, will retry",
+					"node", a.node.Name, "primary", a.owner.Name, "error", err)
+				return reconcileAfterWaitInterval, nil
+			}
+		}
+		return reconcileAfterWaitInterval, nil
 	}
 
 	// Build the keep and remove sets: only the pods the shrink deletes leave the cluster.
