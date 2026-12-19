@@ -22,7 +22,7 @@ LDFLAGS := -X main.version=$(VERSION)
 ## Tool Versions and Configuration
 
 # GOLANG_VERSION defines the Go version used in the Dockerfile for building the Robin controller image.
-GOLANG_VERSION := 1.27.2
+GOLANG_VERSION := 1.27.5
 
 # REDIS_CLIENT_VERSION defines the Redis version used in the project: the redis-cli bundled in the image (Dockerfile) and the redis-server/redis-cli built into bin/ for the integration tests (`make redis`).
 REDIS_CLIENT_VERSION := 8.10.2
