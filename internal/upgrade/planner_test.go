@@ -105,6 +105,7 @@ func (s *sim) snapshot() Snapshot {
 			pod.ID, pod.Master, pod.MasterID = p.id, p.master, p.masterID
 			if p.shard >= 0 {
 				pod.Slots = 100
+				pod.SlotRanges = fmt.Sprintf("%d-%d", p.shard*100, p.shard*100+99)
 			}
 			if p.data >= 0 {
 				pod.Keys = 10
@@ -806,6 +807,77 @@ func TestPlanWaitsForAHungPodThatIsNotASpentSource(t *testing.T) {
 				t.Fatalf("expected a wait for pod %d, got %+v", x, d)
 			}
 		})
+	}
+}
+
+// claimSlots makes pod x claim slots in its own view, with the given config epoch, as a pod on one side of a
+// partition does.
+func claimSlots(snap *Snapshot, x int, ranges string, epoch int) {
+	pod := &snap.Pods[x]
+	pod.Master, pod.MasterID, pod.Slots, pod.SlotRanges, pod.ConfigEpoch = true, "", 100, ranges, epoch
+}
+
+// During a partition of the primary of the step Redis promotes its replica while the isolated primary still claims
+// the slots: two pods of the step claim the same shard until the cluster agrees, which it does by itself
+// (redkey-robin#152). That is a wait, in the transfer and in the recycle phase, and not a block.
+func TestPlanWaitsWhileTwoPodsOfTheStepClaimTheSameShard(t *testing.T) {
+	for _, phase := range []func(s *sim, rec *Record) bool{syncing, recycling} {
+		s := newSim(t, 3, 1, true, canonical(3, 1))
+		for range 500 {
+			if phase(s, s.rec) {
+				break
+			}
+			s.step()
+		}
+		rec := s.rec
+		snap := s.snapshot()
+		// The other side of the partition: a pod of the step that owns no slots claims those of the shard.
+		claimant, holder := -1, -1
+		for _, x := range append(slices.Clone(rec.Source), rec.Destination...) {
+			switch {
+			case snap.Pods[x].Slots > 0:
+				holder = x
+			case claimant < 0:
+				claimant = x
+			}
+		}
+		if holder < 0 || claimant < 0 {
+			t.Fatalf("phase %s: no owner or no other pod in the step %v -> %v", rec.Phase, rec.Source, rec.Destination)
+		}
+		claimSlots(&snap, claimant, snap.Pods[holder].SlotRanges, snap.Pods[holder].ConfigEpoch+1)
+
+		d := Plan(Input{Snapshot: snap, Record: rec, Config: simConfig, ConfigUID: simUID})
+		if d.Blocked != "" || len(d.Actions) > 0 || d.Record != nil {
+			t.Fatalf("phase %s: expected a wait, got %+v", rec.Phase, d)
+		}
+		if want := fmt.Sprintf("waiting for the cluster to agree on pod %d", claimant); !strings.Contains(d.Wait, want) {
+			t.Errorf("phase %s: wait %q does not name the pod with the highest epoch (%s)", rec.Phase, d.Wait, want)
+		}
+	}
+}
+
+// Two pods of the step that own different slots are not one shard, and nothing will make them one: a block.
+func TestPlanBlocksWhenTwoPodsOfTheStepOwnDifferentSlots(t *testing.T) {
+	s := newSim(t, 3, 1, true, canonical(3, 1))
+	for range 500 {
+		if syncing(s, s.rec) {
+			break
+		}
+		s.step()
+	}
+	snap := s.snapshot()
+	claimSlots(&snap, slices.Min(s.rec.Destination), "16000-16100", 9)
+
+	d := Plan(Input{Snapshot: snap, Record: s.rec, Config: simConfig, ConfigUID: simUID})
+	if !strings.Contains(d.Blocked, "own different slots") || d.Wait != "" {
+		t.Fatalf("expected a block, got %+v", d)
+	}
+}
+
+func TestExpandSlots(t *testing.T) {
+	got := expandSlots("0-2 7 [9->-abc] [10-<-def] x-3 11-12")
+	if want := []int{0, 1, 2, 7, 11, 12}; !slices.Equal(got, want) {
+		t.Errorf("expandSlots = %v, want %v", got, want)
 	}
 }
 
