@@ -403,8 +403,16 @@ func (hr *HealthReconciler) meetMissingNodes(
 
 	met := false
 	unknown := podsUnknownToSomeNode(nodes, views, clusterIPs)
-	for _, node := range nodes {
+	for i, node := range nodes {
 		ip := extractIP(node.Addr)
+		if i < len(views) && views[i] == nil {
+			// A node that did not answer cannot take part in a handshake: a Redis whose event loop is blocked
+			// accepts the connection and never answers. Meeting it only reported a change in every cycle, which
+			// ended the cycle before the operation in progress could run (redkey-robin#146). It is met in the
+			// first cycle in which it answers.
+			hr.logger.Debug("Not meeting a node that does not answer", "addr", node.Addr)
+			continue
+		}
 		_, inCluster := clusterIPs[ip]
 		if _, unknownToPeers := unknown[ip]; inCluster && !unknownToPeers {
 			continue

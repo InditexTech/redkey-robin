@@ -35,7 +35,7 @@ func Plan(in Input) Decision {
 		d.Done = true
 		return d
 	}
-	if wait := p.notReady(); wait != "" {
+	if wait := p.notReady(rec); wait != "" {
 		d.Wait = wait
 		return d
 	}
@@ -180,10 +180,14 @@ func (p planner) mirror(rec *Record) (string, int) {
 	return SubstatusSyncingReplicas, rec.Step
 }
 
-// notReady explains why some pod cannot take part in the upgrade yet.
-func (p planner) notReady() string {
+// notReady explains why some pod cannot take part in the upgrade yet. A source of the step in progress that
+// recycledWithoutAnswer lets go is not waited for: the step deletes it next.
+func (p planner) notReady(rec *Record) string {
 	var reasons []string
 	for _, pod := range p.t.snap.Pods {
+		if p.recycledWithoutAnswer(rec, pod.Ordinal) {
+			continue
+		}
 		switch {
 		case !pod.Exists:
 			reasons = append(reasons, fmt.Sprintf("pod %d does not exist", pod.Ordinal))
@@ -205,6 +209,38 @@ func (p planner) notReady() string {
 		return ""
 	}
 	return "waiting for pods: " + strings.Join(reasons, ", ")
+}
+
+// recycledWithoutAnswer reports whether the pod is a source of the step in progress that the step can recycle
+// although it does not answer (redkey-robin#146): an ephemeral cluster, a regular pod that runs the previous
+// template, outside the destination, and a shard that a destination pod already serves (the coordinated failover is
+// done). Deleting the pod is what the step does next, and the shard does not need it: the step attaches the other
+// destination pods to the new owner first (Redis may leave them following the old one, which is this pod), and the
+// pod is only recycled once they are synced replicas of it (planRecycle, and the guard of the executor). A pod that
+// is being deleted or does not exist is still waited for, and so is a pod of a persistent cluster: its volume keeps
+// an identity and data that only a reset can clear, and the liveness probe restarts its Redis.
+func (p planner) recycledWithoutAnswer(rec *Record, ordinal int) bool {
+	t := p.t
+	pod := t.pod(ordinal)
+	if !t.snap.Ephemeral || rec == nil || rec.Final || (rec.Phase != PhaseTransfer && rec.Phase != PhaseRecycle) {
+		return false
+	}
+	if !pod.Exists || pod.Terminating || (pod.Ready && pod.Reachable) || pod.Current || t.snap.IsExtra(ordinal) {
+		return false
+	}
+	if !slices.Contains(rec.Source, ordinal) || slices.Contains(rec.Destination, ordinal) {
+		return false
+	}
+	owner := -1
+	for _, x := range append(slices.Clone(rec.Source), rec.Destination...) {
+		if t.isOwner(x) {
+			if owner >= 0 {
+				return false
+			}
+			owner = x
+		}
+	}
+	return owner >= 0 && slices.Contains(rec.Destination, owner)
 }
 
 // strayAction attaches a free pod to a shard that lacks replicas, outside the step in progress. A

@@ -128,6 +128,7 @@ func (e *Engine) Step(ctx context.Context) (Result, error) {
 	}
 
 	snap := Inspect(ctx, e.cfg.Primaries, e.cfg.ReplicasPerPrimary, inputs, e.cfg.Password)
+	snap.Ephemeral = e.cfg.Ephemeral
 	e.syncNoFailover(ctx, snap)
 	d := Plan(Input{Snapshot: snap, Record: rec, Config: e.cfg.ConfigName, ConfigUID: e.cfg.ConfigUID})
 
@@ -215,6 +216,10 @@ func allPodsReady(inputs []PodInput, total int) bool {
 	return ready == total
 }
 
+// inspectTimeout bounds how long Inspect waits for the state of a pod. A pod whose Redis does not answer is not
+// reachable, and the step must not wait for it as long as the client's own timeouts and retries.
+const inspectTimeout = 5 * time.Second
+
 // Inspect builds the snapshot of the cluster from the Kubernetes view of its pods and each
 // reachable pod's own Redis state.
 func Inspect(ctx context.Context, primaries, replicasPerPrimary int, inputs []PodInput, password string) Snapshot {
@@ -234,7 +239,9 @@ func Inspect(ctx context.Context, primaries, replicasPerPrimary int, inputs []Po
 			continue
 		}
 		c := redis.NewClient(in.Addr, password)
-		st, err := c.GetSelfState(ctx)
+		inspectCtx, cancel := context.WithTimeout(ctx, inspectTimeout)
+		st, err := c.GetSelfState(inspectCtx)
+		cancel()
 		_ = c.Close()
 		if err != nil {
 			continue
@@ -372,35 +379,44 @@ func (e *Engine) guard(ctx context.Context, snap Snapshot, a Action) (redis.Self
 	if a.Owner < 0 {
 		return ps, nil
 	}
+	return ps, e.guardShard(ctx, snap, a)
+}
+
+// guardShard checks that the owner of the action serves the shard and that every protector is a synced replica of
+// it.
+func (e *Engine) guardShard(ctx context.Context, snap Snapshot, a Action) error {
+	kind := strings.ToLower(string(a.Kind))
 	if a.Owner == a.Pod {
-		return ps, fmt.Errorf("refusing to %s pod %d: it serves the shard", strings.ToLower(string(a.Kind)), a.Pod)
+		return fmt.Errorf("refusing to %s pod %d: it serves the shard", kind, a.Pod)
 	}
 	os, err := e.selfState(ctx, snap, a.Owner)
 	if err != nil {
-		return ps, err
+		return err
 	}
 	if !os.Master || os.Slots == 0 {
-		return ps, fmt.Errorf("refusing to %s pod %d: pod %d no longer serves the shard", strings.ToLower(string(a.Kind)), a.Pod, a.Owner)
+		return fmt.Errorf("refusing to %s pod %d: pod %d no longer serves the shard", kind, a.Pod, a.Owner)
 	}
 	for _, x := range a.Protectors {
 		if x == a.Pod {
-			return ps, fmt.Errorf("refusing to %s pod %d: it protects the shard", strings.ToLower(string(a.Kind)), a.Pod)
+			return fmt.Errorf("refusing to %s pod %d: it protects the shard", kind, a.Pod)
 		}
 		st, err := e.selfState(ctx, snap, x)
 		if err != nil {
-			return ps, err
+			return err
 		}
 		if st.Master || st.MasterID != os.ID || !st.LinkUp || st.Syncing {
-			return ps, fmt.Errorf("refusing to %s pod %d: pod %d is not a synced replica of pod %d yet",
-				strings.ToLower(string(a.Kind)), a.Pod, x, a.Owner)
+			return fmt.Errorf("refusing to %s pod %d: pod %d is not a synced replica of pod %d yet", kind, a.Pod, x, a.Owner)
 		}
 	}
-	return ps, nil
+	return nil
 }
 
 // recycle deletes the pod so it is recreated with the new template. A persistent pod is reset to a
 // pristine empty primary first, so the recreated pod reloads neither stale keys nor a stale identity.
 func (e *Engine) recycle(ctx context.Context, snap Snapshot, a Action) error {
+	if !snap.Pods[a.Pod].Reachable {
+		return e.recycleWithoutAnswer(ctx, snap, a)
+	}
 	ps, err := e.guard(ctx, snap, a)
 	if err != nil {
 		return err
@@ -417,6 +433,47 @@ func (e *Engine) recycle(ctx context.Context, snap Snapshot, a Action) error {
 		return err
 	}
 	e.forgetEverywhere(ctx, snap, a.Pod, ps.ID)
+	return nil
+}
+
+// recycleWithoutAnswer deletes a source of the step that does not answer (redkey-robin#146), which the planner only
+// plans in an ephemeral cluster. The pod cannot say whether it owns slots, so the owner of the shard says it: the
+// owner must serve the shard with its protectors as synced replicas, and must not see the node at the pod's address
+// as a primary with slots. That node is then forgotten under the ID the owner knows it by.
+func (e *Engine) recycleWithoutAnswer(ctx context.Context, snap Snapshot, a Action) error {
+	if !e.cfg.Ephemeral || a.Owner < 0 {
+		return fmt.Errorf("refusing to recycle pod %d: it does not answer", a.Pod)
+	}
+	if err := e.guardShard(ctx, snap, a); err != nil {
+		return err
+	}
+	addr := snap.Pods[a.Pod].Addr
+	if addr == "" {
+		return fmt.Errorf("refusing to recycle pod %d: it has no address", a.Pod)
+	}
+	c := redis.NewClient(snap.Pods[a.Owner].Addr, e.cfg.Password)
+	nodes, err := c.GetClusterNodes(ctx)
+	_ = c.Close()
+	if err != nil {
+		return fmt.Errorf("refusing to recycle pod %d: reading the view of pod %d: %w", a.Pod, a.Owner, err)
+	}
+	id := ""
+	for _, n := range nodes {
+		if nodeAddr, _, _ := strings.Cut(n.Addr, "@"); nodeAddr != addr {
+			continue
+		}
+		if strings.Contains(n.Flags, "master") && redis.OwnsSlots(n.Slots) {
+			return fmt.Errorf("refusing to recycle pod %d: pod %d sees it as a primary with slots %s",
+				a.Pod, a.Owner, n.Slots)
+		}
+		id = n.ID
+	}
+	e.cfg.Logger.Info("Rolling upgrade: recycling a pod that does not answer; the shard is served without it",
+		"pod", a.Pod, "nodeID", id, "owner", a.Owner, "protectors", a.Protectors)
+	if err := e.env.DeletePod(ctx, a.Pod); err != nil {
+		return err
+	}
+	e.forgetEverywhere(ctx, snap, a.Pod, id)
 	return nil
 }
 
