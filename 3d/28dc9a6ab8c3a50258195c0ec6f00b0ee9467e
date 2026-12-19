@@ -1,0 +1,44 @@
+internal/reconciler/cluster_reconciler.go
+  s_00d6d1a4b466b8::t_1a21a6565418f2 70
+  s_00d6d1a4b466b8::t_626890a1d3de6f 40
+  s_00d6d1a4b466b8::t_c5c2c4db3c33df 96
+  s_00d6d1a4b466b8::t_5442a0ed73a42c 136-157
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_494a744234eacf 23
+internal/reconciler/migration_orphans.go
+  s_00d6d1a4b466b8::t_45a114e470c095 1-193
+AGENTS.md
+  s_00d6d1a4b466b8::t_04d4f9ffc27fee 339-340
+  s_00d6d1a4b466b8::t_d195c82523e946 341
+internal/reconciler/migration_orphans_test.go
+  s_00d6d1a4b466b8::t_12a5db3fe6422d 1-138
+internal/redis/cluster_migration_test.go
+  s_00d6d1a4b466b8::t_d62752805347db 100-112
+  s_00d6d1a4b466b8::t_4a5d2d8e2bd4d5 26
+  s_00d6d1a4b466b8::t_4263e63118a776 113-114
+test/integration/asm_rebalance_test.go
+  s_00d6d1a4b466b8::t_0dc433a4f33c44 136-137
+  s_00d6d1a4b466b8::t_dc386fead759bb 16-18
+  s_00d6d1a4b466b8::t_3df671c35ea14e 132-135,138-217
+internal/redis/cluster_migration.go
+  s_00d6d1a4b466b8::t_ed9e9b0f69276a 95-99
+  s_00d6d1a4b466b8::t_13b1856e5318c6 12
+  s_00d6d1a4b466b8::t_a51e52d8c1fdfe 37-45,54-60
+  s_00d6d1a4b466b8::t_e387e3b9de2a1f 61-62
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "3d28dc9a6ab8c3a50258195c0ec6f00b0ee9467e",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}

@@ -1,0 +1,23 @@
+AGENTS.md
+  s_00d6d1a4b466b8::t_88de17da854d0e 258
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_ea90058ea56148 26
+internal/upgrade/planner.go
+  s_00d6d1a4b466b8::t_76bcef4dd6d879 46-51,244-296
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "d4b29691582b4b9bf81dc91f137700a2834d06a1",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}

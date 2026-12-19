@@ -1,0 +1,23 @@
+AGENTS.md
+  s_00d6d1a4b466b8::t_8cc2e991c69e14 294
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_e68b31a3285cb8 24
+internal/reconciler/health_reconciler.go
+  s_00d6d1a4b466b8::t_a477bdbd58cecf 442-453,650-659
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "6037df1bdac38bf820b0256dfd6ab9a306daf7dd",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}

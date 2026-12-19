@@ -1,0 +1,39 @@
+internal/redis/cluster_migration.go
+  s_00d6d1a4b466b8::t_776df415dfd260 208-210
+  s_00d6d1a4b466b8::t_254235d6326211 1-173,176-185,195-207,212-224
+  s_00d6d1a4b466b8::t_3def5216fd5ef1 174-175
+  s_00d6d1a4b466b8::t_83e0cc75b4d27e 211
+  s_00d6d1a4b466b8::t_8a73c60bca864b 186-194
+AGENTS.md
+  s_00d6d1a4b466b8::t_b9e2d2ae396e17 335
+  s_00d6d1a4b466b8::t_20a215ada4eb5b 336
+test/integration/asm_rebalance_test.go
+  s_00d6d1a4b466b8::t_77fa68da56028e 94-102
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_9d947af58b79aa 22
+internal/redis/cluster_migration_test.go
+  s_00d6d1a4b466b8::t_f3f6a7782a1eb0 30
+  s_00d6d1a4b466b8::t_0a88f2cf018382 1-7,9-29,31-121,123,126,131-173
+  s_00d6d1a4b466b8::t_4028a995753c4d 8
+  s_00d6d1a4b466b8::t_ec609d7552896d 122,124-125,127-130
+internal/redis/cluster_rebalance.go
+  s_00d6d1a4b466b8::t_d8eadefcf9c598 84-89,91-95
+internal/redis/client.go
+  s_00d6d1a4b466b8::t_664c354913efa7 29-30
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "0c2b88b8bff6363ac1dca3d711babaf51d16517d",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}

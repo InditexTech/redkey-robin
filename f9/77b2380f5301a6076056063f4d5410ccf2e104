@@ -1,0 +1,34 @@
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_cba50d39566069 15
+README.md
+  s_00d6d1a4b466b8::t_ee0b02c503a571 40
+internal/config/runtime_test.go
+  s_00d6d1a4b466b8::t_88812500300502 405-426
+cmd/main.go
+  s_00d6d1a4b466b8::t_ff0b590cd77de5 78-80
+internal/reconciler/progress.go
+  s_00d6d1a4b466b8::t_bc0b985b2cb8e1 51
+AGENTS.md
+  s_00d6d1a4b466b8::t_34a1c032873c59 343
+  s_00d6d1a4b466b8::t_ed8099a546ac35 339
+internal/reconciler/progress_test.go
+  s_00d6d1a4b466b8::t_d3e7f9fcff6056 212-245
+internal/config/runtime.go
+  s_00d6d1a4b466b8::t_647b782e9a777e 284-286,293-307
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "f977b2380f5301a6076056063f4d5410ccf2e104",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}

@@ -1,0 +1,19 @@
+internal/reconciler/scale_zero_reconciler_test.go
+  s_607457f79a3fe1::t_76a0b5195007d5 224-267
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "bd7548488ac4cdbd114c4466f2ed6b389c019235",
+  "prompts": {},
+  "sessions": {
+    "s_607457f79a3fe1": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "d61affcc-7fc6-4308-8c9f-5df558fbd835",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
