@@ -310,3 +310,52 @@ func TestLiveNodeAddresses(t *testing.T) {
 		t.Errorf("liveNodeAddresses = %v, want only what each node says about itself", got)
 	}
 }
+
+// promoteFromSeed runs PromoteReplicasOfDeadPrimaries from a seed that lists victimNodeID as a failed primary that owns
+// slots, at the address of victim, and a replica of it. It returns the replica.
+func promoteFromSeed(t *testing.T, victimAddr string, victimPort int) (*stubNode, bool) {
+	t.Helper()
+	seed := startStubNode(t, seedNodeID)
+	replica := startStubNode(t, replicaNodeID)
+	seed.nodes = strings.Join([]string{
+		fmt.Sprintf("%s %s@1%d myself,master - 0 0 1 connected 5461-16383", seedNodeID, seed.addr(), seed.port()),
+		fmt.Sprintf("%s %s@1%d master,fail - 0 0 2 disconnected 0-5460", victimNodeID, victimAddr, victimPort),
+		fmt.Sprintf("%s %s@1%d slave %s 0 0 2 connected", replicaNodeID, replica.addr(), replica.port(), victimNodeID),
+	}, "\n") + "\n"
+	replica.nodes = fmt.Sprintf("%s %s@1%d myself,slave %s 0 0 2 connected\n",
+		replicaNodeID, replica.addr(), replica.port(), victimNodeID)
+	promoted, err := newMembershipHealer().PromoteReplicasOfDeadPrimaries(context.Background(), []health.Node{
+		{Name: "seed", Addr: seed.addr()}, {Name: "replica", Addr: replica.addr()},
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return replica, promoted
+}
+
+func TestPromoteReplicasOfDeadPrimariesConsidersTheReplicaOfAPrimaryThatIsGone(t *testing.T) {
+	gone := startStubNode(t, victimNodeID)
+	addr, port := gone.addr(), gone.port()
+	_ = gone.ln.Close()
+
+	replica, _ := promoteFromSeed(t, addr, port)
+
+	if !replica.received("INFO REPLICATION") {
+		t.Fatal("the replica of a failed primary that no longer answers must be considered for a takeover")
+	}
+}
+
+// A primary that the cluster flags failed but that answers with its own ID is cut off, not gone: Redis promotes its
+// replica if it has to, and promoting it from here would take the shard from a primary that is alive.
+func TestPromoteReplicasOfDeadPrimariesLeavesAPartitionedPrimaryAlone(t *testing.T) {
+	alive := startStubNode(t, victimNodeID)
+
+	replica, promoted := promoteFromSeed(t, alive.addr(), alive.port())
+
+	if promoted || replica.received("INFO REPLICATION") {
+		t.Fatal("the replica of a failed primary that still answers with its own ID must be left alone")
+	}
+	if got := forgottenAnywhere(replica, alive); len(got) != 0 {
+		t.Fatalf("PromoteReplicasOfDeadPrimaries must not forget anything, got %v", got)
+	}
+}

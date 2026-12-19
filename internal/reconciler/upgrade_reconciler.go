@@ -512,6 +512,10 @@ func (e *upgradeEnv) HealMembership(ctx context.Context) (bool, error) {
 	return e.cr.healTopology(ctx, e.config, true)
 }
 
+func (e *upgradeEnv) PromoteReplicasOfDeadPrimaries(ctx context.Context) (bool, error) {
+	return e.cr.promoteReplicasOfDeadPrimaries(ctx, e.config)
+}
+
 func (e *upgradeEnv) LoadRecord(ctx context.Context) (*upgrade.Record, error) {
 	state, err := kubernetes.GetUpgradeState(ctx, e.cr.client, e.cr.clusterName, e.cr.namespace)
 	if err != nil || state == "" {

@@ -560,6 +560,51 @@ func (hr *HealthReconciler) promoteReplicaOfDeadMaster(ctx context.Context, clus
 	return true
 }
 
+// PromoteReplicasOfDeadPrimaries promotes, with CLUSTER FAILOVER TAKEOVER, the synced replica of every primary that
+// owns slots and that the cluster flags `fail`, when its pod is gone (its IP is not among the live pods) or the node at
+// its address answers with another ID. It is the part of HealMembership that cannot wait: Redis does not let a replica
+// start another election until twice the failover timeout after its last one (2 × 2 × cluster-node-timeout), so when a
+// shard loses its primary twice in a short while (during a rolling upgrade under faults), its replica only takes over
+// when something promotes it (redkey-robin#164). Nothing is forgotten or met here, and a failing node that still
+// answers with its own ID (a partition) is left to Redis. It returns whether a replica was promoted.
+func (hr *HealthReconciler) PromoteReplicasOfDeadPrimaries(
+	ctx context.Context, nodes []health.Node, password string,
+) (bool, error) {
+	if len(nodes) == 0 {
+		return false, nil
+	}
+	expectedIPs := make(map[string]struct{}, len(nodes))
+	for _, node := range nodes {
+		expectedIPs[extractIP(node.Addr)] = struct{}{}
+	}
+	views, viewErrs := hr.readNodeViews(ctx, nodes, password)
+	first := slices.IndexFunc(viewErrs, func(err error) bool { return err == nil })
+	if first < 0 {
+		return false, fmt.Errorf("getting cluster nodes from any of the %d nodes, the first from %s: %w",
+			len(nodes), nodes[0].Addr, viewErrs[0])
+	}
+	views = moveToFront(views, first)
+	topology, entries := mergeViews(views[0], append([][]redis.ClusterNode{nil}, views[1:]...), expectedIPs)
+	liveAt := liveNodeAddresses(views)
+	promoted := false
+	for _, cn := range entries {
+		if cn.IP == "" || !strings.Contains(cn.Flags, "master") || !isConfirmedFail(cn.Flags) ||
+			!redis.OwnsSlots(cn.Slots) {
+			continue
+		}
+		if _, alive := liveAt[cn.ID]; alive {
+			continue
+		}
+		if _, expected := expectedIPs[cn.IP]; expected && hr.answersAsEntry(ctx, cn, password) {
+			continue
+		}
+		if hr.promoteReplicaOfDeadMaster(ctx, topology, expectedIPs, password, cn.ID) {
+			promoted = true
+		}
+	}
+	return promoted, nil
+}
+
 // answersAsEntry reports whether the node at the address of a cluster entry answers with the ID of the
 // entry, that is, whether that node is alive and is the one the entry stands for. A recreated pod answers
 // with another ID or does not answer at all.

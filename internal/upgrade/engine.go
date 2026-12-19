@@ -40,6 +40,10 @@ type Env interface {
 	// HealMembership forgets the entries of deleted pods and meets live pods missing from the
 	// cluster. It reports whether the membership changed.
 	HealMembership(ctx context.Context) (bool, error)
+	// PromoteReplicasOfDeadPrimaries promotes the synced replica of every primary that the cluster flags as failed
+	// and whose pod is gone, and reports whether it promoted one. Unlike HealMembership it runs while a pod is not
+	// Ready.
+	PromoteReplicasOfDeadPrimaries(ctx context.Context) (bool, error)
 	// LoadRecord returns the persisted record, nil when none exists.
 	LoadRecord(ctx context.Context) (*Record, error)
 	// SaveRecord persists the record in a single write.
@@ -125,6 +129,12 @@ func (e *Engine) Step(ctx context.Context) (Result, error) {
 		} else if changed {
 			return Result{Progress: true}, nil
 		}
+	} else if promoted, err := e.env.PromoteReplicasOfDeadPrimaries(ctx); err != nil {
+		e.cfg.Logger.Warn("Rolling upgrade: failed to promote the replicas of dead primaries, continuing", "error", err)
+	} else if promoted {
+		// A shard whose primary is gone has no node that serves it, and the pod that the step waits for may be the
+		// one that replaces that primary: its replica takes over now instead of when every pod is Ready (#164).
+		return Result{Progress: true}, nil
 	}
 
 	snap := Inspect(ctx, e.cfg.Primaries, e.cfg.ReplicasPerPrimary, inputs, e.cfg.Password)
