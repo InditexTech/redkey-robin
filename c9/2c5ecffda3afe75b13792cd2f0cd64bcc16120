@@ -1,0 +1,23 @@
+AGENTS.md
+  s_00d6d1a4b466b8::t_48eed030384ee6 127-128
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_8965a5aa406b16 60
+Dockerfile
+  s_00d6d1a4b466b8::t_9d0799d488d87e 1,11-22,72
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "c92c5ecffda3afe75b13792cd2f0cd64bcc16120",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
