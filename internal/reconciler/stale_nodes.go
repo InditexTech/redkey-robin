@@ -37,10 +37,17 @@ import (
 //     when mustBeMaster is set and the member is a replica: that is a stale node that was already
 //     met under its old identity (e.g. a cluster stuck by a previous Robin version) and must be
 //     reset so it can rejoin as the expected empty primary.
+//   - metByRobin: Robin met the node into the cluster itself, under this ID, in an earlier pass of the
+//     same operation. It knows its peers because of that meet, not because of a retained PVC, and the
+//     members may not list it yet while the gossip spreads (redkey-robin#151): it is kept while it is
+//     still an empty primary, and judged by what it holds otherwise.
 //   - non-members are reset unless they are pristine (a genuinely new pod).
-func shouldResetStaleNode(state redis.NodeState, isMember, mustBeMaster bool) bool {
+func shouldResetStaleNode(state redis.NodeState, isMember, mustBeMaster, metByRobin bool) bool {
 	if isMember {
 		return mustBeMaster && state.IsReplica
+	}
+	if metByRobin {
+		return state.IsReplica || state.OwnsSlots || state.DBSize > 0
 	}
 	return !state.Pristine()
 }
@@ -176,7 +183,7 @@ func (cr *ClusterReconciler) sanitizeExtraNodes(ctx context.Context, config *red
 			name:  name,
 			addr:  addr,
 			state: state,
-			reset: shouldResetStaleNode(state, members.contains(state.ID, addr), i == 0),
+			reset: shouldResetStaleNode(state, members.contains(state.ID, addr), i == 0, cr.metExtra(config, state.ID)),
 		})
 	}
 
@@ -206,6 +213,27 @@ func (cr *ClusterReconciler) sanitizeExtraNodes(ctx context.Context, config *red
 
 	cr.forgetStaleIDs(ctx, staleIDs, password, int(originalTotal+extra))
 	return len(staleIDs) > 0, nil
+}
+
+// recordMetExtra remembers the IDs of the extra pods of the upgrade of config that Robin is about to meet into the
+// cluster, so that sanitizeExtraNodes does not take one for a stale pod while the gossip spreads. It is kept in memory:
+// a Robin that restarts in that window judges the pods as before, and an empty pod reset by mistake costs one meet.
+func (cr *ClusterReconciler) recordMetExtra(config *redisv1.RedkeyConfig, ids []string) {
+	if cr.metExtraConfig != string(config.UID) {
+		cr.metExtraConfig, cr.metExtraIDs = string(config.UID), map[string]struct{}{}
+	}
+	for _, id := range ids {
+		cr.metExtraIDs[id] = struct{}{}
+	}
+}
+
+// metExtra reports whether Robin met an extra pod with this ID into the cluster during the upgrade of config.
+func (cr *ClusterReconciler) metExtra(config *redisv1.RedkeyConfig, id string) bool {
+	if cr.metExtraConfig != string(config.UID) {
+		return false
+	}
+	_, ok := cr.metExtraIDs[id]
+	return ok
 }
 
 // forgetStaleIDs makes every pod up to nodeCount forget the given (pre-reset) node IDs. Failures
@@ -285,7 +313,7 @@ func FindStaleScaleUpNodes(ctx context.Context, existing, candidates []*redis.No
 		if err != nil {
 			return nil, fmt.Errorf("getting state of node %s: %w", n.Name, err)
 		}
-		if shouldResetStaleNode(state, false, false) {
+		if shouldResetStaleNode(state, false, false, false) {
 			stale = append(stale, StaleNode{Node: n, State: state})
 		}
 	}

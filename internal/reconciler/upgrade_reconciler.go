@@ -403,6 +403,13 @@ func (cr *ClusterReconciler) handleUpgradeScalingUp(ctx context.Context, config 
 	}
 	defer closeNodes(nodes)
 
+	var extraIDs []string
+	for _, n := range nodes {
+		if cr.ordinalOf(n.Name) >= int(currentTotal) {
+			extraIDs = append(extraIDs, n.ID)
+		}
+	}
+	cr.recordMetExtra(config, extraIDs)
 	if err := cr.meetNodes(ctx, nodes); err != nil {
 		return reconcileAfterInterval, fmt.Errorf("meeting nodes during upgrade scale up: %w", err)
 	}

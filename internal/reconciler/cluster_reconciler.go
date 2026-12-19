@@ -37,6 +37,10 @@ type ClusterReconciler struct {
 	runtimeConfig    *robinconfig.RuntimeConfig
 	logger           *slog.Logger
 	healthReconciler *HealthReconciler
+	// metExtraConfig and metExtraIDs are the UID of the configuration whose upgrade is in progress and the IDs of
+	// the extra pods that Robin met into the cluster for it (see recordMetExtra).
+	metExtraConfig string
+	metExtraIDs    map[string]struct{}
 	// upgradeBlock is the reason the rolling upgrade was blocked for in the last cycle, so that a block is logged
 	// as an error once and not in every cycle while it lasts.
 	upgradeBlock string
