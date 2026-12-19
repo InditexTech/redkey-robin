@@ -247,30 +247,6 @@ func (cr *ClusterReconciler) forgetStaleIDs(ctx context.Context, ids []string, p
 	}
 }
 
-// resetExtraNodesForRetention resets every extra (N+1) upgrade pod to a pristine empty master once
-// it has been forgotten by the cluster at the end of the upgrade, so the PVC retained after the
-// scale-down (deletePVC=false) holds a clean nodes.conf and dataset for the next upgrade. It is
-// best-effort: sanitizeExtraNodes is the guarantee at the start of the next upgrade.
-func (cr *ClusterReconciler) resetExtraNodesForRetention(ctx context.Context, config *redisv1.RedkeyConfig, password string) {
-	if config.Spec.Ephemeral {
-		return
-	}
-	originalTotal := config.Spec.Primaries + config.Spec.Primaries*config.Spec.ReplicasPerPrimary
-	for i := range upgradeExtraNodes(config) {
-		ordinal := originalTotal + i
-		addr, err := cr.getPodAddr(ctx, ordinal)
-		if err != nil {
-			cr.logger.Warn("Rolling upgrade ending: cannot reach extra pod to reset it before scale down", "ordinal", ordinal, "error", err)
-			continue
-		}
-		c := redis.NewClient(addr, password)
-		if _, err := c.ResetToPristine(ctx); err != nil {
-			cr.logger.Warn("Rolling upgrade ending: failed to reset extra pod before scale down", "ordinal", ordinal, "error", err)
-		}
-		_ = c.Close()
-	}
-}
-
 // StaleNode is a node that is not a member of the cluster but carries cluster state of its own.
 type StaleNode struct {
 	Node  *redis.Node

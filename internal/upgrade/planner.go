@@ -687,9 +687,11 @@ func (p planner) planRecycle(rec *Record, d Decision) Decision {
 		pod := t.pod(x)
 		switch {
 		case rec.Final && t.snap.IsExtra(x):
-			if !t.clean(x) {
-				acts = append(acts, Action{Kind: ActionReset, Pod: x, Owner: owner, Protectors: protectors})
-			}
+			// An extra pod that owns no slots is left as it is, a surplus replica or an empty primary: the
+			// scale-down deletes it. Resetting it here made it an empty primary that knows nothing while it was
+			// still an endpoint of the Service, and a client that refreshed its slot map from it failed a request
+			// with CLUSTERDOWN (redkey-robin#154). An extra pod that comes back on a retained volume with this
+			// state is reset before the next operation meets it (sanitizeExtraNodes, FindStaleScaleUpNodes).
 		case !pod.Current:
 			acts = append(acts, Action{Kind: ActionRecycle, Pod: x, Owner: owner, Protectors: protectors})
 		case !t.clean(x):

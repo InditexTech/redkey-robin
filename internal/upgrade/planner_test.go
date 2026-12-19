@@ -325,8 +325,9 @@ func (s *sim) run(hook func(iteration int, rec *Record)) {
 	s.t.Fatalf("upgrade did not finish\nsteps: %v\n%s", s.steps, s.dump())
 }
 
-// checkFinal asserts the target layout: every regular pod runs the new template, P shards on
-// regular pods each with R synced replicas, and the extra pods hold nothing.
+// checkFinal asserts the target layout: every regular pod runs the new template, P shards on regular
+// pods each with R synced replicas among the regular pods, and no extra pod owns slots or is followed
+// by a regular pod, so the scale-down can delete them as they are (redkey-robin#154).
 func (s *sim) checkFinal() {
 	s.t.Helper()
 	regular := s.p * (1 + s.r)
@@ -334,8 +335,13 @@ func (s *sim) checkFinal() {
 		if !p.current {
 			s.t.Fatalf("pod %d still runs the previous template\n%s", p.ordinal, s.dump())
 		}
-		if p.ordinal >= regular && (p.shard >= 0 || p.data >= 0 || !p.master) {
-			s.t.Fatalf("extra pod %d still holds shard data\n%s", p.ordinal, s.dump())
+		if p.ordinal >= regular && p.shard >= 0 {
+			s.t.Fatalf("extra pod %d still owns a shard\n%s", p.ordinal, s.dump())
+		}
+		if p.ordinal < regular && !p.master {
+			if m := s.byID(p.masterID); m != nil && m.ordinal >= regular {
+				s.t.Fatalf("regular pod %d still follows extra pod %d\n%s", p.ordinal, m.ordinal, s.dump())
+			}
 		}
 	}
 	for sh := range s.shards {
@@ -878,6 +884,39 @@ func TestExpandSlots(t *testing.T) {
 	got := expandSlots("0-2 7 [9->-abc] [10-<-def] x-3 11-12")
 	if want := []int{0, 1, 2, 7, 11, 12}; !slices.Equal(got, want) {
 		t.Errorf("expandSlots = %v, want %v", got, want)
+	}
+}
+
+// The final step hands the shard on the extra pods back to regular pods, and the extra pods are left as replicas for the
+// scale-down to delete: a reset made one an empty primary that knows nothing while it was still an endpoint of the
+// Service, and a client that refreshed its slot map from it failed with CLUSTERDOWN (redkey-robin#154).
+func TestPlanDoesNotResetTheExtraPodsInTheFinalStep(t *testing.T) {
+	for _, r := range []int{0, 1, 2} {
+		s := newSim(t, 3, r, true, canonical(3, r))
+		for range 500 {
+			d := s.step()
+			for _, a := range d.Actions {
+				if s.rec != nil && s.rec.Final && s.snapshot().IsExtra(a.Pod) && a.Kind == ActionReset {
+					t.Fatalf("R=%d: the final step reset extra pod %d", r, a.Pod)
+				}
+			}
+			if d.Done {
+				break
+			}
+		}
+		if s.rec == nil || s.rec.Phase != PhaseDone {
+			t.Fatalf("R=%d: the upgrade did not finish\nsteps: %v", r, s.steps)
+		}
+		extraReplicas := 0
+		for _, p := range s.pods {
+			if p.ordinal >= 3*(1+r) && !p.master {
+				extraReplicas++
+			}
+		}
+		if extraReplicas == 0 {
+			t.Errorf("R=%d: the extra pods were released before the scale-down", r)
+		}
+		s.checkFinal()
 	}
 }
 
