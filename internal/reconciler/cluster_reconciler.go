@@ -1026,6 +1026,19 @@ func (cr *ClusterReconciler) healTopology(ctx context.Context, config *redisv1.R
 	return cr.healthReconciler.HealMembership(ctx, nodes, password, meetMissing, config.Spec.Ephemeral)
 }
 
+// promoteReplicasOfDeadPrimaries runs HealthReconciler.PromoteReplicasOfDeadPrimaries on the pods that serve.
+func (cr *ClusterReconciler) promoteReplicasOfDeadPrimaries(ctx context.Context, config *redisv1.RedkeyConfig) (bool, error) {
+	podAddrs, err := kubernetes.GetServingPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
+	if err != nil {
+		return false, fmt.Errorf("getting pod addresses to promote the replicas of dead primaries: %w", err)
+	}
+	nodes := make([]health.Node, 0, len(podAddrs))
+	for name, addr := range podAddrs {
+		nodes = append(nodes, health.Node{Name: name, Addr: addr})
+	}
+	return cr.healthReconciler.PromoteReplicasOfDeadPrimaries(ctx, nodes, cr.getPassword(ctx, config))
+}
+
 // ensureReplicaTopology guarantees the live cluster matches the desired primary/replica
 // distribution before an operation (scaling or upgrade) declares itself complete. Pod
 // recreation mid-operation can leave a pod integrated with the wrong role — most commonly

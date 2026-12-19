@@ -7,6 +7,7 @@ package integration_test
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,6 +20,9 @@ import (
 
 	goredis "github.com/redis/go-redis/v9"
 
+	"github.com/inditextech/redkey-robin/internal/config"
+	"github.com/inditextech/redkey-robin/internal/health"
+	"github.com/inditextech/redkey-robin/internal/reconciler"
 	"github.com/inditextech/redkey-robin/internal/redis"
 	"github.com/inditextech/redkey-robin/internal/upgrade"
 )
@@ -38,6 +42,8 @@ type upgradePod struct {
 	// hung reports that the process is stopped (SIGSTOP): the kernel still accepts connections, and nothing answers,
 	// like a Redis whose event loop is blocked.
 	hung bool
+	// notReady makes the pod report not Ready, as a pod that is starting or whose Redis is gone.
+	notReady bool
 }
 
 type upgradeSim struct {
@@ -188,7 +194,9 @@ func (s *upgradeSim) Pods(context.Context) ([]upgrade.PodInput, error) {
 			out = append(out, upgrade.PodInput{Ordinal: o, Exists: false})
 			continue
 		}
-		out = append(out, upgrade.PodInput{Ordinal: o, Exists: true, Ready: true, Current: p.current, Addr: p.server.addr()})
+		out = append(out, upgrade.PodInput{
+			Ordinal: o, Exists: true, Ready: !p.notReady, Current: p.current, Addr: p.server.addr(),
+		})
 	}
 	return out, nil
 }
@@ -244,6 +252,20 @@ func (s *upgradeSim) HealMembership(ctx context.Context) (bool, error) {
 		time.Sleep(time.Second)
 	}
 	return changed, nil
+}
+
+// PromoteReplicasOfDeadPrimaries runs Robin's promotion on every pod that is not down.
+func (s *upgradeSim) PromoteReplicasOfDeadPrimaries(ctx context.Context) (bool, error) {
+	nodes := make([]health.Node, 0, len(s.pods))
+	for o, p := range s.pods {
+		if !p.down && !p.hung {
+			nodes = append(nodes, health.Node{Name: fmt.Sprintf("pod-%d", o), Addr: p.server.addr()})
+		}
+	}
+	hr := reconciler.NewHealthReconciler(nil, func(addr, password string) *redis.Client {
+		return redis.NewClient(addr, password)
+	}, config.NewRuntimeConfig(), slog.New(slog.NewTextHandler(GinkgoWriter, nil)))
+	return hr.PromoteReplicasOfDeadPrimaries(ctx, nodes, "")
 }
 
 func (s *upgradeSim) LoadRecord(context.Context) (*upgrade.Record, error) {
@@ -652,6 +674,43 @@ var _ = Describe("Shard-by-shard Rolling N+1 upgrade engine (real Redis)", Label
 		}, s)
 		Expect(persistent.Execute(ctx, snap, recycle)).To(MatchError(ContainSubstring("does not answer")))
 		Expect(s.pods[0].hung).To(BeTrue(), "the pod was deleted")
+	})
+
+	// redkey-robin#164: Redis does not let a replica start another election until 2 × 2 × cluster-node-timeout after
+	// its last one, so when a shard loses its primary twice in a short while its replica only takes over if Robin
+	// promotes it. During an upgrade the membership healing that does it waited for every pod to be Ready, and the pod
+	// it waited for was the one that replaced the lost primary.
+	It("promotes the replica of a dead primary while a pod is not Ready", func() {
+		s := newUpgradeSim(ctx, 3, 1, true)
+		// Pod 4 replicates pod 1; it must not take the shard over by itself, as after a recent election.
+		Expect(s.pods[4].server.client().ConfigSet(ctx, "cluster-replica-no-failover", "yes")).To(Succeed())
+		s.pods[7].notReady = true
+		By("losing the primary of pod 4 while pod 7 is not Ready")
+		s.pods[1].server.stop()
+		s.pods[1].notReady = true
+		lostID := ""
+		eventuallyRedis(func(g Gomega) {
+			nodes, err := s.pods[0].server.client().GetClusterNodes(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			for _, n := range nodes {
+				if redis.OwnsSlots(n.Slots) && strings.Contains(n.Flags, "fail") && !strings.Contains(n.Flags, "fail?") {
+					lostID = n.ID
+				}
+			}
+			g.Expect(lostID).NotTo(BeEmpty(), "the cluster has not flagged the lost primary yet")
+		})
+		st, err := s.pods[4].server.client().GetSelfState(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(st.Master).To(BeFalse(), "Redis promoted the replica by itself: the scenario needs it not to")
+
+		res, err := s.engine().Step(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.Progress).To(BeTrue(), "the step did not report the promotion")
+		eventuallyRedis(func(g Gomega) {
+			st, err := s.pods[4].server.client().GetSelfState(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(st.Master && st.Slots > 0).To(BeTrue(), "the replica of the dead primary was not promoted")
+		})
 	})
 
 	It("reports whether a replica holds a complete copy before promoting it", func() {
