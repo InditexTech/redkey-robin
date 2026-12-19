@@ -130,8 +130,8 @@ func (hr *HealthReconciler) Reconcile(ctx context.Context, nodes []health.Node, 
 
 	if !report.MembershipOK {
 		if remErr := hr.remediateMembership(ctx, report, nodes, password); remErr != nil {
-			hr.logger.Error("Membership remediation failed", "error", remErr)
-			return reconcileAfterWaitInterval, remErr
+			logRetried(ctx, hr.logger, "Membership remediation failed", remErr)
+			return reconcileAfterWaitInterval, retried(remErr)
 		}
 		// Membership changed — the cluster topology is in flux. Further remediation
 		// (slots, balance) must use fresh cluster state, not the stale report captured
@@ -142,16 +142,16 @@ func (hr *HealthReconciler) Reconcile(ctx context.Context, nodes []health.Node, 
 
 	if !report.SlotsCoveredOK {
 		if remErr := hr.remediateSlotCoverage(ctx, report, nodes, password); remErr != nil {
-			hr.logger.Error("Slot coverage remediation failed", "error", remErr)
-			return reconcileAfterWaitInterval, remErr
+			logRetried(ctx, hr.logger, "Slot coverage remediation failed", remErr)
+			return reconcileAfterWaitInterval, retried(remErr)
 		}
 	}
 
 	if !report.ReplicaSpreadOK {
 		topologyChanged, remErr := hr.remediateReplicaSpread(ctx, report, nodes, password, desiredPrimaries, desiredReplicasPerPrimary)
 		if remErr != nil {
-			hr.logger.Error("Replica spread remediation failed", "error", remErr)
-			return reconcileAfterWaitInterval, remErr
+			logRetried(ctx, hr.logger, "Replica spread remediation failed", remErr)
+			return reconcileAfterWaitInterval, retried(remErr)
 		}
 		if topologyChanged {
 			// Promoting or demoting nodes reshapes the cluster. The remaining checks
@@ -168,15 +168,15 @@ func (hr *HealthReconciler) Reconcile(ctx context.Context, nodes []health.Node, 
 
 	if !report.ClusterCheckOK {
 		if remErr := hr.remediateClusterCheck(ctx, nodes, password); remErr != nil {
-			hr.logger.Error("Cluster check remediation failed", "error", remErr)
-			return reconcileAfterWaitInterval, remErr
+			logRetried(ctx, hr.logger, "Cluster check remediation failed", remErr)
+			return reconcileAfterWaitInterval, retried(remErr)
 		}
 	}
 
 	if !report.BalancedOK {
 		if remErr := hr.remediateBalance(ctx, nodes, password); remErr != nil {
-			hr.logger.Error("Balance remediation failed", "error", remErr)
-			return reconcileAfterWaitInterval, remErr
+			logRetried(ctx, hr.logger, "Balance remediation failed", remErr)
+			return reconcileAfterWaitInterval, retried(remErr)
 		}
 	}
 

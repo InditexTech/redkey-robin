@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"time"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
@@ -325,7 +324,7 @@ func (r *Reconciler) reconcile(ctx context.Context) (schedule reconcileSchedule,
 		r.logger.Info("Configuration already applied, performing full cluster check")
 		schedule, err := r.clusterReconciler.ReconcileCluster(ctx, targetConfig, previousConfig)
 		if err != nil {
-			r.logger.Error("Cluster health check error", "error", err)
+			logCycleError(ctx, r.logger, "Cluster health check error", err)
 			scheduleRequired = schedule
 			onReconcilingError = true
 			break
@@ -538,15 +537,4 @@ func (r *Reconciler) applyRobinConfig(target *redisv1.RedkeyConfig, previous *re
 			"new", newClusterConfig,
 		)
 	}
-}
-
-// logCycleError logs the error that ends a reconcile cycle, which the next cycle retries. An update of an object that
-// another writer changed meanwhile (a conflict on the resourceVersion, which the updates of the StatefulSet already
-// retry) is expected, and is a WARN; anything else is an ERROR (redkey-robin#168).
-func logCycleError(ctx context.Context, logger *slog.Logger, msg string, err error) {
-	level := slog.LevelError
-	if apierrors.IsConflict(err) {
-		level = slog.LevelWarn
-	}
-	logger.Log(ctx, level, msg, "error", err)
 }
