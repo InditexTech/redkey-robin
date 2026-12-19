@@ -85,8 +85,8 @@ func (r *Reconciler) selectConfig(ctx context.Context) (previousConfig *redisv1.
 	// A forced configuration replaces the one that is InProgress when abandoning it is safe (redkey-robin#42).
 	forced, err := r.replaceWithForcedConfig(ctx, configs, previous, selected)
 	if err != nil {
-		r.logger.Error("Failed to replace the configuration in progress with the forced one, retrying on next cycle",
-			"error", err)
+		logCycleError(ctx, r.logger, "Failed to replace the configuration in progress with the forced one, "+
+			"retrying on next cycle", err)
 		return nil, nil, false, err
 	}
 	if forced != nil {

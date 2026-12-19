@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -173,19 +174,25 @@ func GetStatefulSetReplicas(ctx context.Context, c client.Client, clusterName, n
 // Robin owns the StatefulSet replica count throughout scaling operations, so this is
 // the single point where the pod count is changed. It is a no-op when the StatefulSet
 // already has the requested replica count.
+//
+// Every update of the StatefulSet reads it again and retries on a conflict: the StatefulSet controller updates its
+// status, and so its resourceVersion, while the pods change, and an update that was refused for that was logged as an
+// ERROR although the next reconcile succeeded (redkey-robin#168).
 func ScaleStatefulSet(ctx context.Context, c client.Client, clusterName, namespace string, replicas int32) error {
-	sts := &appsv1.StatefulSet{}
-	if err := c.Get(ctx, types.NamespacedName{Name: clusterName, Namespace: namespace}, sts); err != nil {
-		return fmt.Errorf("getting StatefulSet %s: %w", clusterName, err)
-	}
-	if sts.Spec.Replicas != nil && *sts.Spec.Replicas == replicas {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		sts := &appsv1.StatefulSet{}
+		if err := c.Get(ctx, types.NamespacedName{Name: clusterName, Namespace: namespace}, sts); err != nil {
+			return fmt.Errorf("getting StatefulSet %s: %w", clusterName, err)
+		}
+		if sts.Spec.Replicas != nil && *sts.Spec.Replicas == replicas {
+			return nil
+		}
+		sts.Spec.Replicas = &replicas
+		if err := c.Update(ctx, sts); err != nil {
+			return fmt.Errorf("scaling StatefulSet %s to %d replicas: %w", clusterName, replicas, err)
+		}
 		return nil
-	}
-	sts.Spec.Replicas = &replicas
-	if err := c.Update(ctx, sts); err != nil {
-		return fmt.Errorf("scaling StatefulSet %s to %d replicas: %w", clusterName, replicas, err)
-	}
-	return nil
+	})
 }
 
 // StatefulSetExists reports whether the cluster's StatefulSet currently exists.
@@ -706,32 +713,34 @@ func pvcRetentionPolicy(deletePVC *bool) *appsv1.StatefulSetPersistentVolumeClai
 // ReconcilePVCRetention normalizes existing StatefulSets without changing their pod template.
 // Scale-to-zero explicitly deletes PVCs; final Redkey deletion belongs to the Operator.
 func ReconcilePVCRetention(ctx context.Context, c client.Client, owner *redisv1.Redkey, deletePVC *bool) error {
-	sts := &appsv1.StatefulSet{}
-	if err := c.Get(ctx, client.ObjectKeyFromObject(owner), sts); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if len(sts.Spec.VolumeClaimTemplates) == 0 {
-		return nil
-	}
-	owned := false
-	for _, ref := range sts.OwnerReferences {
-		if ref.Kind == "Redkey" && ref.UID == owner.UID {
-			owned = true
-			break
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		sts := &appsv1.StatefulSet{}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(owner), sts); err != nil {
+			return client.IgnoreNotFound(err)
 		}
-	}
-	if !owned {
-		return fmt.Errorf("refusing to change retention on unrelated StatefulSet %s", sts.Name)
-	}
-	desired := pvcRetentionPolicy(deletePVC)
-	if reflect.DeepEqual(sts.Spec.PersistentVolumeClaimRetentionPolicy, desired) {
+		if len(sts.Spec.VolumeClaimTemplates) == 0 {
+			return nil
+		}
+		owned := false
+		for _, ref := range sts.OwnerReferences {
+			if ref.Kind == "Redkey" && ref.UID == owner.UID {
+				owned = true
+				break
+			}
+		}
+		if !owned {
+			return fmt.Errorf("refusing to change retention on unrelated StatefulSet %s", sts.Name)
+		}
+		desired := pvcRetentionPolicy(deletePVC)
+		if reflect.DeepEqual(sts.Spec.PersistentVolumeClaimRetentionPolicy, desired) {
+			return nil
+		}
+		sts.Spec.PersistentVolumeClaimRetentionPolicy = desired
+		if err := c.Update(ctx, sts); err != nil {
+			return fmt.Errorf("reconciling StatefulSet PVC retention: %w", err)
+		}
 		return nil
-	}
-	sts.Spec.PersistentVolumeClaimRetentionPolicy = desired
-	if err := c.Update(ctx, sts); err != nil {
-		return fmt.Errorf("reconciling StatefulSet PVC retention: %w", err)
-	}
-	return nil
+	})
 }
 
 // --- PodDisruptionBudget ---
@@ -963,6 +972,13 @@ const ConfigChecksumAnnotation = "redkey.inditex.dev/config-checksum"
 // reconciler controls which specific pods are recycled via manual deletion, ensuring only drained
 // primaries and their replicas are affected (preserving HA for active shards).
 func UpdateStatefulSetTemplate(ctx context.Context, c client.Client, clusterName, namespace string, config *redisv1.RedkeyConfig, owner *redisv1.Redkey, configChecksum string) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		return updateStatefulSetTemplate(ctx, c, clusterName, namespace, config, owner, configChecksum)
+	})
+}
+
+// updateStatefulSetTemplate is one attempt of UpdateStatefulSetTemplate, on the StatefulSet as it is read now.
+func updateStatefulSetTemplate(ctx context.Context, c client.Client, clusterName, namespace string, config *redisv1.RedkeyConfig, owner *redisv1.Redkey, configChecksum string) error {
 	sts := &appsv1.StatefulSet{}
 	if err := c.Get(ctx, types.NamespacedName{Name: clusterName, Namespace: namespace}, sts); err != nil {
 		return fmt.Errorf("getting StatefulSet %s for template update: %w", clusterName, err)
@@ -1029,22 +1045,24 @@ func UpdateStatefulSetTemplate(ctx context.Context, c client.Client, clusterName
 // Pods with ordinal >= partition will be recreated with the new template. Setting partition to 0
 // causes all pods to be updated.
 func SetStatefulSetPartition(ctx context.Context, c client.Client, clusterName, namespace string, partition int32) error {
-	sts := &appsv1.StatefulSet{}
-	if err := c.Get(ctx, types.NamespacedName{Name: clusterName, Namespace: namespace}, sts); err != nil {
-		return fmt.Errorf("getting StatefulSet %s for partition update: %w", clusterName, err)
-	}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		sts := &appsv1.StatefulSet{}
+		if err := c.Get(ctx, types.NamespacedName{Name: clusterName, Namespace: namespace}, sts); err != nil {
+			return fmt.Errorf("getting StatefulSet %s for partition update: %w", clusterName, err)
+		}
 
-	sts.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{
-		Type: appsv1.RollingUpdateStatefulSetStrategyType,
-		RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{
-			Partition: &partition,
-		},
-	}
+		sts.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{
+			Type: appsv1.RollingUpdateStatefulSetStrategyType,
+			RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{
+				Partition: &partition,
+			},
+		}
 
-	if err := c.Update(ctx, sts); err != nil {
-		return fmt.Errorf("setting StatefulSet %s partition to %d: %w", clusterName, partition, err)
-	}
-	return nil
+		if err := c.Update(ctx, sts); err != nil {
+			return fmt.Errorf("setting StatefulSet %s partition to %d: %w", clusterName, partition, err)
+		}
+		return nil
+	})
 }
 
 // IsPodOrdinalReady checks if a specific pod (by ordinal index) in the StatefulSet is Ready.

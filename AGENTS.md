@@ -214,6 +214,7 @@ There is currently no dedicated e2e target in this repository. Treat `make test-
 - A Robin process is scoped to one `Redkey`.
 - The reconciliation loop polls `RedkeyConfig` objects in sequence and should remain idempotent.
 - State transitions that can continue synchronously may trigger an immediate re-poll, but waiting states (for example pods becoming Ready or cluster convergence) must use the configured wait interval; idle and error states use their respective configured intervals.
+- Every read-modify-write of the StatefulSet (`ScaleStatefulSet`, `SetStatefulSetPartition`, `UpdateStatefulSetTemplate`, `ReconcilePVCRetention`) reads it again and retries on a conflict (`retry.RetryOnConflict`): the StatefulSet controller changes its `resourceVersion` with every status update while pods change (#168). An error that ends a reconcile cycle is logged with `logCycleError`, which logs a conflict as a WARN and anything else as an ERROR; the chaos suite of the operator fails a spec on any ERROR line of Robin outside an explicit allowlist.
 - Changes to CRD types come from the operator repository, not from Robin directly; keep the local module replacement aligned with the sibling checkout.
 - REUSE compliance is required: every source file must have an `SPDX-FileCopyrightText` and `SPDX-License-Identifier` header.
 
