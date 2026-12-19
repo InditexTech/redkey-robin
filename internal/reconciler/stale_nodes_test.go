@@ -7,6 +7,10 @@ package reconciler
 import (
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
+
 	"github.com/inditextech/redkey-robin/internal/redis"
 )
 
@@ -23,21 +27,28 @@ func TestShouldResetStaleNode(t *testing.T) {
 		state        redis.NodeState
 		isMember     bool
 		mustBeMaster bool
+		metByRobin   bool
 		want         bool
 	}{
-		{"non-member pristine pod is left alone", pristine, false, true, false},
-		{"non-member stale replica is reset", staleReplica, false, true, true},
-		{"non-member stale replica is reset even when a replica is expected", staleReplica, false, false, true},
-		{"non-member knowing peers is reset", knowsPeers, false, false, true},
-		{"non-member owning slots is reset", ownsSlots, false, false, true},
-		{"non-member holding keys is reset", hasKeys, false, false, true},
-		{"member master is never reset (idempotent after meet)", memberMaster, true, true, false},
-		{"member replica is kept when a replica is acceptable", staleReplica, true, false, false},
-		{"member replica is reset when a master is required (stuck cluster recovery)", staleReplica, true, true, true},
+		{"non-member pristine pod is left alone", pristine, false, true, false, false},
+		{"non-member stale replica is reset", staleReplica, false, true, false, true},
+		{"non-member stale replica is reset even when a replica is expected", staleReplica, false, false, false, true},
+		{"non-member knowing peers is reset", knowsPeers, false, false, false, true},
+		{"non-member owning slots is reset", ownsSlots, false, false, false, true},
+		{"non-member holding keys is reset", hasKeys, false, false, false, true},
+		{"member master is never reset (idempotent after meet)", memberMaster, true, true, false, false},
+		{"member replica is kept when a replica is acceptable", staleReplica, true, false, false, false},
+		{"member replica is reset when a master is required (stuck cluster recovery)", staleReplica, true, true, false, true},
+		// redkey-robin#151: the pass after Robin met an extra pod, the members may not list it yet.
+		{"non-member that Robin met, an empty primary knowing peers, is left alone", knowsPeers, false, false, true, false},
+		{"non-member that Robin met, as the extra primary, is left alone", knowsPeers, false, true, true, false},
+		{"non-member that Robin met but is a replica is reset", staleReplica, false, false, true, true},
+		{"non-member that Robin met but owns slots is reset", ownsSlots, false, false, true, true},
+		{"non-member that Robin met but holds keys is reset", hasKeys, false, false, true, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := shouldResetStaleNode(tt.state, tt.isMember, tt.mustBeMaster); got != tt.want {
+			if got := shouldResetStaleNode(tt.state, tt.isMember, tt.mustBeMaster, tt.metByRobin); got != tt.want {
 				t.Fatalf("shouldResetStaleNode() = %v, want %v", got, tt.want)
 			}
 		})
@@ -86,5 +97,27 @@ func TestClusterMembershipAddUnitesViews(t *testing.T) {
 	}
 	if m.contains("old", "10.0.0.5:6379") {
 		t.Error("a node that no view lists is not a member")
+	}
+}
+
+// The extra pods that Robin met are remembered for the upgrade of one configuration only: a pod of another upgrade
+// with the same ID (a retained PVC) is judged by what it is.
+func TestMetExtraIsScopedToTheUpgradeOfOneConfiguration(t *testing.T) {
+	cr := &ClusterReconciler{}
+	first := &redisv1.RedkeyConfig{ObjectMeta: metav1.ObjectMeta{UID: "uid-1"}}
+	second := &redisv1.RedkeyConfig{ObjectMeta: metav1.ObjectMeta{UID: "uid-2"}}
+	if cr.metExtra(first, "a") {
+		t.Fatal("nothing was met yet")
+	}
+	cr.recordMetExtra(first, []string{"a", "b"})
+	if !cr.metExtra(first, "a") || !cr.metExtra(first, "b") || cr.metExtra(first, "c") {
+		t.Fatal("the IDs met for the upgrade must be remembered, and only those")
+	}
+	if cr.metExtra(second, "a") {
+		t.Fatal("an ID met for the upgrade of another configuration must not count")
+	}
+	cr.recordMetExtra(second, []string{"c"})
+	if cr.metExtra(second, "a") || !cr.metExtra(second, "c") {
+		t.Fatal("a new upgrade starts with no met IDs")
 	}
 }
