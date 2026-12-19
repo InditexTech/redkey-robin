@@ -1,0 +1,25 @@
+AGENTS.md
+  s_540d3fb1b633ea::t_2dc0ce5311479d 141-146
+.github/PULL_REQUEST_TEMPLATE.md
+  s_540d3fb1b633ea::t_2dc0ce5311479d 16
+CONTRIBUTING.md
+  s_540d3fb1b633ea::t_2dc0ce5311479d 48-51
+CHANGELOG.md
+  s_540d3fb1b633ea::t_2dc0ce5311479d 24-26
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "bf564fd24f61272ca35c079a98bce020af1e0906",
+  "prompts": {},
+  "sessions": {
+    "s_540d3fb1b633ea": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "e799129d-5543-43b6-ac4a-6adeb8cd717f",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
