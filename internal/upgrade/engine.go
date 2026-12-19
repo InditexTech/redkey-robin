@@ -249,6 +249,11 @@ func Inspect(ctx context.Context, primaries, replicasPerPrimary int, inputs []Po
 		p.Reachable = true
 		p.ID, p.Master, p.MasterID = st.ID, st.Master, st.MasterID
 		p.Slots, p.Keys, p.LinkUp, p.Syncing = st.Slots, st.Keys, st.LinkUp, st.Syncing
+		for _, n := range st.Nodes {
+			if strings.Contains(n.Flags, "myself") {
+				p.SlotRanges, p.ConfigEpoch = n.Slots, n.Epoch
+			}
+		}
 	}
 	return s
 }

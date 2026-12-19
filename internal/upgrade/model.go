@@ -116,9 +116,14 @@ type Pod struct {
 	Master   bool
 	MasterID string
 	Slots    int
-	Keys     int64
-	LinkUp   bool
-	Syncing  bool
+	// SlotRanges are the slots the pod claims in its own view, as CLUSTER NODES lists them ("0-5460 5461").
+	SlotRanges string
+	// ConfigEpoch is the config epoch of the pod in its own view: of two pods that claim the same slots, Redis gives
+	// them to the one with the higher epoch.
+	ConfigEpoch int
+	Keys        int64
+	LinkUp      bool
+	Syncing     bool
 }
 
 // Snapshot is the state of every pod of the cluster during an upgrade, regular and extra.

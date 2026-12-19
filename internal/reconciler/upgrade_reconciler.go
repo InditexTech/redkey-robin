@@ -444,12 +444,18 @@ func (cr *ClusterReconciler) handleUpgradeShards(ctx context.Context, config *re
 	}, &upgradeEnv{cr: cr, config: config})
 
 	res, err := engine.Step(ctx)
+	block := cr.upgradeBlock
+	cr.upgradeBlock = res.Blocked
 	switch {
 	case err != nil:
 		cr.logger.Warn("Rolling upgrade: step failed, will retry", "error", err)
 		return reconcileAfterWaitInterval, nil
 	case res.Blocked != "":
-		cr.logger.Error("Rolling upgrade: blocked, the upgrade cannot continue safely", "reason", res.Blocked)
+		if res.Blocked != block {
+			cr.logger.Error("Rolling upgrade: blocked, the upgrade cannot continue safely", "reason", res.Blocked)
+		} else {
+			cr.logger.Debug("Rolling upgrade: still blocked", "reason", res.Blocked)
+		}
 		return reconcileAfterInterval, nil
 	case res.Done:
 		cr.logger.Info("Rolling upgrade: every shard upgraded, removing the extra pods")

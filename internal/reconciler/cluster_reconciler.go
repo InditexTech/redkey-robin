@@ -37,7 +37,10 @@ type ClusterReconciler struct {
 	runtimeConfig    *robinconfig.RuntimeConfig
 	logger           *slog.Logger
 	healthReconciler *HealthReconciler
-	orphans          *OrphanMigrations
+	// upgradeBlock is the reason the rolling upgrade was blocked for in the last cycle, so that a block is logged
+	// as an error once and not in every cycle while it lasts.
+	upgradeBlock string
+	orphans      *OrphanMigrations
 }
 
 // NewClusterReconciler creates a new ClusterReconciler.

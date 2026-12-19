@@ -7,6 +7,7 @@ package upgrade
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -475,9 +476,71 @@ func (p planner) shardOwner(rec *Record, d Decision) (int, Decision, bool) {
 			// waiting for it would block the upgrade for ever: start over from the live topology.
 			return -1, p.startStep(nil, d), false
 		}
-		d.Blocked = fmt.Sprintf("pods %v of the step in progress all own slots; expected a single shard", owners)
+		if top, ok := p.sameShardClaimed(owners); ok {
+			// The primary of the step was cut off and Redis promoted its replica, or a failover is in progress:
+			// both claim the slots of the shard until the cluster agrees, which it does by itself when they can
+			// talk again, in favour of the higher config epoch (redkey-robin#152).
+			d.Wait = fmt.Sprintf("pods %v of the step in progress claim the same slots (a partition or a failover "+
+				"in progress); waiting for the cluster to agree on pod %d, which has the highest config epoch", owners, top)
+			return -1, d, false
+		}
+		d.Blocked = fmt.Sprintf("pods %v of the step in progress own different slots; expected a single shard", owners)
 	}
 	return -1, d, false
+}
+
+// sameShardClaimed reports whether the owners all claim slots of one shard, each sharing a slot with another, and
+// returns the one with the highest config epoch, which Redis gives the slots to once they can talk.
+func (p planner) sameShardClaimed(owners []int) (int, bool) {
+	seen := map[int]int{}
+	for _, o := range owners {
+		for _, slot := range expandSlots(p.t.pod(o).SlotRanges) {
+			seen[slot]++
+		}
+	}
+	top := -1
+	for _, o := range owners {
+		shared := false
+		for _, slot := range expandSlots(p.t.pod(o).SlotRanges) {
+			if seen[slot] > 1 {
+				shared = true
+				break
+			}
+		}
+		if !shared {
+			return -1, false
+		}
+		if top < 0 || p.t.pod(o).ConfigEpoch > p.t.pod(top).ConfigEpoch {
+			top = o
+		}
+	}
+	return top, top >= 0
+}
+
+// expandSlots returns the slots of a CLUSTER NODES slot field ("0-5460 5461"), leaving out the markers of
+// migrating and importing slots ("[100->-id]").
+func expandSlots(ranges string) []int {
+	var out []int
+	for _, f := range strings.Fields(ranges) {
+		if strings.HasPrefix(f, "[") {
+			continue
+		}
+		lo, hi, isRange := strings.Cut(f, "-")
+		a, err := strconv.Atoi(lo)
+		if err != nil {
+			continue
+		}
+		b := a
+		if isRange {
+			if b, err = strconv.Atoi(hi); err != nil {
+				continue
+			}
+		}
+		for s := a; s <= b; s++ {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // adoptOwner handles a shard that a fault has left served by a pod outside the step in progress. The

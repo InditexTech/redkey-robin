@@ -686,6 +686,14 @@ var _ = Describe("Shard-by-shard Rolling N+1 upgrade engine (real Redis)", Label
 		pods, err := s.Pods(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		snap := upgrade.Inspect(ctx, 3, 1, pods, "")
+		// The planner tells two pods that claim the same shard from two shards by the slots each claims.
+		ranges := map[string]bool{}
+		for o := range 3 {
+			Expect(snap.Pods[o].SlotRanges).NotTo(BeEmpty(), "pod %d serves a shard", o)
+			ranges[snap.Pods[o].SlotRanges] = true
+		}
+		Expect(ranges).To(HaveLen(3), "each primary claims its own slots")
+		Expect(snap.Pods[3].SlotRanges).To(BeEmpty(), "a replica claims no slots")
 		e := s.engine()
 		// Pod 0 serves a shard: never reset or recycled.
 		Expect(e.Execute(ctx, snap, upgrade.Action{Kind: upgrade.ActionReset, Pod: 0, Owner: -1})).
