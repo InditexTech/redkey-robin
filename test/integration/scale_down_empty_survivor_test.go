@@ -10,6 +10,8 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+
+	"github.com/inditextech/redkey-robin/internal/redis"
 )
 
 // planScaleDown keeps a surviving primary without slots when too few survivors own slots (Robin#116),
@@ -56,6 +58,63 @@ var _ = Describe("Scale-down drain onto a surviving primary without slots (real 
 			total += st.Slots
 		}
 		Expect(total).To(Equal(redisClusterSlots), "every slot is owned by a kept primary")
+		expectRedisKeysReadable(ctx, a, asmKeys)
+	})
+
+	// redkey-robin#148: with replicas, a shard whose pods are all on removed ordinals is not drained onto the surviving
+	// primary without slots: that primary becomes a replica of it, and a coordinated failover hands it the shard. No
+	// slot moves, so every shard keeps its range, and the old primary is left a replica that the scale-down removes.
+	It("hands a whole shard to a surviving primary without slots by replication, keeping every slot range", func() {
+		requireRedisBinaries()
+		a := startUpgradeServer("a", true)
+		b := startUpgradeServer("b", true)
+		removed := startUpgradeServer("removed", true)
+		empty := startUpgradeServer("empty", true)
+		formRedisCluster(ctx, a, b, removed)
+		meetRedis(ctx, a, empty)
+		waitRedisConverged(ctx, a, b, removed, empty)
+		writeRedisKeys(ctx, a, asmKeys)
+
+		ranges := func() map[string]string {
+			GinkgoHelper()
+			nodes, err := a.client().GetClusterNodes(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			out := map[string]string{}
+			for _, n := range nodes {
+				if redis.OwnsSlots(n.Slots) {
+					out[n.ID] = n.Slots
+				}
+			}
+			return out
+		}
+		before := ranges()
+		removedID, emptyID := removed.id(ctx), empty.id(ctx)
+
+		Expect(empty.client().ClusterReplicate(ctx, removedID)).To(Succeed())
+		eventuallyRedis(func(g Gomega) {
+			st, err := empty.client().GetSelfState(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(st.LinkUp && !st.Syncing).To(BeTrue(), "the replica has not finished its sync")
+		})
+		Expect(empty.client().ClusterFailover(ctx)).To(Succeed())
+		eventuallyRedis(func(g Gomega) {
+			st, err := empty.client().GetSelfState(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(st.Master && st.Slots > 0).To(BeTrue(), "the coordinated failover did not complete")
+			old, err := removed.client().GetSelfState(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(old.Master).To(BeFalse())
+			g.Expect(old.MasterID).To(Equal(emptyID), "the old primary must follow the pod that took its shard")
+		})
+		waitRedisConverged(ctx, a, b, removed, empty)
+
+		after := ranges()
+		Expect(after).To(HaveLen(3))
+		Expect(after[emptyID]).To(Equal(before[removedID]), "the shard keeps its range on the pod that took it")
+		for _, kept := range []*redisServer{a, b} {
+			id := kept.id(ctx)
+			Expect(after[id]).To(Equal(before[id]), "the range of %s changed", kept.name)
+		}
 		expectRedisKeysReadable(ctx, a, asmKeys)
 	})
 })
