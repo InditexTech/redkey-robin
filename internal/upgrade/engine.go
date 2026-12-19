@@ -427,7 +427,7 @@ func (e *Engine) guardShard(ctx context.Context, snap Snapshot, a Action) error 
 }
 
 // recycle deletes the pod so it is recreated with the new template. A persistent pod is reset to a
-// pristine empty primary first, so the recreated pod reloads neither stale keys nor a stale identity.
+// pristine empty primary and shut down first, so the recreated pod reloads neither stale keys nor a stale identity.
 func (e *Engine) recycle(ctx context.Context, snap Snapshot, a Action) error {
 	if !snap.Pods[a.Pod].Reachable {
 		return e.recycleWithoutAnswer(ctx, snap, a)
@@ -437,11 +437,17 @@ func (e *Engine) recycle(ctx context.Context, snap Snapshot, a Action) error {
 		return err
 	}
 	if !e.cfg.Ephemeral {
+		// Reset and shut down in one go: between a reset and the deletion the node would be an empty primary that
+		// knows no other node and is still an endpoint of the Service (redkey-robin#169).
 		c := redis.NewClient(snap.Pods[a.Pod].Addr, e.cfg.Password)
-		_, err := c.ResetToPristine(ctx)
+		incomplete, err := c.ResetToPristineAndShutdown(ctx)
 		_ = c.Close()
 		if err != nil {
 			return err
+		}
+		if incomplete != nil {
+			e.cfg.Logger.Warn("Rolling upgrade: the reset before the recycle may be incomplete; the recreated pod is "+
+				"reset if it comes back with state", "pod", a.Pod, "error", incomplete)
 		}
 	}
 	if err := e.env.DeletePod(ctx, a.Pod); err != nil {

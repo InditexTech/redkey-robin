@@ -9,10 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/inditextech/redkey-robin/internal/reconciler"
 	"github.com/inditextech/redkey-robin/internal/redis"
@@ -175,6 +177,92 @@ var _ = Describe("Stale node state on reused volumes (integration, real Redis)",
 		Expect(st.Pristine()).To(BeTrue(),
 			"no keys should be reloaded nor slots claimed after restart: %+v\nlog:\n%s", st, replica.log())
 	}, NodeTimeout(specTimeout))
+
+	// redkey-robin#169: an upgrade step of a persistent cluster resets a pod before it deletes it, and in between the
+	// node answered clients as an empty primary that knows no other node (CLUSTERDOWN Hash slot not served).
+	DescribeTable("resets and shuts down a recycled node without a client ever seeing it empty",
+		func(ctx SpecContext, replica bool) {
+			n0, n1, n2 := startRedisServer("node-0"), startRedisServer("node-1"), startRedisServer("node-2")
+			formRedisCluster(ctx, n0, n1, n2)
+			writeRedisKeys(ctx, n0, testKeys)
+			target := startRedisServer("recycled")
+			meetRedis(ctx, n0, target)
+			waitRedisConverged(ctx, n0, n1, n2, target)
+			if replica {
+				Expect(target.client().ClusterReplicate(ctx, n0.id(ctx))).To(Succeed())
+				eventuallyRedis(func(g Gomega) {
+					st, err := target.client().GetNodeState(ctx)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(st.IsReplica && st.DBSize > 0).To(BeTrue(), "the replica should be synced")
+				})
+			}
+			// The node is reset once the AOF of its full synchronization is written (see the spec below).
+			eventuallyRedis(func(g Gomega) {
+				info, err := goredis.NewClient(&goredis.Options{Addr: target.addr()}).Info(ctx, "persistence").Result()
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(info).To(ContainSubstring("aof_rewrite_in_progress:0"))
+				g.Expect(info).To(ContainSubstring("aof_rewrite_scheduled:0"))
+			})
+			oldID := target.id(ctx)
+
+			// A client that asks the node for its slot map and for a key as fast as it can, as a client that uses
+			// it as its seed does. It counts the answers of a node that knows the cluster: a slot map and a MOVED.
+			var answered, emptyAnswers atomic.Int64
+			var firstEmpty atomic.Value
+			watchCtx, stopWatch := context.WithCancel(ctx)
+			watched := make(chan struct{})
+			go func() {
+				defer GinkgoRecover()
+				defer close(watched)
+				c := goredis.NewClient(&goredis.Options{Addr: target.addr(), MaxRetries: -1,
+					DialTimeout: time.Second, ReadTimeout: time.Second})
+				defer func() { _ = c.Close() }()
+				for watchCtx.Err() == nil {
+					// CLUSTER SLOTS, which redis-cli and many cluster clients still read the slot map with.
+					slots, err := c.Do(watchCtx, "CLUSTER", "SLOTS").Slice()
+					getErr := c.Get(watchCtx, "key:1").Err()
+					empty := ""
+					switch {
+					case err == nil && len(slots) == 0:
+						empty = "an empty CLUSTER SLOTS"
+					case getErr != nil && strings.Contains(getErr.Error(), "CLUSTERDOWN"):
+						empty = getErr.Error()
+					}
+					switch {
+					case empty != "":
+						emptyAnswers.Add(1)
+						firstEmpty.CompareAndSwap(nil, empty)
+					case err == nil && getErr != nil && strings.HasPrefix(getErr.Error(), "MOVED"):
+						answered.Add(1)
+					}
+				}
+			}()
+			Eventually(answered.Load).Should(BeNumerically(">", 100))
+			// Until the node knows the cluster is ok it answers CLUSTERDOWN, which is not what this looks for.
+			emptyAnswers.Store(0)
+			firstEmpty = atomic.Value{}
+
+			incomplete, err := target.client().ResetToPristineAndShutdown(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(incomplete).NotTo(HaveOccurred())
+			exited := make(chan error, 1)
+			go func() { exited <- target.cmd.Wait() }()
+			Eventually(exited).WithTimeout(10*time.Second).Should(Receive(), "the node did not shut down")
+			target.cmd = nil
+			time.Sleep(200 * time.Millisecond)
+			stopWatch()
+			<-watched
+			Expect(emptyAnswers.Load()).To(BeZero(), "a client saw the reset node: %v", firstEmpty.Load())
+
+			// The pod is recreated on its volume.
+			target.start()
+			st := target.state(ctx)
+			Expect(st.Pristine()).To(BeTrue(), "the recreated node is not pristine: %+v\nlog:\n%s", st, target.log())
+			Expect(st.ID).NotTo(Equal(oldID))
+		},
+		Entry("a replica", true, NodeTimeout(specTimeout)),
+		Entry("a primary without slots", false, NodeTimeout(specTimeout)),
+	)
 
 	// node connects a Robin node to a running server, as initNodes does for a pod.
 	node := func(ctx context.Context, s *redisServer) *redis.Node {
