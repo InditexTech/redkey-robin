@@ -138,6 +138,12 @@ make verify      # tidy + fmt + vet + build + test (unit tests only)
 
 ---
 
+## Security Release Notes
+
+Every vulnerability fix must add an entry under `Unreleased` in [CHANGELOG.md](./CHANGELOG.md). For publicly disclosed vulnerabilities, list each CVE (or a published advisory ID such as GHSA or GO if no CVE exists), link to the advisory, name the affected component or dependency and the fixed version, and briefly describe the fix. List each identifier once, even if it affects multiple components. Include those identifiers and links in the published release notes.
+
+For embargoed reports, follow [SECURITY.md](./SECURITY.md) and defer public details until coordinated disclosure.
+
 ## Testing Instructions
 
 ### Mandatory validation for every change
