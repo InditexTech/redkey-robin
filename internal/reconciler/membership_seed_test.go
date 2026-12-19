@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -66,6 +67,55 @@ func TestHealMembershipDoesNotNeedTheFirstNodeToAnswer(t *testing.T) {
 	// the wait for the gossip that follows a change.
 	if limit := 2*membershipPeerOpTimeout + config.NewRuntimeConfig().ClusterMeetWait() + 2*time.Second; elapsed > limit {
 		t.Errorf("the healing took %s with a dead node first, want at most %s", elapsed.Round(100*time.Millisecond), limit)
+	}
+}
+
+// startHungNode starts a server that accepts connections and never answers, like a Redis whose event loop is
+// blocked, and returns its address.
+func startHungNode(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// A pod whose Redis hangs is a live pod that the cluster does not list once it is forgotten. Meeting it changed the
+// membership in every cycle, which ended the cycle before the upgrade could recycle that pod, and each call to it
+// waited for the client's timeouts instead of the deadline of the healing (redkey-robin#146).
+func TestHealMembershipDoesNotMeetNorWaitForANodeThatDoesNotAnswer(t *testing.T) {
+	// The healing tells the nodes apart by IP, and the seed is reached as localhost so that the hung node, at
+	// 127.0.0.1, is not taken for it: the seed lists itself without an address, as a node that never learned its
+	// IP does, and the healing gives it the one it was reached at.
+	seed := startStubNode(t, seedNodeID)
+	seed.nodes = fmt.Sprintf("%s :%d@1%d myself,master - 0 0 1 connected 0-16383\n", seedNodeID, seed.port(), seed.port())
+	seedAddr := fmt.Sprintf("localhost:%d", seed.port())
+	hung := startHungNode(t)
+
+	start := time.Now()
+	changed, err := newMembershipHealer().HealMembership(context.Background(),
+		[]health.Node{{Name: "seed", Addr: seedAddr}, {Name: "hung", Addr: hung}}, "", true, true)
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed || len(seed.commandsOf("CLUSTER MEET")) > 0 {
+		t.Errorf("a node that does not answer was met (changed=%v)", changed)
+	}
+	if limit := membershipPeerOpTimeout + 2*time.Second; elapsed > limit {
+		t.Errorf("the healing took %s with a hung node, want at most %s", elapsed.Round(100*time.Millisecond), limit)
 	}
 }
 

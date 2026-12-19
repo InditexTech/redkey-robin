@@ -30,6 +30,7 @@ type simPod struct {
 	syncing  bool
 	syncLeft int
 	oom      bool
+	hung     bool // Ready, but Redis does not answer
 }
 
 type sim struct {
@@ -96,11 +97,11 @@ func (s *sim) byID(id string) *simPod {
 }
 
 func (s *sim) snapshot() Snapshot {
-	snap := Snapshot{Primaries: s.p, ReplicasPerPrimary: s.r}
+	snap := Snapshot{Primaries: s.p, ReplicasPerPrimary: s.r, Ephemeral: s.ephemeral}
 	for _, p := range s.pods {
 		pod := Pod{Ordinal: p.ordinal, Exists: p.exists, Ready: p.exists, Current: p.current, OOMKilled: p.oom,
-			Addr: fmt.Sprintf("pod-%d:6379", p.ordinal), Reachable: p.exists}
-		if p.exists {
+			Addr: fmt.Sprintf("pod-%d:6379", p.ordinal), Reachable: p.exists && !p.hung}
+		if pod.Reachable {
 			pod.ID, pod.Master, pod.MasterID = p.id, p.master, p.masterID
 			if p.shard >= 0 {
 				pod.Slots = 100
@@ -110,7 +111,7 @@ func (s *sim) snapshot() Snapshot {
 			}
 			if !p.master {
 				m := s.byID(p.masterID)
-				pod.LinkUp = m != nil && !p.syncing
+				pod.LinkUp = m != nil && !m.hung && !p.syncing
 				pod.Syncing = p.syncing
 			}
 		}
@@ -121,7 +122,7 @@ func (s *sim) snapshot() Snapshot {
 
 // recreate models a pod deleted and recreated by the StatefulSet with the new template.
 func (s *sim) recreate(p *simPod, keepState bool) {
-	p.current = true
+	p.current, p.hung = true, false
 	if keepState {
 		return
 	}
@@ -140,7 +141,7 @@ func (s *sim) kill(ordinal int) {
 		s.recreate(p, false)
 		return
 	}
-	p.current = true
+	p.current, p.hung = true, false
 	if p.shard < 0 && p.master && p.data >= 0 {
 		// A persistent primary that lost its slots to a promoted replica rejoins as its replica.
 		if np := s.ownerOf(p.data); np != nil {
@@ -646,6 +647,165 @@ func TestPlanWaitsForNotReadyPods(t *testing.T) {
 	d := Plan(Input{Snapshot: s.snapshot(), Config: simConfig, ConfigUID: simUID})
 	if d.Wait == "" || d.Record != nil || len(d.Actions) > 0 {
 		t.Fatalf("expected a wait, got %+v", d)
+	}
+}
+
+// failedOver holds right after the coordinated failover of a regular step, before the step is recorded as recycling.
+func failedOver(s *sim, rec *Record) bool {
+	return rec != nil && !rec.Final && rec.Phase == PhaseTransfer && destOwner(s, rec) >= 0
+}
+
+// hangSources hangs every source of the step that is not a destination.
+func hangSources(s *sim, rec *Record) {
+	for _, x := range rec.Source {
+		if !slices.Contains(rec.Destination, x) {
+			s.pods[x].hung = true
+		}
+	}
+}
+
+// A source of the step whose Redis hangs once the shard is on the destination is recycled without waiting for it
+// in an ephemeral cluster (redkey-robin#146): deleting it is what the step does next.
+func TestPlanRecyclesAHungSourceOfAnEphemeralCluster(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		r    int
+		when func(s *sim, rec *Record) bool
+	}{
+		{"after the failover", 1, failedOver},
+		{"while recycling", 1, recycling},
+		{"R=2 after the failover", 2, failedOver},
+		{"R=0 after the failover", 0, failedOver},
+		// Redis can leave the replicas of the old primary following it after a coordinated failover: the step
+		// attaches them to the new owner before it recycles the old one, although the old one does not answer.
+		{"a destination replica still following the old primary", 1, func(s *sim, rec *Record) bool {
+			if !failedOver(s, rec) {
+				return false
+			}
+			old := s.pods[slices.Min(rec.Source)]
+			for _, x := range rec.Destination {
+				if p := s.pods[x]; !p.master {
+					p.masterID = old.id
+				}
+			}
+			return true
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSim(t, 3, tc.r, true, canonical(3, tc.r))
+			var hung []int
+			h := once(tc.when, func(s *sim, rec *Record) {
+				hangSources(s, rec)
+				for _, x := range rec.Source {
+					if s.pods[x].hung {
+						hung = append(hung, x)
+					}
+				}
+			})
+			waits := 0
+			for i := range 500 {
+				h(s, i, s.rec)
+				d := s.step()
+				if strings.Contains(d.Wait, "is not reachable") {
+					waits++
+				}
+				if d.Done {
+					s.checkFinal()
+					break
+				}
+			}
+			if len(hung) == 0 {
+				t.Fatal("no source was hung")
+			}
+			if waits > 0 {
+				t.Errorf("the planner waited %d times for an unreachable pod\nsteps: %v", waits, s.steps)
+			}
+			for _, x := range hung {
+				if s.pods[x].hung {
+					t.Errorf("pod %d is still hung: it was not recycled", x)
+				}
+			}
+		})
+	}
+}
+
+// A persistent pod keeps on its volume an identity and data that only a reset clears, so a hung source is waited for
+// until its Redis answers again (the liveness probe restarts it in place).
+func TestPlanWaitsForAHungSourceOfAPersistentCluster(t *testing.T) {
+	s := newSim(t, 3, 1, false, canonical(3, 1))
+	var hung []int
+	for range 500 {
+		if failedOver(s, s.rec) {
+			hangSources(s, s.rec)
+			for _, x := range s.rec.Source {
+				if s.pods[x].hung {
+					hung = append(hung, x)
+				}
+			}
+			break
+		}
+		s.step()
+	}
+	if len(hung) == 0 {
+		t.Fatal("the failover never happened")
+	}
+	for range 3 {
+		if d := s.step(); !strings.Contains(d.Wait, fmt.Sprintf("pod %d is not reachable", hung[0])) || len(d.Actions) > 0 {
+			t.Fatalf("expected a wait for pod %d, got %+v", hung[0], d)
+		}
+	}
+	for _, x := range hung {
+		s.pods[x].hung = false
+	}
+	s.run(nil)
+}
+
+// A hung pod that the step still needs, or that is not a source of the step, is waited for in an ephemeral cluster
+// too.
+func TestPlanWaitsForAHungPodThatIsNotASpentSource(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		when func(s *sim, rec *Record) bool
+		pick func(s *sim, rec *Record) int
+	}{
+		{"the source primary while the reserve syncs", syncing, sourceOwner},
+		{"the new primary after the failover", failedOver, destOwner},
+		{"a destination replica after the failover", failedOver, func(s *sim, rec *Record) int {
+			for _, x := range rec.Destination {
+				if x != destOwner(s, rec) {
+					return x
+				}
+			}
+			return -1
+		}},
+		{"a pod outside the step after the failover", failedOver, func(s *sim, rec *Record) int {
+			for _, p := range s.pods {
+				if !slices.Contains(rec.Source, p.ordinal) && !slices.Contains(rec.Destination, p.ordinal) {
+					return p.ordinal
+				}
+			}
+			return -1
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSim(t, 3, 1, true, canonical(3, 1))
+			x := -1
+			for range 500 {
+				if tc.when(s, s.rec) {
+					x = tc.pick(s, s.rec)
+					break
+				}
+				s.step()
+			}
+			if x < 0 {
+				t.Fatal("the condition never held")
+			}
+			s.pods[x].hung = true
+			d := Plan(Input{Snapshot: s.snapshot(), Record: s.rec, Config: simConfig, ConfigUID: simUID})
+			if !strings.Contains(d.Wait, fmt.Sprintf("pod %d is not reachable", x)) || len(d.Actions) > 0 || d.Record != nil {
+				t.Fatalf("expected a wait for pod %d, got %+v", x, d)
+			}
+		})
 	}
 }
 

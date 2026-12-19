@@ -125,6 +125,8 @@ type Pod struct {
 type Snapshot struct {
 	Primaries          int
 	ReplicasPerPrimary int
+	// Ephemeral reports whether the cluster keeps no data on volumes.
+	Ephemeral bool
 	// Pods holds one entry per ordinal, from 0 to Total()-1.
 	Pods []Pod
 }

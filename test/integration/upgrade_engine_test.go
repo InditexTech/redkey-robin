@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -34,6 +35,9 @@ type upgradePod struct {
 	server  *redisServer
 	current bool
 	down    bool
+	// hung reports that the process is stopped (SIGSTOP): the kernel still accepts connections, and nothing answers,
+	// like a Redis whose event loop is blocked.
+	hung bool
 }
 
 type upgradeSim struct {
@@ -147,7 +151,14 @@ func (s *upgradeSim) deletePod(ordinal int) {
 	if p.down {
 		return
 	}
-	p.server.stop()
+	if p.hung {
+		// The kubelet kills a container that does not stop within its grace period.
+		_ = p.server.cmd.Process.Kill()
+		_ = p.server.cmd.Wait()
+		p.server.cmd, p.hung = nil, false
+	} else {
+		p.server.stop()
+	}
 	if s.ephemeral {
 		entries, err := os.ReadDir(p.server.dir)
 		Expect(err).NotTo(HaveOccurred())
@@ -191,10 +202,18 @@ func (s *upgradeSim) DeletePod(_ context.Context, ordinal int) error {
 // no longer a live pod (the previous identity of a recreated pod) and meets live pods the cluster
 // does not know. A slot-owning entry is left to Redis' own failover.
 func (s *upgradeSim) HealMembership(ctx context.Context) (bool, error) {
-	live := s.live()
+	// A hung pod is a live pod: its entry is not forgotten (Robin only forgets it once the cluster flags it as
+	// failing). No command is sent to it, which would only wait for its timeouts.
+	var live []*redisServer
 	liveAddrs := map[string]bool{}
-	for _, srv := range live {
-		liveAddrs[srv.addr()] = true
+	for _, p := range s.pods {
+		if p.down {
+			continue
+		}
+		liveAddrs[p.server.addr()] = true
+		if !p.hung {
+			live = append(live, p.server)
+		}
 	}
 	changed := false
 	ref := live[0].client()
@@ -397,6 +416,37 @@ func (s *upgradeSim) ordinalOfNode(id string) int {
 	return -1
 }
 
+// dumpPods prints the state of every pod, for a scenario that failed.
+func (s *upgradeSim) dumpPods() {
+	for o, p := range s.pods {
+		if p.hung || p.down {
+			GinkgoWriter.Printf("pod %d: hung=%v down=%v\n", o, p.hung, p.down)
+			continue
+		}
+		st, err := p.server.client().GetSelfState(s.ctx)
+		GinkgoWriter.Printf("pod %d: id=%s master=%v masterID=%s slots=%d linkUp=%v syncing=%v err=%v\n",
+			o, st.ID, st.Master, st.MasterID, st.Slots, st.LinkUp, st.Syncing, err)
+		if nodes, err := p.server.client().GetClusterNodes(s.ctx); err == nil {
+			for _, n := range nodes {
+				GinkgoWriter.Printf("    %s %s %s %s %s\n", n.ID, n.Addr, n.Flags, n.Primary, n.Slots)
+			}
+		}
+	}
+}
+
+// hang stops the process of the pod without stopping the pod (see upgradePod.hung).
+func (s *upgradeSim) hang(ordinal int) {
+	GinkgoHelper()
+	p := s.pods[ordinal]
+	Expect(p.server.cmd.Process.Signal(syscall.SIGSTOP)).To(Succeed())
+	p.hung = true
+	DeferCleanup(func() {
+		if p.hung && p.server.cmd != nil {
+			_ = p.server.cmd.Process.Signal(syscall.SIGCONT)
+		}
+	})
+}
+
 // ownerIn returns the ordinal among pods that owns slots, or -1.
 func (s *upgradeSim) ownerIn(pods []int) int {
 	for _, o := range pods {
@@ -537,6 +587,71 @@ var _ = Describe("Shard-by-shard Rolling N+1 upgrade engine (real Redis)", Label
 		})
 		Expect(deleted).To(BeTrue())
 		s.expectUpgraded(before)
+	})
+
+	// redkey-robin#146: the old primary of a shard hangs right after the coordinated failover. Deleting it is what the
+	// step does next, so an ephemeral cluster recycles it without waiting for it to answer.
+	It("recycles the sources of a step that hang after the failover (ephemeral)", func() {
+		s := newUpgradeSim(ctx, 3, 1, true)
+		before := s.shardRanges()
+		var hung []int
+		waits := 0
+		deadline := time.Now().Add(8 * time.Minute)
+		for {
+			if !time.Now().Before(deadline) {
+				s.dumpPods()
+				Fail(fmt.Sprintf("upgrade did not finish; record %s", s.record))
+			}
+			rec := s.currentRecord()
+			if len(hung) == 0 && rec != nil && rec.Phase == upgrade.PhaseTransfer && !rec.Final && rec.Step == 1 &&
+				s.ownerIn(rec.Destination) >= 0 {
+				for _, x := range rec.Source {
+					if !slices.Contains(rec.Destination, x) {
+						s.hang(x)
+						hung = append(hung, x)
+					}
+				}
+			}
+			res, err := s.engine().Step(ctx)
+			if err != nil {
+				GinkgoWriter.Printf("step error (retried): %v\n", err)
+			}
+			if strings.Contains(res.Wait, "is not reachable") {
+				waits++
+				GinkgoWriter.Printf("waiting: %s\n", res.Wait)
+			}
+			Expect(res.Blocked).To(BeEmpty())
+			if res.Done {
+				break
+			}
+			if !res.Progress {
+				time.Sleep(300 * time.Millisecond)
+			}
+		}
+		Expect(hung).NotTo(BeEmpty(), "the failover of the first step was never seen")
+		Expect(waits).To(BeZero(), "the engine waited for a hung source")
+		for _, x := range hung {
+			Expect(s.pods[x].hung).To(BeFalse(), "pod %d was not recycled", x)
+		}
+		s.expectUpgraded(before)
+	})
+
+	It("refuses to recycle a pod that does not answer unless the owner shows it holds no slots (ephemeral)", func() {
+		s := newUpgradeSim(ctx, 3, 1, true)
+		pods, err := s.Pods(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		snap := upgrade.Inspect(ctx, 3, 1, pods, "")
+		s.hang(0)
+		snap.Pods[0].Reachable = false
+		// Pod 1 serves another shard with pod 4 as its replica, so the shard guard passes, and it sees pod 0 as the
+		// primary with slots that it is.
+		recycle := upgrade.Action{Kind: upgrade.ActionRecycle, Pod: 0, Owner: 1, Protectors: []int{4}}
+		Expect(s.engine().Execute(ctx, snap, recycle)).To(MatchError(ContainSubstring("sees it as a primary with slots")))
+		persistent := upgrade.NewEngine(upgrade.Config{
+			Primaries: 3, ReplicasPerPrimary: 1, ConfigName: "cfg", ConfigUID: "uid",
+		}, s)
+		Expect(persistent.Execute(ctx, snap, recycle)).To(MatchError(ContainSubstring("does not answer")))
+		Expect(s.pods[0].hung).To(BeTrue(), "the pod was deleted")
 	})
 
 	It("reports whether a replica holds a complete copy before promoting it", func() {

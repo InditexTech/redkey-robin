@@ -32,15 +32,21 @@ type Client struct {
 
 // NewClient creates a new Redis client connected to the given address.
 // Pool is limited to a single connection since Robin uses clients sequentially.
+//
+// The deadline of the context of a call bounds it: without ContextTimeoutEnabled go-redis ignores it and waits for
+// ReadTimeout on every attempt, so an operation that Robin bounds to a few seconds took 20 s or more against a Redis
+// whose event loop is blocked (which accepts the connection and never answers), and every reconcile cycle waited for
+// it several times (redkey-robin#146).
 func NewClient(addr, password string) *Client {
 	opts := &goredis.Options{
-		Addr:         addr,
-		Password:     password,
-		PoolSize:     1,
-		MaxIdleConns: 1,
-		DialTimeout:  5 * time.Second,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 5 * time.Second,
+		Addr:                  addr,
+		Password:              password,
+		PoolSize:              1,
+		MaxIdleConns:          1,
+		DialTimeout:           5 * time.Second,
+		ReadTimeout:           10 * time.Second,
+		WriteTimeout:          5 * time.Second,
+		ContextTimeoutEnabled: true,
 	}
 	return &Client{
 		client:   goredis.NewClient(opts),

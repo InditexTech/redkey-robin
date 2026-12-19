@@ -9,12 +9,44 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
 )
+
+// A Redis whose event loop is blocked accepts connections and never answers. The deadline of the context bounds a
+// call to it, not the client's ReadTimeout and its retries (redkey-robin#146).
+func TestClientHonoursTheDeadlineOfTheContext(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+		}
+	}()
+
+	c := NewClient(ln.Addr().String(), "")
+	defer func() { _ = c.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := c.GetClusterNodes(ctx); err == nil {
+		t.Fatal("expected an error from a server that does not answer")
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("the call took %s, the deadline of its context was 300ms", took)
+	}
+}
 
 func TestCheckConnection_Success(t *testing.T) {
 	mr := miniredis.RunT(t)
