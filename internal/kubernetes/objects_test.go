@@ -19,7 +19,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
@@ -1237,5 +1239,62 @@ func TestBuildStatefulSet_StandaloneWithStorage(t *testing.T) {
 	actualStorage := sts.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage]
 	if !actualStorage.Equal(expectedStorage) {
 		t.Fatalf("expected storage '%s', got '%s'", expectedStorage.String(), actualStorage.String())
+	}
+}
+
+// TestStatefulSetUpdatesRetryAConflict changes the StatefulSet right before Robin's first update of it, as the
+// StatefulSet controller does with its status while the pods change, and requires every update to read it again
+// and succeed instead of failing the reconcile cycle with a conflict (redkey-robin#168).
+func TestStatefulSetUpdatesRetryAConflict(t *testing.T) {
+	updates := map[string]func(context.Context, client.Client, *redisv1.Redkey, *redisv1.RedkeyConfig) error{
+		"scale": func(ctx context.Context, c client.Client, owner *redisv1.Redkey, _ *redisv1.RedkeyConfig) error {
+			return ScaleStatefulSet(ctx, c, owner.Name, owner.Namespace, 9)
+		},
+		"partition": func(ctx context.Context, c client.Client, owner *redisv1.Redkey, _ *redisv1.RedkeyConfig) error {
+			return SetStatefulSetPartition(ctx, c, owner.Name, owner.Namespace, 2)
+		},
+		"template": func(ctx context.Context, c client.Client, owner *redisv1.Redkey, cfg *redisv1.RedkeyConfig) error {
+			return UpdateStatefulSetTemplate(ctx, c, owner.Name, owner.Namespace, cfg, owner, "checksum-2")
+		},
+		"retention": func(ctx context.Context, c client.Client, owner *redisv1.Redkey, _ *redisv1.RedkeyConfig) error {
+			return ReconcilePVCRetention(ctx, c, owner, new(true))
+		},
+	}
+	for name, update := range updates {
+		t.Run(name, func(t *testing.T) {
+			config := testConfig()
+			config.Spec.Ephemeral = false
+			config.Spec.Storage = "1Gi"
+			owner := testOwner()
+			owner.Spec.Ephemeral = false
+			sts := buildStatefulSet(owner.Name, owner.Namespace, config, owner)
+			if err := controllerutil.SetOwnerReference(owner, sts, testScheme); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			c := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(sts).WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					calls++
+					if calls == 1 {
+						other := &appsv1.StatefulSet{}
+						if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), other); err != nil {
+							return err
+						}
+						other.Annotations = map[string]string{"changed-by": "another writer"}
+						if err := cl.Update(ctx, other); err != nil {
+							return err
+						}
+					}
+					return cl.Update(ctx, obj, opts...)
+				},
+			}).Build()
+
+			if err := update(t.Context(), c, owner, config); err != nil {
+				t.Fatalf("the update failed: %v", err)
+			}
+			if calls != 2 {
+				t.Fatalf("%d updates, want the one that conflicted and its retry", calls)
+			}
+		})
 	}
 }

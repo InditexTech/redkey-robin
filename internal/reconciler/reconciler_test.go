@@ -7,6 +7,8 @@ package reconciler
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -14,8 +16,10 @@ import (
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 	"github.com/inditextech/redkey-robin/internal/config"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -928,5 +932,25 @@ func TestSelectConfig_SkipIfSupersededButIsLastPending(t *testing.T) {
 	}
 	if prev == nil || prev.Name != "cfg-applied" {
 		t.Fatalf("expected prev cfg-applied, got %v", prev)
+	}
+}
+
+func TestLogCycleErrorLogsAConflictAsAWarning(t *testing.T) {
+	conflict := fmt.Errorf("scaling StatefulSet redis-cluster to 8 replicas: %w",
+		apierrors.NewConflict(schema.GroupResource{Group: "apps", Resource: "statefulsets"}, "redis-cluster",
+			errors.New("the object has been modified")))
+	for _, tt := range []struct {
+		err  error
+		want string
+	}{
+		{conflict, "level=WARN"},
+		{errors.New("node 10.244.0.9:6379 owns slot 42"), "level=ERROR"},
+	} {
+		var out bytes.Buffer
+		logCycleError(context.Background(), slog.New(slog.NewTextHandler(&out, nil)), "Cluster reconciliation error",
+			tt.err)
+		if !strings.Contains(out.String(), tt.want) {
+			t.Errorf("logged %q for %v, want %s", out.String(), tt.err, tt.want)
+		}
 	}
 }
