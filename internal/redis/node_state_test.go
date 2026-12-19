@@ -53,3 +53,16 @@ func TestClient_ResetToPristine_FailsOnClosedServer(t *testing.T) {
 		t.Fatal("expected error when server is closed")
 	}
 }
+
+func TestClient_ResetToPristineAndShutdown_FailsOnClosedServer(t *testing.T) {
+	mr := miniredis.RunT(t)
+	c := NewClient(mr.Addr(), "")
+	defer func() { _ = c.Close() }()
+	mr.Close()
+
+	incomplete, err := c.ResetToPristineAndShutdown(context.Background())
+	if err == nil || incomplete != nil {
+		t.Fatalf("got incomplete=%v err=%v, want an error: nothing reached the node, which must not be deleted",
+			incomplete, err)
+	}
+}
