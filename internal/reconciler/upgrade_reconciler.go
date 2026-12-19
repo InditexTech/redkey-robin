@@ -576,14 +576,10 @@ func (cr *ClusterReconciler) handleUpgradeScalingDown(ctx context.Context, confi
 
 	cr.logger.Info("Rolling upgrade: scaling down to original size", "targetTotal", originalTotal)
 
-	// Leave the extra pods pristine before they go, so the PVCs a persistent cluster retains
-	// (deletePVC=false) hold no stale identity or keys for the next upgrade. Only before the scale
-	// down: once it is issued the extra pods may already be terminating.
-	if replicas, err := kubernetes.GetStatefulSetReplicas(ctx, cr.client, cr.clusterName, cr.namespace); err != nil {
-		return reconcileAfterInterval, fmt.Errorf("getting StatefulSet replicas before scale down: %w", err)
-	} else if replicas > originalTotal {
-		cr.resetExtraNodesForRetention(ctx, config, password)
-	}
+	// The extra pods are not reset before they go: a reset pod is an empty primary that knows nothing, and while it
+	// is an endpoint of the Service a client that refreshes its slot map from it fails a request (#154). The PVC that
+	// a persistent cluster retains (deletePVC=false) keeps their identity and keys until the next operation reuses the
+	// ordinal, which resets the pod before it meets it (sanitizeExtraNodes, FindStaleScaleUpNodes).
 
 	// Restore RollingUpdate strategy with partition=0 (all pods now have the new image,
 	// so no automatic recreation will occur). This returns the StatefulSet to its normal

@@ -360,7 +360,8 @@ func sortedValues(m map[int]string) []string {
 }
 
 // expectUpgraded checks the end state: same slot ranges as before, P shards on regular pods with R
-// synced replicas each, every pod on the new template, extra pods empty, and every key readable.
+// synced replicas each, every pod on the new template, no extra pod owning slots, and every key readable. The
+// extra pods are not reset: the scale-down deletes them as they are (redkey-robin#154).
 func (s *upgradeSim) expectUpgraded(rangesBefore map[int]string) {
 	GinkgoHelper()
 	regular := s.p * (1 + s.r)
@@ -397,7 +398,7 @@ func (s *upgradeSim) expectUpgraded(rangesBefore map[int]string) {
 		if o >= regular {
 			st, err := p.server.client().GetSelfState(s.ctx)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(st.Master && st.Slots == 0 && st.Keys == 0).To(BeTrue(), "extra pod %d not released", o)
+			Expect(st.Slots).To(BeZero(), "extra pod %d still owns slots", o)
 		}
 	}
 	expectRedisKeysReadable(s.ctx, s.pods[0].server, upgradeKeys)
@@ -553,7 +554,9 @@ var _ = Describe("Shard-by-shard Rolling N+1 upgrade engine (real Redis)", Label
 		})
 		Expect(sawReplica && isolated).To(BeTrue(), "the upgrade never had a synced replica to isolate its primary from")
 		s.expectUpgraded(before)
-		for o, p := range s.pods {
+		// The extra pods are left as they are for the scale-down to delete them (redkey-robin#154): one that is a
+		// replica keeps the setting, which still keeps it from taking the shard over until it is gone.
+		for o, p := range s.pods[:s.p*(1+s.r)] {
 			Expect(noFailoverSetting(ctx, p.server)).To(Equal("no"), "pod %d keeps the setting of a replica", o)
 		}
 	})
