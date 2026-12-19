@@ -364,7 +364,7 @@ func (cr *ClusterReconciler) rebalanceScaleUp(
 	cr.updateSubstatus(ctx, config, redisv1.SubstatusRebalancing)
 	cr.logger.Info("Starting rebalance to distribute slots to new primaries", "newPrimaries", len(plan.futurePrimaries))
 	if err := cr.rebalanceWithRetry(ctx, config, plan.anchorNode, nil, false); err != nil {
-		cr.logger.Error("Rebalance failed during scale up", "error", err)
+		logRetried(ctx, cr.logger, "Rebalance failed during scale up, will retry", err)
 		return false
 	}
 
@@ -951,7 +951,7 @@ func (cr *ClusterReconciler) drainScaleDownPrimaries(
 	}
 
 	if err := cr.rebalanceWithRetry(ctx, config, plan.keepPrimaries[0], weights, true); err != nil {
-		cr.logger.Error("Rebalance failed during scale down", "error", err)
+		logRetried(ctx, cr.logger, "Rebalance failed during scale down, will retry", err)
 		return false
 	}
 	stable, err := cr.slotsStable(ctx, plan.keepPrimaries[0])

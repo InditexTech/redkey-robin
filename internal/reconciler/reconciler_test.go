@@ -935,22 +935,37 @@ func TestSelectConfig_SkipIfSupersededButIsLastPending(t *testing.T) {
 	}
 }
 
-func TestLogCycleErrorLogsAConflictAsAWarning(t *testing.T) {
+func TestLogCycleErrorLogsAtTheLevelOfWhoHasToAct(t *testing.T) {
 	conflict := fmt.Errorf("scaling StatefulSet redis-cluster to 8 replicas: %w",
 		apierrors.NewConflict(schema.GroupResource{Group: "apps", Resource: "statefulsets"}, "redis-cluster",
 			errors.New("the object has been modified")))
+	rebalance := errors.New("rebalance from redis-cluster-0 deferred, a cluster master is unreachable")
 	for _, tt := range []struct {
+		name string
 		err  error
 		want string
 	}{
-		{conflict, "level=WARN"},
-		{errors.New("node 10.244.0.9:6379 owns slot 42"), "level=ERROR"},
+		{"a conflict (redkey-robin#168)", conflict, "level=WARN"},
+		{"a failure that the next cycle retries", fmt.Errorf("health: %w", retried(rebalance)), "level=WARN"},
+		{"a pod that is not there yet", fmt.Errorf("initializing nodes for scale up: %w",
+			podNotServingError{name: "redis-cluster-1"}), "level=INFO"},
+		{"Robin is stopping", fmt.Errorf("checking the cluster: %w", context.Canceled), "level=INFO"},
+		{"a retried failure because Robin is stopping", retried(context.Canceled), "level=INFO"},
+		{"anything else", errors.New("node 10.244.0.9:6379 owns slot 42"), "level=ERROR"},
 	} {
 		var out bytes.Buffer
 		logCycleError(context.Background(), slog.New(slog.NewTextHandler(&out, nil)), "Cluster reconciliation error",
 			tt.err)
 		if !strings.Contains(out.String(), tt.want) {
-			t.Errorf("logged %q for %v, want %s", out.String(), tt.err, tt.want)
+			t.Errorf("%s: logged %q, want %s", tt.name, out.String(), tt.want)
 		}
+	}
+	var out bytes.Buffer
+	logRetried(context.Background(), slog.New(slog.NewTextHandler(&out, nil)), "Balance remediation failed", rebalance)
+	if !strings.Contains(out.String(), "level=WARN") {
+		t.Errorf("logRetried logged %q, want a WARN", out.String())
+	}
+	if got := (podNotServingError{name: "redis-cluster-1"}).Error(); got != "pod redis-cluster-1 not found or has no IP" {
+		t.Errorf("the message of a pod that is not serving changed: %q", got)
 	}
 }

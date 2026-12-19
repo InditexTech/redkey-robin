@@ -171,7 +171,7 @@ func (cr *ClusterReconciler) sanitizeExtraNodes(ctx context.Context, config *red
 		name := fmt.Sprintf("%s-%d", cr.clusterName, originalTotal+i)
 		addr, ok := podAddrs[name]
 		if !ok {
-			return false, fmt.Errorf("pod %s not found or has no IP", name)
+			return false, podNotServingError{name: name}
 		}
 		c := redis.NewClient(addr, password)
 		state, err := c.GetNodeState(ctx)

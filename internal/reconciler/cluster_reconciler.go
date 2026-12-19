@@ -560,7 +560,7 @@ func (cr *ClusterReconciler) initNodes(ctx context.Context, config *redisv1.Redk
 		addr, ok := podAddrs[name]
 		if !ok {
 			closeNodes(nodes)
-			return nil, fmt.Errorf("pod %s not found or has no IP", name)
+			return nil, podNotServingError{name: name}
 		}
 		node, err := cr.initNode(ctx, name, addr, password)
 		if err != nil {

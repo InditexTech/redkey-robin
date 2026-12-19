@@ -716,7 +716,7 @@ func (cr *ClusterReconciler) initNodesWithCount(ctx context.Context, count int, 
 		addr, ok := podAddrs[name]
 		if !ok {
 			closeNodes(nodes)
-			return nil, fmt.Errorf("pod %s not found or has no IP", name)
+			return nil, podNotServingError{name: name}
 		}
 		node, err := cr.initNode(ctx, name, addr, password)
 		if err != nil {
@@ -738,7 +738,7 @@ func (cr *ClusterReconciler) getPodAddr(ctx context.Context, ordinal int32) (str
 	name := fmt.Sprintf("%s-%d", cr.clusterName, ordinal)
 	addr, ok := podAddrs[name]
 	if !ok {
-		return "", fmt.Errorf("pod %s not found or has no IP", name)
+		return "", podNotServingError{name: name}
 	}
 	return addr, nil
 }
