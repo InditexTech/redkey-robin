@@ -312,6 +312,45 @@ func TestAbandonUpgradeIsIdempotent(t *testing.T) {
 	}
 }
 
+// redkey-robin#155: the undo puts the pod template back as the regular pods run it. The config-checksum annotation of the
+// applied configuration is only the same when an upgrade created the pods: a cluster that was never upgraded has none
+// (its template would otherwise get a revision that no pod runs), and one that was upgraded has the checksum of that
+// upgrade.
+func TestAbandonUpgradeRestoresTheTemplateTheRegularPodsRun(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		podChecksum  string
+		wantChecksum string
+	}{
+		{"a cluster that was never upgraded", "", ""},
+		{"a cluster that was upgraded", "9f2c1d0a77b3e514", "9f2c1d0a77b3e514"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			objs := upgradeCluster(8, false)
+			for _, obj := range objs {
+				if pod, ok := obj.(*corev1.Pod); ok && tt.podChecksum != "" && pod.Name < "test-cluster-6" {
+					pod.Annotations = map[string]string{kubernetes.ConfigChecksumAnnotation: tt.podChecksum}
+				}
+			}
+			r := newTestReconciler(append(objs, testRedkey())...)
+
+			if err := r.clusterReconciler.abandonUpgrade(context.Background(), stuckUpgrade(redisv1.SubstatusUpgradeScalingUp),
+				appliedConfig()); err != nil {
+				t.Fatal(err)
+			}
+
+			sts := &appsv1.StatefulSet{}
+			if err := r.client.Get(context.Background(), types.NamespacedName{Name: "test-cluster", Namespace: "default"}, sts); err != nil {
+				t.Fatal(err)
+			}
+			got, present := sts.Spec.Template.Annotations[kubernetes.ConfigChecksumAnnotation]
+			if got != tt.wantChecksum || present != (tt.wantChecksum != "") {
+				t.Errorf("the template has the checksum %q (present: %v), want %q", got, present, tt.wantChecksum)
+			}
+		})
+	}
+}
+
 func TestNoProgressMessageSaysWhyAForcedConfigurationWaits(t *testing.T) {
 	config := stuckUpgrade(redisv1.SubstatusUpgradeScalingUp)
 
