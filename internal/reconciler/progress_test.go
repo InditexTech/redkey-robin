@@ -6,6 +6,8 @@ package reconciler
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -270,7 +272,7 @@ func TestNoProgressMessageNamesAtMostFivePods(t *testing.T) {
 		pods = append(pods, kubernetes.PodSnapshot{Name: name, Problem: "Pending"})
 	}
 
-	message := noProgressMessage(config, progressT0, pods, forcedBlock{})
+	message := noProgressMessage(config, progressT0, pods, forcedBlock{}, waitReason{})
 
 	if !strings.Contains(message, "c-5 (Pending) and 2 more") || strings.Contains(message, "c-6") {
 		t.Errorf("message %q, want five pods and \"and 2 more\"", message)
@@ -281,10 +283,82 @@ func TestNoProgressMessageWhenEveryPodIsReady(t *testing.T) {
 	config := makeConfigWithLabels("test-cluster-2", 2, redisv1.ConfigPhaseInProgress, 3, 0)
 	config.Status.Status = redisv1.ClusterStatusScalingDown
 
-	message := noProgressMessage(config, progressT0, []kubernetes.PodSnapshot{{Name: "c-0", Ready: true}}, forcedBlock{})
+	message := noProgressMessage(config, progressT0, []kubernetes.PodSnapshot{{Name: "c-0", Ready: true}}, forcedBlock{},
+		waitReason{})
 
 	want := "ScalingDown has made no progress since 2026-12-17T10:00:00Z; every pod is Ready, so look at the logs of Robin"
 	if message != want {
 		t.Errorf("message %q, want %q", message, want)
+	}
+}
+
+func TestNoProgressMessageSaysWhatRobinWaitsForOrIsBlockedBy(t *testing.T) {
+	config := upgradeInProgress()
+	config.Status.Substatus.Status = "FailingOver"
+	ready := []kubernetes.PodSnapshot{{Name: "test-cluster-1", Ready: true}}
+	for _, tt := range []struct {
+		name string
+		pods []kubernetes.PodSnapshot
+		wait waitReason
+		want string
+	}{
+		{"an upgrade that waits on a pod that does not answer", ready,
+			waitReason{kind: waitKindWaiting, text: "pod 1 is not reachable"},
+			"Upgrading/FailingOver has made no progress since 2026-12-17T10:00:00Z; Robin is waiting: pod 1 is not reachable"},
+		{"a blocked upgrade", ready,
+			waitReason{kind: waitKindBlocked, text: "pods 2 and 5 both claim slots 0-5460"},
+			"Upgrading/FailingOver has made no progress since 2026-12-17T10:00:00Z; Robin is blocked: pods 2 and 5 both " +
+				"claim slots 0-5460"},
+		{"a wait, and a pod that is not Ready", []kubernetes.PodSnapshot{{Name: "test-cluster-6", Problem: "Pending"}},
+			waitReason{kind: waitKindWaiting, text: "waiting for pods [6] to be Ready"},
+			"Upgrading/FailingOver has made no progress since 2026-12-17T10:00:00Z; pods that are not Ready: " +
+				"test-cluster-6 (Pending); Robin is waiting: waiting for pods [6] to be Ready"},
+		{"a cycle that failed", ready,
+			cycleWaitReason(errors.New("node 10.244.0.9:6379 owns slot 42\nmore output")),
+			"Upgrading/FailingOver has made no progress since 2026-12-17T10:00:00Z; the last cycle of Robin failed: " +
+				"node 10.244.0.9:6379 owns slot 42"},
+	} {
+		if got := noProgressMessage(config, progressT0, tt.pods, forcedBlock{}, tt.wait); got != tt.want {
+			t.Errorf("%s:\n got %q\nwant %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestReportProgress_TheMessageDoesNotChangeWhileTheReasonDoesNot(t *testing.T) {
+	r, now := progressReconciler(t, time.Minute, upgradeInProgress(), progressPod("test-cluster-0", true, ""))
+	r.cycleWait = waitReason{kind: waitKindWaiting, text: "pod 1 is not reachable"}
+	report(t, r, "test-cluster-2")
+	*now = progressT0.Add(time.Minute)
+	stalled := report(t, r, "test-cluster-2")
+	if c := progressingOf(stalled); c == nil || !strings.HasSuffix(c.Message, "; Robin is waiting: pod 1 is not reachable") {
+		t.Fatalf("condition %+v, want the reason in its message", c)
+	}
+
+	for i := 1; i <= 3; i++ {
+		*now = progressT0.Add(time.Minute + time.Duration(i)*time.Minute)
+		if again := report(t, r, "test-cluster-2"); again.ResourceVersion != stalled.ResourceVersion {
+			t.Fatalf("cycle %d wrote the config again though the reason did not change", i)
+		}
+	}
+
+	r.cycleWait = waitReason{kind: waitKindBlocked, text: "pods 2 and 5 both claim slots 0-5460"}
+	if c := progressingOf(report(t, r, "test-cluster-2")); !strings.HasSuffix(c.Message, "; Robin is blocked: pods 2 and 5 "+
+		"both claim slots 0-5460") {
+		t.Fatalf("message %q, want the new reason", c.Message)
+	}
+}
+
+func TestDescribeWaitAndTheReasonOfAFailedCycle(t *testing.T) {
+	if got := describeWait("Not all nodes available for scale up, will retry", "available", 4, "expected", 5); got !=
+		"Not all nodes available for scale up (available 4, expected 5)" {
+		t.Errorf("describeWait = %q", got)
+	}
+	if got := describeWait("Failed to attach replicas during scale up, will retry", "error",
+		errors.New("CLUSTER REPLICATE on 10.0.0.1:6379: ERR\nline 2")); got !=
+		"Failed to attach replicas during scale up (error CLUSTER REPLICATE on 10.0.0.1:6379: ERR)" {
+		t.Errorf("describeWait with an error = %q", got)
+	}
+	if got := cycleWaitReason(fmt.Errorf("initializing nodes: %w", podNotServingError{name: "c-1"})); got.kind != waitKindWaiting {
+		t.Errorf("a pod that is not there yet is %q, want a wait", got.kind)
 	}
 }

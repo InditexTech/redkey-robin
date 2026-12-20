@@ -7,6 +7,7 @@ package reconciler
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
@@ -222,7 +223,7 @@ func (cr *ClusterReconciler) handleFastUpgradeFormCluster(ctx context.Context, c
 	// the check guarantees we never declare Ready with an unexpected role distribution.
 	topologyOK, err := cr.ensureReplicaTopology(ctx, config)
 	if err != nil {
-		cr.logger.Warn("Fast upgrade: replica topology check failed while finishing, will retry", "error", err)
+		cr.waitFor(ctx, slog.LevelWarn, "Fast upgrade: replica topology check failed while finishing, will retry", "error", err)
 		return reconcileAfterWaitInterval, nil
 	}
 	if !topologyOK {
@@ -370,7 +371,7 @@ func (cr *ClusterReconciler) handleUpgradeScalingUp(ctx context.Context, config 
 		return reconcileAfterInterval, fmt.Errorf("checking pods during upgrade scale up: %w", err)
 	}
 	if !ready {
-		cr.logger.Info("Rolling upgrade: waiting for extra pods to be ready", "expected", targetTotal)
+		cr.waitFor(ctx, slog.LevelInfo, "Rolling upgrade: waiting for extra pods to be ready", "expected", targetTotal)
 		return reconcileAfterWaitInterval, nil
 	}
 
@@ -455,9 +456,10 @@ func (cr *ClusterReconciler) handleUpgradeShards(ctx context.Context, config *re
 	cr.upgradeBlock = res.Blocked
 	switch {
 	case err != nil:
-		cr.logger.Warn("Rolling upgrade: step failed, will retry", "error", err)
+		cr.retryLater(ctx, "Rolling upgrade: step failed, will retry", err)
 		return reconcileAfterWaitInterval, nil
 	case res.Blocked != "":
+		cr.waitReason = waitReason{kind: waitKindBlocked, text: res.Blocked}
 		if res.Blocked != block {
 			cr.logger.Error("Rolling upgrade: blocked, the upgrade cannot continue safely", "reason", res.Blocked)
 		} else {
@@ -472,6 +474,7 @@ func (cr *ClusterReconciler) handleUpgradeShards(ctx context.Context, config *re
 		return reconcileImmediately, nil
 	}
 	cr.logger.Info("Rolling upgrade: waiting", "reason", res.Wait)
+	cr.waitReason = waitReason{kind: waitKindWaiting, text: res.Wait}
 	return reconcileAfterWaitInterval, nil
 }
 
@@ -567,7 +570,7 @@ func (cr *ClusterReconciler) handleUpgradeScalingDown(ctx context.Context, confi
 	// The extra pods are only removed once they serve no slots. The step record guarantees it;
 	// re-check right before the scale-down, which is the one step that cannot be undone.
 	if owner, err := cr.extraPodOwningSlots(ctx, config, password); err != nil {
-		cr.logger.Warn("Rolling upgrade: cannot inspect the extra pods before scaling down, will retry", "error", err)
+		cr.waitFor(ctx, slog.LevelWarn, "Rolling upgrade: cannot inspect the extra pods before scaling down, will retry", "error", err)
 		return reconcileAfterWaitInterval, nil
 	} else if owner >= 0 {
 		cr.logger.Error("Rolling upgrade: extra pod still serves slots, refusing to scale down", "ordinal", owner)
@@ -597,7 +600,7 @@ func (cr *ClusterReconciler) handleUpgradeScalingDown(ctx context.Context, confi
 		return reconcileAfterInterval, fmt.Errorf("checking readiness after upgrade scale down: %w", err)
 	}
 	if !ready {
-		cr.logger.Info("Rolling upgrade: waiting for pods after scale down", "expected", originalTotal)
+		cr.waitFor(ctx, slog.LevelInfo, "Rolling upgrade: waiting for pods after scale down", "expected", originalTotal)
 		return reconcileAfterWaitInterval, nil
 	}
 	// Wait for the extra pods to be gone, so the membership healing below does not meet them back.
@@ -607,7 +610,7 @@ func (cr *ClusterReconciler) handleUpgradeScalingDown(ctx context.Context, confi
 	}
 	for o := range pods {
 		if o >= int(originalTotal) {
-			cr.logger.Info("Rolling upgrade: waiting for the extra pods to terminate", "ordinal", o)
+			cr.waitFor(ctx, slog.LevelInfo, "Rolling upgrade: waiting for the extra pods to terminate", "ordinal", o)
 			return reconcileAfterWaitInterval, nil
 		}
 	}
@@ -630,11 +633,11 @@ func (cr *ClusterReconciler) handleUpgradeScalingDown(ctx context.Context, confi
 
 	checkResult, err := node0Client.ClusterCheck(ctx)
 	if err != nil {
-		cr.logger.Warn("Rolling upgrade: cluster check failed, will retry", "error", err)
+		cr.waitFor(ctx, slog.LevelWarn, "Rolling upgrade: cluster check failed, will retry", "error", err)
 		return reconcileAfterWaitInterval, nil
 	}
 	if len(checkResult.Errors) > 0 {
-		cr.logger.Warn("Rolling upgrade: cluster check reported errors, will retry",
+		cr.waitFor(ctx, slog.LevelWarn, "Rolling upgrade: cluster check reported errors, will retry",
 			"errors", checkResult.Errors)
 		return reconcileAfterWaitInterval, nil
 	}
@@ -644,7 +647,7 @@ func (cr *ClusterReconciler) handleUpgradeScalingDown(ctx context.Context, confi
 	// topology is correct so we never mark Ready with the wrong number of primaries or replicas.
 	topologyOK, err := cr.ensureReplicaTopology(ctx, config)
 	if err != nil {
-		cr.logger.Warn("Rolling upgrade: replica topology check failed while finishing, will retry", "error", err)
+		cr.waitFor(ctx, slog.LevelWarn, "Rolling upgrade: replica topology check failed while finishing, will retry", "error", err)
 		return reconcileAfterWaitInterval, nil
 	}
 	if !topologyOK {

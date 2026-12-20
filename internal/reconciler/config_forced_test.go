@@ -316,7 +316,8 @@ func TestNoProgressMessageSaysWhyAForcedConfigurationWaits(t *testing.T) {
 	config := stuckUpgrade(redisv1.SubstatusUpgradeScalingUp)
 
 	message := noProgressMessage(config, progressT0, nil,
-		forcedBlock{config: "test-cluster-3", reason: "the upgrade has already started to move shards (SyncingReplicas)"})
+		forcedBlock{config: "test-cluster-3", reason: "the upgrade has already started to move shards (SyncingReplicas)"},
+		waitReason{})
 
 	want := "; the forced configuration test-cluster-3 cannot replace it because the upgrade has already started to move shards (SyncingReplicas)"
 	if !strings.HasSuffix(message, want) {
