@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sort"
 	"strconv"
@@ -97,7 +98,7 @@ func (cr *ClusterReconciler) handleScalingUp(
 	}
 	defer closeNodes(nodes)
 	if len(nodes) < targetTotal {
-		cr.logger.Info("Not all nodes available for scale up, will retry", "available", len(nodes), "expected", targetTotal)
+		cr.waitFor(ctx, slog.LevelInfo, "Not all nodes available for scale up, will retry", "available", len(nodes), "expected", targetTotal)
 		return reconcileAfterWaitInterval, nil
 	}
 
@@ -164,7 +165,7 @@ func (cr *ClusterReconciler) handleScalingUp(
 		return reconcileAfterWaitInterval, nil
 	}
 	if !ok {
-		cr.logger.Info("Cluster not yet healthy after scale up, will retry")
+		cr.waitFor(ctx, slog.LevelInfo, "Cluster not yet healthy after scale up, will retry")
 		return reconcileAfterWaitInterval, nil
 	}
 
@@ -302,12 +303,12 @@ func (cr *ClusterReconciler) handleScaleUpPrimaryShortage(
 			"newPrimariesNeeded", newPrimariesNeeded, "availableNodes", availableNodes,
 			"surplusReplicas", surplusReplicas)
 		if _, err := cr.ensureReplicaTopology(ctx, config); err != nil {
-			cr.logger.Warn("Failed to promote surplus replicas during scale up, will retry", "error", err)
+			cr.waitFor(ctx, slog.LevelWarn, "Failed to promote surplus replicas during scale up, will retry", "error", err)
 			return reconcileAfterWaitInterval
 		}
 		return reconcileImmediately
 	}
-	cr.logger.Info("Not enough available nodes to satisfy primary requirement, will retry",
+	cr.waitFor(ctx, slog.LevelInfo, "Not enough available nodes to satisfy primary requirement, will retry",
 		"newPrimariesNeeded", newPrimariesNeeded, "availableNodes", availableNodes)
 	return reconcileAfterWaitInterval
 }
@@ -331,7 +332,7 @@ func (cr *ClusterReconciler) meetScaleUpPrimaries(ctx context.Context, topo scal
 		return false
 	}
 	if !converged {
-		cr.logger.Info("Gossip not yet converged during scale up, will retry")
+		cr.waitFor(ctx, slog.LevelInfo, "Gossip not yet converged during scale up, will retry")
 		return false
 	}
 	return true
@@ -355,7 +356,7 @@ func (cr *ClusterReconciler) rebalanceScaleUp(
 		// Verifying, never reaching Ready). nil weights: this is not a drain, so slots may be recovered
 		// onto any master.
 		if err := cr.recoverOpenSlots(ctx, plan.anchorNode, password); err != nil {
-			cr.logger.Warn("Failed to repair orphaned slots during scale up, will retry", "error", err)
+			cr.waitFor(ctx, slog.LevelWarn, "Failed to repair orphaned slots during scale up, will retry", "error", err)
 			return false
 		}
 		return true
@@ -364,7 +365,7 @@ func (cr *ClusterReconciler) rebalanceScaleUp(
 	cr.updateSubstatus(ctx, config, redisv1.SubstatusRebalancing)
 	cr.logger.Info("Starting rebalance to distribute slots to new primaries", "newPrimaries", len(plan.futurePrimaries))
 	if err := cr.rebalanceWithRetry(ctx, config, plan.anchorNode, nil, false); err != nil {
-		logRetried(ctx, cr.logger, "Rebalance failed during scale up, will retry", err)
+		cr.retryLater(ctx, "Rebalance failed during scale up, will retry", err)
 		return false
 	}
 
@@ -375,7 +376,7 @@ func (cr *ClusterReconciler) rebalanceScaleUp(
 		return false
 	}
 	if !stable {
-		cr.logger.Info("Slots still migrating during scale up, will retry")
+		cr.waitFor(ctx, slog.LevelInfo, "Slots still migrating during scale up, will retry")
 		return false
 	}
 	return true
@@ -409,7 +410,7 @@ func (cr *ClusterReconciler) attachScaleUpReplicas(
 			return false
 		}
 		if !converged {
-			cr.logger.Info("Gossip not yet converged for replica nodes, will retry")
+			cr.waitFor(ctx, slog.LevelInfo, "Gossip not yet converged for replica nodes, will retry")
 			return false
 		}
 	}
@@ -419,7 +420,7 @@ func (cr *ClusterReconciler) attachScaleUpReplicas(
 		return false
 	}
 	if err := cr.setReplicas(ctx, plan.allPrimaries, allReplicas, config.Spec.ReplicasPerPrimary); err != nil {
-		cr.logger.Warn("Failed to attach replicas during scale up, will retry", "error", err)
+		cr.waitFor(ctx, slog.LevelWarn, "Failed to attach replicas during scale up, will retry", "error", err)
 		return false
 	}
 	return true
@@ -759,7 +760,7 @@ func (cr *ClusterReconciler) handleScalingDown(ctx context.Context, config *redi
 			cr.logger.Info("Scale down: waiting for a surviving replica to finish its sync", "reason", err)
 			return reconcileAfterWaitInterval, nil
 		} else if err != nil {
-			cr.logger.Warn("Scale down: failover to a surviving replica failed, will retry", "error", err)
+			cr.waitFor(ctx, slog.LevelWarn, "Scale down: failover to a surviving replica failed, will retry", "error", err)
 			return reconcileAfterWaitInterval, nil
 		}
 		return reconcileImmediately, nil
@@ -774,7 +775,7 @@ func (cr *ClusterReconciler) handleScalingDown(ctx context.Context, config *redi
 			cr.logger.Info("Scale down: handing a shard with no surviving pod to a surviving primary without slots",
 				"node", a.node.Name, "primary", a.owner.Name, "slots", a.owner.Slots)
 			if err := a.node.Client().ClusterReplicate(ctx, a.owner.ID); err != nil {
-				cr.logger.Warn("Scale down: failed to attach a surviving primary without slots, will retry",
+				cr.waitFor(ctx, slog.LevelWarn, "Scale down: failed to attach a surviving primary without slots, will retry",
 					"node", a.node.Name, "primary", a.owner.Name, "error", err)
 				return reconcileAfterWaitInterval, nil
 			}
@@ -836,7 +837,7 @@ func (cr *ClusterReconciler) handleScalingDown(ctx context.Context, config *redi
 		}
 		ordered := orderReplicasForPrimaries(plan.keepPrimaries, plan.keepReplicas, int(config.Spec.ReplicasPerPrimary))
 		if err := cr.setReplicas(ctx, plan.keepPrimaries, ordered, config.Spec.ReplicasPerPrimary); err != nil {
-			cr.logger.Warn("Failed to re-attach replicas during scale down, will retry", "error", err)
+			cr.waitFor(ctx, slog.LevelWarn, "Failed to re-attach replicas during scale down, will retry", "error", err)
 			return reconcileAfterWaitInterval, nil
 		}
 	}
@@ -847,7 +848,7 @@ func (cr *ClusterReconciler) handleScalingDown(ctx context.Context, config *redi
 	cr.updateSubstatus(ctx, config, redisv1.SubstatusVerifying)
 	ok, err := cr.verifyCluster(ctx, keep[0], keep)
 	if err != nil || !ok {
-		cr.logger.Info("Cluster not yet healthy after scale down, will retry")
+		cr.waitFor(ctx, slog.LevelInfo, "Cluster not yet healthy after scale down, will retry")
 		return reconcileAfterWaitInterval, nil
 	}
 
@@ -870,7 +871,7 @@ func (cr *ClusterReconciler) completeShrunkScaleDown(
 	kept, ok := keptNodesAfterScaleDown(nodes, targetTotal, cr.ordinalOf)
 	if !ok {
 		// A kept pod is down (a fault, a restart): nodes holds only the pods that answered.
-		cr.logger.Info("A kept node is not reachable yet after scale down, will retry",
+		cr.waitFor(ctx, slog.LevelInfo, "A kept node is not reachable yet after scale down, will retry",
 			"reachable", len(nodes), "expected", targetTotal)
 		return reconcileAfterWaitInterval, nil
 	}
@@ -882,7 +883,7 @@ func (cr *ClusterReconciler) completeShrunkScaleDown(
 	}
 	healthy, err := cr.verifyCluster(ctx, kept[0], kept)
 	if err != nil || !healthy {
-		cr.logger.Info("Cluster not yet healthy after scale down, will retry")
+		cr.waitFor(ctx, slog.LevelInfo, "Cluster not yet healthy after scale down, will retry")
 		return reconcileAfterWaitInterval, nil
 	}
 	return cr.finishScaling(ctx, config, kept, "scale down")
@@ -909,7 +910,7 @@ func keptNodesAfterScaleDown(nodes []*redis.Node, targetTotal int, ordinalOf fun
 func (cr *ClusterReconciler) onlyKeptNodesOwnSlots(ctx context.Context, kept []*redis.Node) bool {
 	owners, err := UnservedSlotOwners(ctx, kept)
 	if err != nil {
-		cr.logger.Warn("Scale down: cannot check who owns the slots, will retry", "error", err)
+		cr.waitFor(ctx, slog.LevelWarn, "Scale down: cannot check who owns the slots, will retry", "error", err)
 		return false
 	}
 	if len(owners) > 0 {
@@ -951,7 +952,7 @@ func (cr *ClusterReconciler) drainScaleDownPrimaries(
 	}
 
 	if err := cr.rebalanceWithRetry(ctx, config, plan.keepPrimaries[0], weights, true); err != nil {
-		logRetried(ctx, cr.logger, "Rebalance failed during scale down, will retry", err)
+		cr.retryLater(ctx, "Rebalance failed during scale down, will retry", err)
 		return false
 	}
 	stable, err := cr.slotsStable(ctx, plan.keepPrimaries[0])
@@ -960,7 +961,7 @@ func (cr *ClusterReconciler) drainScaleDownPrimaries(
 		return false
 	}
 	if !stable {
-		cr.logger.Info("Slots still migrating during scale down, will retry")
+		cr.waitFor(ctx, slog.LevelInfo, "Slots still migrating during scale down, will retry")
 		return false
 	}
 	// Validate the drained primaries no longer hold slots.
@@ -970,7 +971,7 @@ func (cr *ClusterReconciler) drainScaleDownPrimaries(
 	}
 	for _, n := range plan.drainPrimaries {
 		if strings.TrimSpace(n.Slots) != "" {
-			cr.logger.Info("Drained primary still holds slots, will retry", "node", n.Name)
+			cr.waitFor(ctx, slog.LevelInfo, "Drained primary still holds slots, will retry", "node", n.Name)
 			return false
 		}
 	}
@@ -1037,7 +1038,7 @@ func (cr *ClusterReconciler) handleFastScaling(ctx context.Context, config *redi
 	}
 	defer closeNodes(nodes)
 	if len(nodes) < targetTotal {
-		cr.logger.Info("Fast scaling: not all nodes available, will retry", "available", len(nodes), "expected", targetTotal)
+		cr.waitFor(ctx, slog.LevelInfo, "Fast scaling: not all nodes available, will retry", "available", len(nodes), "expected", targetTotal)
 		return reconcileAfterWaitInterval, nil
 	}
 
@@ -1063,7 +1064,7 @@ func (cr *ClusterReconciler) finishScaling(ctx context.Context, config *redisv1.
 	// never mark Ready with a distribution that does not match the spec.
 	topologyOK, err := cr.ensureReplicaTopology(ctx, config)
 	if err != nil {
-		cr.logger.Warn("Replica topology check failed while finishing scaling, will retry",
+		cr.waitFor(ctx, slog.LevelWarn, "Replica topology check failed while finishing scaling, will retry",
 			"operation", op, "error", err)
 		return reconcileAfterWaitInterval, nil
 	}

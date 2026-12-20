@@ -46,10 +46,12 @@ type Reconciler struct {
 	logger            *slog.Logger
 
 	// progressTracker remembers when the configuration being applied last moved forward (redkey-robin#42), and now is
-	// its clock, which the tests replace. forcedBlocked is why a forced configuration waits behind it, if one does.
+	// its clock, which the tests replace. forcedBlocked is why a forced configuration waits behind it, if one does, and
+	// cycleWait what the operation waited for in the cycle (redkey-robin#149).
 	progressTracker progress.Tracker
 	now             func() time.Time
 	forcedBlocked   forcedBlock
+	cycleWait       waitReason
 }
 
 // metricsRuntimeSnapshot captures the relevant parts of the runtime configuration related to metrics, for comparison and logging purposes.
@@ -151,6 +153,7 @@ func (r *Reconciler) nextWaitDuration(schedule reconcileSchedule, onError bool) 
 // idle/wait configured interval.
 // onError applies the error interval regardless of the returned schedule.
 func (r *Reconciler) reconcile(ctx context.Context) (schedule reconcileSchedule, onError bool) {
+	r.cycleWait = waitReason{}
 	owner, err := r.clusterReconciler.getOwner(ctx)
 	if err != nil {
 		r.logger.Error("Failed to read owner Redkey", "error", err)
@@ -220,9 +223,8 @@ func (r *Reconciler) reconcile(ctx context.Context) (schedule reconcileSchedule,
 				onReconcilingError = true
 				break
 			}
-			schedule, err := r.clusterReconciler.ReconcileCluster(ctx, targetConfig, previousConfig)
+			schedule, err := r.reconcileCluster(ctx, targetConfig, previousConfig, "Cluster reconciliation error")
 			if err != nil {
-				logCycleError(ctx, r.logger, "Cluster reconciliation error", err)
 				scheduleRequired = schedule
 				onReconcilingError = true
 				break
@@ -295,9 +297,8 @@ func (r *Reconciler) reconcile(ctx context.Context) (schedule reconcileSchedule,
 			// Status was updated (ScalingUp/Down/Upgrading), fall through to ReconcileCluster.
 		}
 
-		schedule, err := r.clusterReconciler.ReconcileCluster(ctx, targetConfig, previousConfig)
+		schedule, err := r.reconcileCluster(ctx, targetConfig, previousConfig, "Cluster reconciliation error")
 		if err != nil {
-			logCycleError(ctx, r.logger, "Cluster reconciliation error", err)
 			scheduleRequired = schedule
 			onReconcilingError = true
 			break
@@ -310,9 +311,8 @@ func (r *Reconciler) reconcile(ctx context.Context) (schedule reconcileSchedule,
 			"name", targetConfig.Name,
 			"sequence", targetConfig.Spec.Sequence,
 		)
-		schedule, err := r.clusterReconciler.ReconcileCluster(ctx, targetConfig, previousConfig)
+		schedule, err := r.reconcileCluster(ctx, targetConfig, previousConfig, "Cluster reconciliation error")
 		if err != nil {
-			logCycleError(ctx, r.logger, "Cluster reconciliation error", err)
 			scheduleRequired = schedule
 			onReconcilingError = true
 			break
@@ -322,9 +322,8 @@ func (r *Reconciler) reconcile(ctx context.Context) (schedule reconcileSchedule,
 	case redisv1.ConfigPhaseApplied:
 		// No new config to apply, do a full check of the Redkey Cluster.
 		r.logger.Info("Configuration already applied, performing full cluster check")
-		schedule, err := r.clusterReconciler.ReconcileCluster(ctx, targetConfig, previousConfig)
+		schedule, err := r.reconcileCluster(ctx, targetConfig, previousConfig, "Cluster health check error")
 		if err != nil {
-			logCycleError(ctx, r.logger, "Cluster health check error", err)
 			scheduleRequired = schedule
 			onReconcilingError = true
 			break
@@ -537,4 +536,19 @@ func (r *Reconciler) applyRobinConfig(target *redisv1.RedkeyConfig, previous *re
 			"new", newClusterConfig,
 		)
 	}
+}
+
+// reconcileCluster runs a cycle of the cluster reconciler, logs the error that ends it (logCycleError, with msg) and
+// keeps what the operation waited for, which the message of a configuration that makes no progress says
+// (redkey-robin#149).
+func (r *Reconciler) reconcileCluster(
+	ctx context.Context, targetConfig, previousConfig *redisv1.RedkeyConfig, msg string,
+) (reconcileSchedule, error) {
+	schedule, err := r.clusterReconciler.ReconcileCluster(ctx, targetConfig, previousConfig)
+	r.cycleWait = r.clusterReconciler.waitReason
+	if err != nil {
+		logCycleError(ctx, r.logger, msg, err)
+		r.cycleWait = cycleWaitReason(err)
+	}
+	return schedule, err
 }

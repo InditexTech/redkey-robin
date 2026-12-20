@@ -45,6 +45,8 @@ type ClusterReconciler struct {
 	// as an error once and not in every cycle while it lasts.
 	upgradeBlock string
 	orphans      *OrphanMigrations
+	// waitReason is what the operation waited for, or was blocked by, in the cycle that runs (see waitReason).
+	waitReason waitReason
 }
 
 // NewClusterReconciler creates a new ClusterReconciler.
@@ -90,6 +92,7 @@ func (cr *ClusterReconciler) Close() {
 // It returns whether the outer reconciliation loop should run immediately again
 // or wait for the configured interval.
 func (cr *ClusterReconciler) ReconcileCluster(ctx context.Context, targetConfig *redisv1.RedkeyConfig, previousConfig *redisv1.RedkeyConfig) (schedule reconcileSchedule, err error) {
+	cr.waitReason = waitReason{}
 	// Standalone (single-node, non-clustered) deployments follow a simplified
 	// lifecycle that never issues CLUSTER commands. Route them to a dedicated
 	// reconcile path.
