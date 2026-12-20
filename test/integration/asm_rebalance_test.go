@@ -89,8 +89,11 @@ var _ = Describe("Atomic slot migration during a scale-down rebalance (real Redi
 		stallHandoff(ctx, b, true)
 		Expect(drainWithDeadline(ctx, a, c, b, 5*time.Second)).To(MatchError(ContainSubstring("timed out")))
 
-		// While the task is still in progress a retry fails cleanly instead of starting another.
-		Expect(drainWithDeadline(ctx, a, c, b, 10*time.Second)).To(MatchError(ContainSubstring("overlapping import")))
+		// While the task is still in progress a retry does not start another, which Redis would refuse with
+		// `overlapping import exists`: it waits for the task (redkey-robin#175).
+		err := drainWithDeadline(ctx, a, c, b, 10*time.Second)
+		Expect(err).To(MatchError(redis.ErrMigrationsInProgress))
+		Expect(err.Error()).To(ContainSubstring(" of slots "))
 
 		stallHandoff(ctx, b, false)
 		expectDrained(ctx, a, c, b)

@@ -11,6 +11,8 @@ import (
 	"log/slog"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
+	"github.com/inditextech/redkey-robin/internal/redis"
 )
 
 // The level of a log line says who has to act. ERROR is for what needs a person: a state that Robin does not know how
@@ -46,8 +48,8 @@ func cycleErrorLevel(err error) slog.Level {
 	var notServing podNotServingError
 	var again retriedError
 	switch {
-	case errors.Is(err, context.Canceled), errors.As(err, &notServing):
-		// Robin is stopping, or waits for a pod.
+	case errors.Is(err, context.Canceled), errors.As(err, &notServing), errors.Is(err, redis.ErrMigrationsInProgress):
+		// Robin is stopping, waits for a pod, or waits for a slot migration in progress (redkey-robin#175).
 		return slog.LevelInfo
 	case apierrors.IsConflict(err), errors.As(err, &again):
 		// Another writer updated the object meanwhile (redkey-robin#168), or the next cycle retries it.

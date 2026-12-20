@@ -81,12 +81,18 @@ func (c *Client) ClusterRebalanceWithWeights(ctx context.Context, weights map[st
 }
 
 func (c *Client) runRebalance(ctx context.Context, args []string) (*ClusterRebalanceResult, error) {
+	// A rebalance does not start while a slot migration of the cluster is still in progress (redkey-robin#175). When
+	// the tasks cannot be read in time it starts as before.
+	baseline, running, haveBaseline := c.migrationsBeforeRebalance(ctx)
+	if len(running) > 0 {
+		return nil, fmt.Errorf("redis-cli --cluster rebalance on %s: %w", c.addr, &MigrationsInProgressError{Tasks: running})
+	}
 	// A rebalance that waits for a slot migration that no node runs is cancelled with ErrRebalanceStalled (see
 	// watchRebalance), so that it does not hold the reconcile loop until the rebalance timeout.
 	runCtx, cancelRun := context.WithCancelCause(ctx)
 	defer cancelRun(nil)
 	cmd := newRedisCLICommand(runCtx, args, c.redisCLIEnv())
-	stopWatch := c.watchRebalance(runCtx, cancelRun)
+	stopWatch := c.watchRebalance(runCtx, cancelRun, baseline, haveBaseline)
 	cmd.Run()
 	stopWatch()
 
