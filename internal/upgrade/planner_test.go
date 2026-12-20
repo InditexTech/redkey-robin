@@ -29,8 +29,13 @@ type simPod struct {
 	data     int // shard whose data the pod holds, -1 when none
 	syncing  bool
 	syncLeft int
-	oom      bool
-	hung     bool // Ready, but Redis does not answer
+	// disk is the shard whose data a persistent pod would load if it restarted now. After a full sync it
+	// keeps the previous data until the AOF rewrite that follows the sync finishes (persisting).
+	disk        int
+	persisting  bool
+	persistLeft int
+	oom         bool
+	hung        bool // Ready, but Redis does not answer
 }
 
 type sim struct {
@@ -54,15 +59,16 @@ func newSim(t *testing.T, p, r int, ephemeral bool, layout [][]int) *sim {
 	s := &sim{t: t, p: p, r: r, ephemeral: ephemeral, shards: len(layout)}
 	total := p*(1+r) + 1 + r
 	for o := range total {
-		s.pods = append(s.pods, &simPod{ordinal: o, exists: true, current: o >= p*(1+r), shard: -1, data: -1, master: true})
+		s.pods = append(s.pods, &simPod{ordinal: o, exists: true, current: o >= p*(1+r), shard: -1, data: -1, disk: -1,
+			master: true})
 		s.pods[o].id = s.newID()
 	}
 	for sh, members := range layout {
 		owner := s.pods[members[0]]
-		owner.shard, owner.data = sh, sh
+		owner.shard, owner.data, owner.disk = sh, sh, sh
 		for _, m := range members[1:] {
 			rp := s.pods[m]
-			rp.master, rp.masterID, rp.data = false, owner.id, sh
+			rp.master, rp.masterID, rp.data, rp.disk = false, owner.id, sh, sh
 		}
 	}
 	return s
@@ -115,6 +121,7 @@ func (s *sim) snapshot() Snapshot {
 				pod.LinkUp = m != nil && !m.hung && !p.syncing
 				pod.Syncing = p.syncing
 			}
+			pod.Persisting = p.persisting
 		}
 		snap.Pods = append(snap.Pods, pod)
 	}
@@ -127,7 +134,8 @@ func (s *sim) recreate(p *simPod, keepState bool) {
 	if keepState {
 		return
 	}
-	p.id, p.master, p.masterID, p.shard, p.data, p.syncing = s.newID(), true, "", -1, -1, false
+	p.id, p.master, p.masterID, p.shard, p.data, p.disk, p.syncing = s.newID(), true, "", -1, -1, -1, false
+	p.persisting = false
 }
 
 // kill deletes a pod outside the planner (node drain, crash). An ephemeral pod comes back empty; a
@@ -143,12 +151,42 @@ func (s *sim) kill(ordinal int) {
 		return
 	}
 	p.current, p.hung = true, false
+	s.restartFromDisk(p)
 	if p.shard < 0 && p.master && p.data >= 0 {
 		// A persistent primary that lost its slots to a promoted replica rejoins as its replica.
 		if np := s.ownerOf(p.data); np != nil {
 			p.master, p.masterID = false, np.id
 		}
 	}
+}
+
+// crash restarts the Redis of a persistent pod in place, before the cluster flags it as failed: the pod keeps its
+// identity and role, slots included, and loads what it has on disk. The replicas of a primary that comes back
+// resynchronize from it, so they end up with the data it loaded.
+func (s *sim) crash(ordinal int) {
+	s.disruptions++
+	p := s.pods[ordinal]
+	s.restartFromDisk(p)
+	if !p.master {
+		return
+	}
+	for _, q := range s.pods {
+		if q.exists && !q.master && q.masterID == p.id {
+			q.syncing, q.syncLeft = true, 2
+		}
+	}
+}
+
+// restartFromDisk models what a persistent pod loads when its Redis starts again: the data on its disk. A pod
+// that was rewriting its AOF after a full sync loses the data of that sync, and a replica resynchronizes.
+func (s *sim) restartFromDisk(p *simPod) {
+	if p.data != p.disk {
+		p.data = p.disk
+		if !p.master {
+			p.syncing, p.syncLeft = true, 2
+		}
+	}
+	p.persisting, p.persistLeft = false, 0
 }
 
 func (s *sim) ownerOf(shard int) *simPod {
@@ -193,9 +231,10 @@ func (s *sim) apply(a Action) {
 			s.t.Fatalf("invalid %s", a)
 		}
 		p.master, p.masterID, p.syncing, p.syncLeft, p.data = false, target.id, true, 2, -1
+		p.persisting = false
 	case ActionFailover:
 		target := s.pods[a.Target]
-		if p.master || p.masterID != target.id || p.syncing || target.shard < 0 {
+		if p.master || p.masterID != target.id || p.syncing || p.persisting || target.shard < 0 {
 			s.t.Fatalf("invalid %s", a)
 		}
 		s.promote(p, target)
@@ -203,7 +242,8 @@ func (s *sim) apply(a Action) {
 	case ActionRecycle, ActionReset:
 		s.checkGuard(a)
 		if a.Kind == ActionReset {
-			p.id, p.master, p.masterID, p.shard, p.data, p.syncing = s.newID(), true, "", -1, -1, false
+			p.id, p.master, p.masterID, p.shard, p.data, p.disk, p.syncing = s.newID(), true, "", -1, -1, -1, false
+			p.persisting = false
 			return
 		}
 		p.exists = false
@@ -230,9 +270,12 @@ func (s *sim) checkGuard(a Action) {
 	if owner.shard < 0 {
 		s.t.Fatalf("%s: owner %d serves no shard", a, a.Owner)
 	}
+	if owner.persisting {
+		s.t.Fatalf("%s: owner %d has not written the shard to its AOF", a, a.Owner)
+	}
 	for _, x := range a.Protectors {
 		q := s.pods[x]
-		if q.master || q.masterID != owner.id || q.syncing {
+		if q.master || q.masterID != owner.id || q.syncing || q.persisting {
 			s.t.Fatalf("%s: protector %d is not a synced replica of %d", a, x, a.Owner)
 		}
 	}
@@ -241,7 +284,8 @@ func (s *sim) checkGuard(a Action) {
 	}
 }
 
-// tick finishes syncs and brings recreated pods back.
+// tick finishes syncs, then the AOF rewrites that follow them in a persistent cluster, and brings recreated pods
+// back. The rewrite lasts two ticks, so a failover planned right after the sync would happen before it ends.
 func (s *sim) tick() {
 	for _, p := range s.pods {
 		if !p.exists {
@@ -249,10 +293,20 @@ func (s *sim) tick() {
 			s.recreate(p, false)
 			continue
 		}
+		if p.persisting {
+			if p.persistLeft--; p.persistLeft <= 0 {
+				p.persisting, p.disk = false, p.data
+			}
+		}
 		if p.syncing {
 			if m := s.byID(p.masterID); m != nil && m.shard >= 0 {
 				if p.syncLeft--; p.syncLeft <= 0 {
-					p.syncing, p.data = false, m.shard
+					p.syncing, p.data = false, m.data
+					if s.ephemeral {
+						p.disk = p.data
+					} else {
+						p.persisting, p.persistLeft = true, 2
+					}
 				}
 			}
 		}
@@ -285,8 +339,9 @@ func (s *sim) checkData() {
 func (s *sim) dump() string {
 	var b strings.Builder
 	for _, p := range s.pods {
-		fmt.Fprintf(&b, "pod %d exists=%v current=%v id=%s master=%v masterID=%s shard=%d data=%d syncing=%v\n",
-			p.ordinal, p.exists, p.current, p.id, p.master, p.masterID, p.shard, p.data, p.syncing)
+		fmt.Fprintf(&b, "pod %d exists=%v current=%v id=%s master=%v masterID=%s shard=%d data=%d disk=%d syncing=%v "+
+			"persisting=%v\n", p.ordinal, p.exists, p.current, p.id, p.master, p.masterID, p.shard, p.data, p.disk,
+			p.syncing, p.persisting)
 	}
 	return b.String()
 }
@@ -537,6 +592,54 @@ func TestPlanDisruptionsDuringTransfer(t *testing.T) {
 				}
 			})
 		}},
+	})
+}
+
+// The Redis of the pod that has just taken a shard over crashes and restarts in place, faster than the cluster can
+// flag it as failed, as in chaos run 50564347445 (redkey-robin#187): it keeps the slots and loads its AOF. The
+// failover must have waited for the AOF rewrite that follows the full sync, or the pod comes back with the data from
+// before the sync and its replicas, the previous primary among them, resynchronize from it.
+func TestPlanNewPrimaryCrashRightAfterTheFailoverKeepsTheShard(t *testing.T) {
+	for _, r := range []int{0, 1} {
+		t.Run(fmt.Sprintf("R=%d", r), func(t *testing.T) {
+			s := newSim(t, 3, r, false, canonical(3, r))
+			crashed := map[int]bool{}
+			s.run(func(_ int, rec *Record) {
+				// Right after the failover: a destination pod owns the shard, before the step moves on to the recycle.
+				if rec == nil || rec.Phase == PhaseDone {
+					return
+				}
+				key := rec.Step
+				if rec.Final {
+					key = -1
+				}
+				if x := destOwner(s, rec); x >= 0 && !crashed[key] {
+					crashed[key] = true
+					s.crash(x)
+				}
+			})
+			if !crashed[-1] || len(crashed) != 4 {
+				t.Fatalf("the crash was injected after %d failovers, want 4 (the final one included)", len(crashed))
+			}
+		})
+	}
+}
+
+func TestPlanWaitsForTheAOFOfTheDestinationBeforeTheFailover(t *testing.T) {
+	s := newSim(t, 3, 1, false, canonical(3, 1))
+	s.run(func(_ int, rec *Record) {
+		if rec == nil || rec.Phase != PhaseTransfer {
+			return
+		}
+		for _, x := range rec.Destination {
+			if !s.pods[x].persisting {
+				continue
+			}
+			d := Plan(Input{Snapshot: s.snapshot(), Record: rec, Config: simConfig, ConfigUID: simUID})
+			if len(d.Actions) > 0 || !strings.Contains(d.Wait, "AOF") {
+				t.Fatalf("pod %d is still writing its AOF, want a wait, got %s", x, describe(d))
+			}
+		}
 	})
 }
 

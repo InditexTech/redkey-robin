@@ -89,14 +89,14 @@ func startUpgradeServer(name string, ephemeral bool, extra ...string) *redisServ
 }
 
 // newUpgradeSim starts P(1+R) regular pods with the canonical layout and the 1+R extra pods, met
-// into the cluster as empty primaries, and writes upgradeKeys keys.
-func newUpgradeSim(ctx context.Context, p, r int, ephemeral bool) *upgradeSim {
+// into the cluster as empty primaries, and writes upgradeKeys keys. extra is added to the configuration of every pod.
+func newUpgradeSim(ctx context.Context, p, r int, ephemeral bool, extra ...string) *upgradeSim {
 	GinkgoHelper()
 	requireRedisBinaries()
 	s := &upgradeSim{ctx: ctx, p: p, r: r, ephemeral: ephemeral}
 	regular := p * (1 + r)
 	for o := range regular + 1 + r {
-		srv := startUpgradeServer(fmt.Sprintf("pod-%d", o), ephemeral)
+		srv := startUpgradeServer(fmt.Sprintf("pod-%d", o), ephemeral, extra...)
 		s.pods = append(s.pods, &upgradePod{server: srv, current: o >= regular})
 	}
 	primaries := make([]*redisServer, p)
@@ -183,6 +183,17 @@ func (s *upgradeSim) deletePod(ordinal int) {
 	Expect(os.WriteFile(confPath, conf, 0o600)).To(Succeed())
 	p.server.port = newPort
 	p.current, p.down = true, true
+}
+
+// crashInPlace kills the Redis of a pod and starts it again at once on the same address and data directory, as the
+// kubelet restarts a crashed container: it comes back before the cluster flags it as failed, with what its AOF holds.
+func (s *upgradeSim) crashInPlace(ordinal int) {
+	GinkgoHelper()
+	srv := s.pods[ordinal].server
+	_ = srv.cmd.Process.Kill()
+	_ = srv.cmd.Wait()
+	srv.cmd = nil
+	srv.start()
 }
 
 func (s *upgradeSim) Pods(context.Context) ([]upgrade.PodInput, error) {
@@ -611,6 +622,37 @@ var _ = Describe("Shard-by-shard Rolling N+1 upgrade engine (real Redis)", Label
 			}
 		})
 		Expect(deleted).To(BeTrue())
+		s.expectUpgraded(before)
+	})
+
+	// redkey-robin#187 (chaos run 50564347445): the Redis of the pod that has just taken a shard over crashes and
+	// comes back in place before the cluster flags it as failed, with its slots and what its AOF holds. After a full
+	// sync, the AOF only holds the shard once the rewrite that follows the sync finishes, which the key save delay
+	// slows down: a failover before it ends would bring the pod back with the data from before the sync, and the
+	// previous primary, now its replica, would resynchronize from it.
+	It("keeps every key when each promoted primary crashes in place right after its failover (persistent)", func() {
+		s := newUpgradeSim(ctx, 3, 0, false, "rdb-key-save-delay 10000")
+		before := s.shardRanges()
+		sawPersisting := false
+		crashed := map[string]bool{}
+		s.run(func(rec *upgrade.Record) {
+			if rec == nil || rec.Phase == upgrade.PhaseDone {
+				return
+			}
+			for _, o := range rec.Destination {
+				st, err := s.pods[o].server.client().GetSelfState(ctx)
+				if err == nil && !st.Master && st.LinkUp && !st.Syncing && st.Persisting {
+					sawPersisting = true
+				}
+			}
+			step := fmt.Sprintf("final=%v step=%d", rec.Final, rec.Step)
+			if owner := s.ownerIn(rec.Destination); owner >= 0 && !crashed[step] {
+				crashed[step] = true
+				s.crashInPlace(owner)
+			}
+		})
+		Expect(sawPersisting).To(BeTrue(), "no destination pod was seen writing its AOF after its sync")
+		Expect(crashed).To(HaveLen(4), "one crash after each failover, the final one included")
 		s.expectUpgraded(before)
 	})
 

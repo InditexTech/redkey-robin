@@ -30,6 +30,11 @@ type SelfState struct {
 	// Syncing reports whether a replica is still loading the full synchronization from its primary
 	// (master_sync_in_progress:1).
 	Syncing bool
+	// Persisting reports whether the node, with the AOF enabled, may not have its dataset in its AOF: a rewrite is in
+	// progress or scheduled, or the last one failed. After a full sync, Redis turns the AOF back on with a rewrite,
+	// and until it finishes the AOF on disk holds the data from before the sync, so a crash would bring the node back
+	// with that data (redkey-robin#187). A rewrite that the AOF growth starts makes it true as well, for its duration.
+	Persisting bool
 	// Nodes is the node's CLUSTER NODES view, used to check whether it knows a given node.
 	Nodes []ClusterNode
 }
@@ -72,15 +77,16 @@ func (c *Client) GetSelfState(ctx context.Context) (SelfState, error) {
 	}
 	state.Nodes = nodes
 
+	info, err := c.client.Info(ctx, "replication", "persistence").Result()
+	if err != nil {
+		return state, fmt.Errorf("INFO replication persistence on %s: %w", c.addr, err)
+	}
+	fields := ParseInfoAll(info)
 	if !state.Master {
-		info, err := c.client.Info(ctx, "replication").Result()
-		if err != nil {
-			return state, fmt.Errorf("INFO replication on %s: %w", c.addr, err)
-		}
-		fields := ParseInfoAll(info)
 		state.LinkUp = fields["master_link_status"] == "up"
 		state.Syncing = fields["master_sync_in_progress"] == "1"
 	}
+	state.Persisting = aofPending(fields)
 
 	size, err := c.client.DBSize(ctx).Result()
 	if err != nil {
@@ -88,6 +94,16 @@ func (c *Client) GetSelfState(ctx context.Context) (SelfState, error) {
 	}
 	state.Keys = size
 	return state, nil
+}
+
+// aofPending reports, from INFO persistence, whether the AOF is enabled and a rewrite is in progress, scheduled, or
+// failed last time (see SelfState.Persisting).
+func aofPending(fields map[string]string) bool {
+	if fields["aof_enabled"] != "1" {
+		return false
+	}
+	return fields["aof_rewrite_in_progress"] == "1" || fields["aof_rewrite_scheduled"] == "1" ||
+		fields["aof_last_bgrewrite_status"] != "ok"
 }
 
 // ClusterFailover asks this replica to take over its primary with a coordinated manual failover

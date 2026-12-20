@@ -650,8 +650,9 @@ func orderReplicasForPrimaries(primaries, replicas []*redis.Node, replicasPerPri
 	return append(out, rest...)
 }
 
-// errReplicaNotSynced is returned by failOverToSurvivors for a replica that is still synchronizing.
-var errReplicaNotSynced = errors.New("the surviving replica has not finished its sync yet")
+// errReplicaNotSynced is returned by failOverToSurvivors for a replica that does not hold a durable copy of its shard
+// yet: it is still synchronizing, or still writing what it received to its AOF.
+var errReplicaNotSynced = errors.New("a surviving replica does not hold a complete copy yet")
 
 // failOverToSurvivors promotes, with a coordinated CLUSTER FAILOVER, the surviving replica of every
 // kept shard whose primary sits on an ordinal the shrink deletes. It returns once every promotion
@@ -665,7 +666,12 @@ func (cr *ClusterReconciler) failOverToSurvivors(ctx context.Context, replicas [
 			return err
 		}
 		if st.Master || !st.LinkUp || st.Syncing {
-			return fmt.Errorf("%w: %s", errReplicaNotSynced, n.Name)
+			return fmt.Errorf("%w: %s is not a synced replica", errReplicaNotSynced, n.Name)
+		}
+		// Nor one that is still writing that copy to its AOF: a crash would bring it back, as the primary, with the
+		// data from before its sync (redkey-robin#187).
+		if st.Persisting {
+			return fmt.Errorf("%w: %s is writing it to its AOF", errReplicaNotSynced, n.Name)
 		}
 		cr.logger.Info("Scale down: promoting a surviving replica before the shrink", "replica", n.Name)
 		if err := n.Client().ClusterFailover(ctx); err != nil {
@@ -757,7 +763,7 @@ func (cr *ClusterReconciler) handleScalingDown(ctx context.Context, config *redi
 	if len(plan.failovers) > 0 {
 		cr.updateSubstatus(ctx, config, upgrade.SubstatusFailingOver)
 		if err := cr.failOverToSurvivors(ctx, plan.failovers); errors.Is(err, errReplicaNotSynced) {
-			cr.logger.Info("Scale down: waiting for a surviving replica to finish its sync", "reason", err)
+			cr.waitFor(ctx, slog.LevelInfo, "Scale down: waiting for a surviving replica", "reason", err)
 			return reconcileAfterWaitInterval, nil
 		} else if err != nil {
 			cr.waitFor(ctx, slog.LevelWarn, "Scale down: failover to a surviving replica failed, will retry", "error", err)
