@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +21,13 @@ import (
 // slot migration that no node of the cluster is running any more (redkey-robin#142).
 var ErrRebalanceStalled = errors.New("redis-cli --cluster rebalance stalled")
 
+// ErrMigrationsInProgress is the error of a rebalance that was not started because a slot migration task of the
+// cluster is still in progress (redkey-robin#175). A task runs inside Redis and outlives the redis-cli that created
+// it: one that a previous Robin started, or that an attempt cut short by its timeout left behind, keeps moving its
+// slots, and a rebalance that asked a node to import an overlapping range was refused (`overlapping import exists`)
+// on every attempt. The rebalance waits for it instead.
+var ErrMigrationsInProgress = errors.New("a slot migration is in progress")
+
 var (
 	// rebalanceStallLimit is how long a rebalance may go without any slot migration task running or finishing before it
 	// is taken as stalled. redis-cli starts the next task within milliseconds of the end of the previous one and ends
@@ -28,6 +37,10 @@ var (
 	rebalanceWatchInterval = 5 * time.Second
 	// migrationPollTimeout bounds the read of the tasks of one node.
 	migrationPollTimeout = 3 * time.Second
+	// rebalancePrecheckTimeout bounds the read of the tasks of the cluster before a rebalance, which looks for those
+	// still in progress (redkey-robin#175). The nodes answer in milliseconds; one that does not must not take the time
+	// of the rebalance, which then starts as it did before.
+	rebalancePrecheckTimeout = time.Second
 )
 
 // MigrationTask is an atomic slot migration (ASM) task, as CLUSTER MIGRATION STATUS reports it.
@@ -196,7 +209,13 @@ func (d *stallDetector) observe(now time.Time, tasks []MigrationTask) bool {
 //
 // Without atomic slot migration on the servers there are no tasks and nothing to judge: the first read fails and the
 // watch ends.
-func (c *Client) watchRebalance(ctx context.Context, cancel context.CancelCauseFunc) (stop func()) {
+//
+// The tasks that exist before the rebalance are not its own. baseline has them when they were read before redis-cli
+// started (haveBaseline); otherwise the watch reads them itself, without delaying redis-cli, and a task that a fast
+// redis-cli created before that read counts as old, which only means that the watch judges less, never more.
+func (c *Client) watchRebalance(
+	ctx context.Context, cancel context.CancelCauseFunc, baseline []MigrationTask, haveBaseline bool,
+) (stop func()) {
 	poll := c.clusterMigrationTasks
 	if c.pollTasks != nil {
 		poll = c.pollTasks
@@ -206,14 +225,14 @@ func (c *Client) watchRebalance(ctx context.Context, cancel context.CancelCauseF
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		// The tasks that exist before the rebalance are not its own. They are read here and not before redis-cli
-		// starts so that an unreachable seed does not delay it; a task that a fast redis-cli created before this read
-		// counts as old, which only means that the watch judges less, never more.
-		baselineCtx, baselineCancel := context.WithTimeout(watchCtx, 2*migrationPollTimeout)
-		baseline, err := poll(baselineCtx)
-		baselineCancel()
-		if err != nil {
-			return
+		if !haveBaseline {
+			baselineCtx, baselineCancel := context.WithTimeout(watchCtx, 2*migrationPollTimeout)
+			var err error
+			baseline, err = poll(baselineCtx)
+			baselineCancel()
+			if err != nil {
+				return
+			}
 		}
 		detector := newStallDetector(time.Now(), rebalanceStallLimit, baseline)
 		ticker := time.NewTicker(rebalanceWatchInterval)
@@ -244,4 +263,78 @@ func (c *Client) watchRebalance(ctx context.Context, cancel context.CancelCauseF
 		stopWatch()
 		wg.Wait()
 	}
+}
+
+// MigrationsInProgressError is ErrMigrationsInProgress with the tasks that the rebalance waits for.
+type MigrationsInProgressError struct {
+	Tasks []MigrationTask
+}
+
+func (e *MigrationsInProgressError) Error() string {
+	parts := make([]string, 0, len(e.Tasks))
+	for _, t := range e.Tasks {
+		parts = append(parts, fmt.Sprintf("%s of slots %s from %s to %s (task %s, %s)",
+			t.Operation, t.Slots, shortID(t.Source), shortID(t.Dest), shortID(t.ID), t.State))
+	}
+	return fmt.Sprintf("%s: %s", ErrMigrationsInProgress, strings.Join(parts, "; "))
+}
+
+func (e *MigrationsInProgressError) Unwrap() error { return ErrMigrationsInProgress }
+
+func shortID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
+// migrationsBeforeRebalance reads the migration tasks of the cluster before a rebalance starts, within
+// rebalancePrecheckTimeout: all of them, the baseline of the stall watch, and those still in progress, which the
+// rebalance must wait for. ok is false when they could not be read: no atomic slot migration on the servers, or a node
+// that does not answer in time.
+func (c *Client) migrationsBeforeRebalance(ctx context.Context) (tasks, running []MigrationTask, ok bool) {
+	poll := c.clusterMigrationTasks
+	if c.pollTasks != nil {
+		poll = c.pollTasks
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, rebalancePrecheckTimeout)
+	defer cancel()
+	tasks, err := poll(checkCtx)
+	if err != nil {
+		return nil, nil, false
+	}
+	if !slices.ContainsFunc(tasks, func(t MigrationTask) bool { return !t.Terminal() }) {
+		return tasks, nil, true
+	}
+	// A task with an end that is gone is not in progress: the orphan sweep cancels it (redkey-robin#153). When the view
+	// cannot be read none is, and the rebalance starts as before.
+	view, err := c.GetClusterNodes(checkCtx)
+	if err != nil {
+		return tasks, nil, true
+	}
+	return tasks, inProgress(tasks, view), true
+}
+
+// inProgress keeps the tasks that are not over and whose source and destination are nodes of the view that are not
+// failing and have an address.
+func inProgress(tasks []MigrationTask, view []ClusterNode) []MigrationTask {
+	alive := map[string]bool{}
+	for _, n := range view {
+		flags := strings.Split(n.Flags, ",")
+		if slices.Contains(flags, "fail") || slices.Contains(flags, "noaddr") || slices.Contains(flags, "handshake") {
+			continue
+		}
+		if addr, _, _ := strings.Cut(n.Addr, "@"); addr == "" || strings.HasPrefix(addr, ":") {
+			continue
+		}
+		alive[n.ID] = true
+	}
+	var running []MigrationTask
+	for _, t := range tasks {
+		if !t.Terminal() && alive[t.Source] && alive[t.Dest] {
+			running = append(running, t)
+		}
+	}
+	sort.Slice(running, func(i, j int) bool { return running[i].ID < running[j].ID })
+	return running
 }

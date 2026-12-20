@@ -1231,6 +1231,12 @@ func (cr *ClusterReconciler) rebalanceWithRetry(ctx context.Context, config *red
 		if err == nil {
 			return nil
 		}
+		// A slot migration that a previous Robin, or an attempt cut short by its timeout, left running is waited for
+		// by the next cycle: another attempt would only be refused with `overlapping import exists`, and a cluster fix
+		// would not help (redkey-robin#175).
+		if errors.Is(err, redis.ErrMigrationsInProgress) {
+			return fmt.Errorf("rebalance from %s waits: %w", seed.Name, err)
+		}
 		lastErr = err
 
 		// Abort immediately only if the parent context was cancelled (e.g. shutdown). A

@@ -16,6 +16,7 @@ import (
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 	"github.com/inditextech/redkey-robin/internal/config"
+	"github.com/inditextech/redkey-robin/internal/redis"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -950,6 +951,8 @@ func TestLogCycleErrorLogsAtTheLevelOfWhoHasToAct(t *testing.T) {
 		{"a pod that is not there yet", fmt.Errorf("initializing nodes for scale up: %w",
 			podNotServingError{name: "redis-cluster-1"}), "level=INFO"},
 		{"Robin is stopping", fmt.Errorf("checking the cluster: %w", context.Canceled), "level=INFO"},
+		{"a rebalance that waits for a slot migration (redkey-robin#175)", retried(fmt.Errorf("rebalance waits: %w",
+			&redis.MigrationsInProgressError{})), "level=INFO"},
 		{"a retried failure because Robin is stopping", retried(context.Canceled), "level=INFO"},
 		{"anything else", errors.New("node 10.244.0.9:6379 owns slot 42"), "level=ERROR"},
 	} {

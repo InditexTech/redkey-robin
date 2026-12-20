@@ -186,3 +186,47 @@ func TestClient_ClusterRebalance_WithoutMigrationTasksIsNotWatched(t *testing.T)
 		t.Fatalf("a server without atomic slot migration must not be judged: %v", err)
 	}
 }
+
+func TestInProgressKeepsTheTasksThatStillMoveTheirSlots(t *testing.T) {
+	view := []ClusterNode{
+		{ID: "a", Addr: "10.0.0.1:6379@16379", Flags: "myself,master"},
+		{ID: "b", Addr: "10.0.0.2:6379@16379", Flags: "master"},
+		{ID: "c", Addr: "10.0.0.3:6379@16379", Flags: "master,fail"},
+		{ID: "d", Addr: ":0@0", Flags: "master,noaddr"},
+		{ID: "e", Addr: "10.0.0.5:6379@16379", Flags: "master,fail?"},
+	}
+	tasks := []MigrationTask{
+		{ID: "t5", Operation: "import", Source: "a", Dest: "b", State: "send-bulk-and-stream"},
+		{ID: "t1", Operation: "import", Source: "b", Dest: "a", State: "connecting"},
+		{ID: "t2", Operation: "import", Source: "c", Dest: "a", State: "connecting"},
+		{ID: "t3", Operation: "import", Source: "d", Dest: "a", State: "failed"},
+		{ID: "t4", Operation: "import", Source: "x", Dest: "a", State: "connecting"},
+		{ID: "t6", Operation: "import", Source: "a", Dest: "b", State: "completed"},
+		{ID: "t7", Operation: "import", Source: "e", Dest: "a", State: "connecting"},
+	}
+	running := inProgress(tasks, view)
+	ids := make([]string, 0, len(running))
+	for _, task := range running {
+		ids = append(ids, task.ID)
+	}
+	// t2 and t3 have an end that is failing or has no address, t4 an end that the node does not know: the orphan
+	// sweep cancels them. t6 is over. A node that is only suspected (fail?) is still alive.
+	if want := []string{"t1", "t5", "t7"}; !slices.Equal(ids, want) {
+		t.Fatalf("in progress = %v, want %v", ids, want)
+	}
+}
+
+func TestMigrationsInProgressErrorNamesTheTasks(t *testing.T) {
+	err := error(&MigrationsInProgressError{Tasks: []MigrationTask{{
+		ID: "4f33af803c03aef6", Operation: "import", Slots: "12288-13653",
+		Source: "3598b9aa9237de4e", Dest: "c7c45e7d583243de", State: "send-bulk-and-stream",
+	}}})
+	if !errors.Is(err, ErrMigrationsInProgress) {
+		t.Fatal("the error is not ErrMigrationsInProgress")
+	}
+	want := "a slot migration is in progress: import of slots 12288-13653 from 3598b9aa to c7c45e7d " +
+		"(task 4f33af80, send-bulk-and-stream)"
+	if err.Error() != want {
+		t.Fatalf("error = %q, want %q", err, want)
+	}
+}
