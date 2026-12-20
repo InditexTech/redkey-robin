@@ -1,0 +1,39 @@
+AGENTS.md
+  s_00d6d1a4b466b8::t_92b9290edf7f33 419-427
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_1dc003455a0ae3 71
+internal/reconciler/cluster_reconciler.go
+  s_00d6d1a4b466b8::t_90fd461cd49856 201,227-232,258-274,557-565
+internal/reconciler/config_changes.go
+  s_00d6d1a4b466b8::t_2a5c08055e2dfa 38,41-45,75-80,91,117-119,182,188-193,248-252,254-255,257-269
+internal/reconciler/config_changes_test.go
+  s_00d6d1a4b466b8::t_ef167ba30e6e7d 12,384-386,397-462
+internal/reconciler/in_place_changes_test.go
+  s_00d6d1a4b466b8::t_ebaf628b1be6aa 1-277
+internal/reconciler/scale_reconciler.go
+  s_00d6d1a4b466b8::t_3529cb12578320 1083-1088
+internal/reconciler/standalone_reconciler.go
+  s_00d6d1a4b466b8::t_10ea5600c22904 41-46,74,110-118
+internal/reconciler/status_transitions.go
+  s_00d6d1a4b466b8::t_3b36129a778f91 15-16
+internal/reconciler/status_transitions_test.go
+  s_00d6d1a4b466b8::t_764e5e5829cd85 170-191
+test/integration/config_changes_test.go
+  s_00d6d1a4b466b8::t_93177c8c4c9a13 13-15,17-18,184-209,221-266
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "6b1e8d000fad4f2b9533fda9d555a86eeddb5d96",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
