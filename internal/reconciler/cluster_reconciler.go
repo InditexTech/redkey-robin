@@ -126,7 +126,7 @@ func (cr *ClusterReconciler) ReconcileCluster(ctx context.Context, targetConfig 
 		return cr.handleScalingUp(ctx, targetConfig, previousConfig)
 	case redisv1.ClusterStatusScalingDown:
 		// Scaling down: drain and remove the highest-ordinal nodes, then shrink the StatefulSet.
-		return cr.handleScalingDown(ctx, targetConfig)
+		return cr.handleScalingDown(ctx, targetConfig, previousConfig)
 	case redisv1.ClusterStatusScalingToZero:
 		// Scaling to zero: delete all cluster objects.
 		return cr.handleScalingToZero(ctx, targetConfig)
@@ -536,23 +536,17 @@ func (cr *ClusterReconciler) handleReady(ctx context.Context, config *redisv1.Re
 		if previousConfig != nil {
 			report := DetectChanges(previousConfig.Spec, config.Spec)
 			// Only consider non-topology changes (topology is already applied at this point).
-			if report.HasKubernetesChanges || report.HasRedisConfigChanges {
-				newStatus := DetermineStatusTransition(ChangeReport{
-					HasKubernetesChanges:  report.HasKubernetesChanges,
-					HasRedisConfigChanges: report.HasRedisConfigChanges,
-				})
-				if newStatus != "" {
-					cr.logger.Info("Post-scaling: remaining non-topology changes detected, transitioning",
-						"config", config.Name,
-						"newStatus", newStatus,
-						"hasKubernetesChanges", report.HasKubernetesChanges,
-						"hasRedisConfigChanges", report.HasRedisConfigChanges,
-					)
-					if err := cr.updateClusterStatus(ctx, config, newStatus); err != nil {
-						return reconcileAfterInterval, err
-					}
-					return reconcileImmediately, nil
+			if newStatus := remainingOperationStatus(report); newStatus != "" {
+				cr.logger.Info("Post-scaling: remaining non-topology changes detected, transitioning",
+					"config", config.Name,
+					"newStatus", newStatus,
+					"hasKubernetesChanges", report.HasKubernetesChanges,
+					"hasRedisConfigChanges", report.HasRedisConfigChanges,
+				)
+				if err := cr.updateClusterStatus(ctx, config, newStatus); err != nil {
+					return reconcileAfterInterval, err
 				}
+				return reconcileImmediately, nil
 			}
 			// The Service and PDB changes that remain because applying them failed when the configuration started
 			// are applied in place; an upgrade, if there is one, has applied them, and a scale applies them when it
