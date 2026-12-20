@@ -1,0 +1,37 @@
+internal/upgrade/model.go
+  s_00d6d1a4b466b8::t_c331c6cc1bd251 127-129
+AGENTS.md
+  s_00d6d1a4b466b8::t_79cec1b3f50600 281-282
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_aa482c287e9365 22
+internal/reconciler/scale_reconciler.go
+  s_00d6d1a4b466b8::t_8d27aefe24a1d2 653-655,669-674,766
+internal/redis/replica_link_test.go
+  s_00d6d1a4b466b8::t_f49a96df4b08a7 70-88
+internal/redis/self_state.go
+  s_00d6d1a4b466b8::t_7bbfe2576b5428 33-37,80-84,89,99-108
+internal/upgrade/engine.go
+  s_00d6d1a4b466b8::t_667534585ef9c6 261,357-359,417-419,431-433
+internal/upgrade/planner.go
+  s_00d6d1a4b466b8::t_221b7d64ffc52c 294,317,585-589,598-599,601-602,618-621
+internal/upgrade/planner_test.go
+  s_00d6d1a4b466b8::t_97087c1dc2d905 32-38,62-63,68,71,124,137-138,154,163-191,234,237,245-246,273-275,278,287-288,296-300,304-309,342-344,598-645
+test/integration/upgrade_engine_test.go
+  s_00d6d1a4b466b8::t_e72a3b286f03ad 92-93,99,188-198,628-658
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "af824d3d1323385d1e0245085e86ed2d46437852",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
