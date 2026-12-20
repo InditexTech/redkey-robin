@@ -167,3 +167,25 @@ func TestDetermineStatusTransition_AllChanges(t *testing.T) {
 		t.Errorf("expected ScalingDown, got %q", result)
 	}
 }
+
+// redkey-robin#81: the Service override and the PDB are applied in place, without a transition of the status.
+func TestDetermineStatusTransition_InPlaceChanges(t *testing.T) {
+	for name, tc := range map[string]struct {
+		report ChangeReport
+		want   string
+	}{
+		"only in place":          {ChangeReport{HasInPlaceChanges: true}, ""},
+		"in place with Robin":    {ChangeReport{HasInPlaceChanges: true, HasRobinChanges: true}, ""},
+		"in place with auth":     {ChangeReport{HasInPlaceChanges: true, HasAuthChanges: true}, ""},
+		"in place with a purge":  {ChangeReport{HasInPlaceChanges: true, HasPurgeKeysOnRebalanceChange: true}, ""},
+		"in place with an image": {ChangeReport{HasInPlaceChanges: true, HasKubernetesChanges: true}, redisv1.ClusterStatusUpgrading},
+		"in place with Redis config": {ChangeReport{HasInPlaceChanges: true, HasRedisConfigChanges: true},
+			redisv1.ClusterStatusUpgrading},
+		"in place with a scale up": {ChangeReport{HasInPlaceChanges: true, HasTopologyChanges: true,
+			TopologyScaleDirection: ScaleUp}, redisv1.ClusterStatusScalingUp},
+	} {
+		if got := DetermineStatusTransition(tc.report); got != tc.want {
+			t.Errorf("%s: got %q, want %q", name, got, tc.want)
+		}
+	}
+}
