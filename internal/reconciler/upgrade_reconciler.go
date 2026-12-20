@@ -723,7 +723,7 @@ func (cr *ClusterReconciler) initNodesWithCount(ctx context.Context, count int, 
 		}
 		node, err := cr.initNode(ctx, name, addr, password)
 		if err != nil {
-			cr.logger.Error("Failed to initialize node during upgrade", "node", name, "error", err)
+			logCycleError(ctx, cr.logger.With("node", name), "Failed to initialize node during upgrade", err)
 			closeNodes(nodes)
 			return nil, err
 		}

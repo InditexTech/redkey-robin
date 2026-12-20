@@ -24,6 +24,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 var testScheme = runtime.NewScheme()
@@ -950,6 +951,10 @@ func TestLogCycleErrorLogsAtTheLevelOfWhoHasToAct(t *testing.T) {
 		{"a failure that the next cycle retries", fmt.Errorf("health: %w", retried(rebalance)), "level=WARN"},
 		{"a pod that is not there yet", fmt.Errorf("initializing nodes for scale up: %w",
 			podNotServingError{name: "redis-cluster-1"}), "level=INFO"},
+		{"a pod that will not answer again (redkey-robin#188)", fmt.Errorf("initializing nodes for scale up: %w",
+			fmt.Errorf("node redis-cluster-3: gave up connecting to 10.244.0.85:6379 after 2 of 10 attempts: %w (last attempt: %w)",
+				podWillNotAnswerError{reason: "the Redis container of pod redis-cluster-3 was restarted in place"},
+				errors.New("connection refused"))), "level=WARN"},
 		{"Robin is stopping", fmt.Errorf("checking the cluster: %w", context.Canceled), "level=INFO"},
 		{"a rebalance that waits for a slot migration (redkey-robin#175)", retried(fmt.Errorf("rebalance waits: %w",
 			&redis.MigrationsInProgressError{})), "level=INFO"},
@@ -970,5 +975,30 @@ func TestLogCycleErrorLogsAtTheLevelOfWhoHasToAct(t *testing.T) {
 	}
 	if got := (podNotServingError{name: "redis-cluster-1"}).Error(); got != "pod redis-cluster-1 not found or has no IP" {
 		t.Errorf("the message of a pod that is not serving changed: %q", got)
+	}
+}
+
+// redkey-robin#188: when Robin stops, the call that is in flight fails with a cancelled context, which is not an
+// ERROR: the chaos suite fails a spec that finds one in the logs of Robin.
+func TestReconcileDoesNotLogAnErrorWhenRobinIsStopping(t *testing.T) {
+	fakeClient := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(testRedkey()).
+		WithInterceptorFuncs(interceptor.Funcs{List: func(_ context.Context, _ client.WithWatch, _ client.ObjectList,
+			_ ...client.ListOption) error {
+			return fmt.Errorf("Get %q: %w", "https://10.96.0.1:443/apis/redkey.inditex.dev/v1beta1/redkeyconfigs",
+				context.Canceled)
+		}}).Build()
+	r := NewReconciler(fakeClient, "test-cluster", "default",
+		config.NewRuntimeConfigWithReconcilerIntervals(5*time.Second, 2*time.Second, 10*time.Second))
+	var out bytes.Buffer
+	r.logger = slog.New(slog.NewTextHandler(&out, nil))
+
+	if _, onError := r.reconcile(context.Background()); !onError {
+		t.Fatal("a cycle that could not list the configurations must count as an error")
+	}
+	if strings.Contains(out.String(), "level=ERROR") {
+		t.Errorf("logged an ERROR for a cancelled context: %s", out.String())
+	}
+	if !strings.Contains(out.String(), "listing the RedkeyConfigs") || !strings.Contains(out.String(), "level=INFO") {
+		t.Errorf("the cancelled listing is not logged as an INFO that says what failed: %s", out.String())
 	}
 }

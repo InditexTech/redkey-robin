@@ -6,6 +6,8 @@ package reconciler
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -120,6 +122,11 @@ func TestInitNode_StopsAtOnceWhenThePodWillNotAnswer(t *testing.T) {
 
 			if err == nil || !strings.Contains(err.Error(), "gave up connecting to "+deadAddr+" after 1 of 10 attempts") {
 				t.Errorf("error %v, want it to give up after the first attempt", err)
+			}
+			// It is a failure that the next cycle retries, so it is logged as a WARN (redkey-robin#188).
+			var willNotAnswer podWillNotAnswerError
+			if !errors.As(err, &willNotAnswer) || cycleErrorLevel(err) != slog.LevelWarn {
+				t.Errorf("error %v is not a podWillNotAnswerError logged as a WARN", err)
 			}
 			if elapsed := time.Since(start); elapsed > 5*time.Second {
 				t.Errorf("took %v, want no wait for the 10 s backoff", elapsed)

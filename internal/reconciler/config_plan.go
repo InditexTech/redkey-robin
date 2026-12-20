@@ -6,6 +6,7 @@ package reconciler
 
 import (
 	"context"
+	"fmt"
 	"sort"
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
@@ -25,8 +26,8 @@ func (r *Reconciler) selectConfig(ctx context.Context) (previousConfig *redisv1.
 	// Get the list of configs for this cluster, sorted by sequence ascending.
 	configs, err := r.listConfigs(ctx, true)
 	if err != nil {
-		r.logger.Error("Failed to list RedkeyConfigs", "error", err)
-		return nil, nil, false, err
+		// The caller logs the error of the cycle at the level that fits it (a stopping Robin is not an ERROR).
+		return nil, nil, false, fmt.Errorf("listing the RedkeyConfigs: %w", err)
 	}
 
 	if len(configs) == 0 {

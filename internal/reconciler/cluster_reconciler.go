@@ -6,7 +6,6 @@ package reconciler
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -567,7 +566,7 @@ func (cr *ClusterReconciler) initNodes(ctx context.Context, config *redisv1.Redk
 		}
 		node, err := cr.initNode(ctx, name, addr, password)
 		if err != nil {
-			cr.logger.Error("Failed to initialize node", "node", name, "addr", addr, "error", err)
+			logCycleError(ctx, cr.logger.With("node", name, "addr", addr), "Failed to initialize node", err)
 			closeNodes(nodes)
 			return nil, err
 		}
@@ -596,7 +595,7 @@ func (cr *ClusterReconciler) initNode(ctx context.Context, name, addr, password 
 		if reason == "" {
 			return nil
 		}
-		return errors.New(reason)
+		return podWillNotAnswerError{reason: reason}
 	}
 
 	node := redis.NewNode(name, addr, password)
