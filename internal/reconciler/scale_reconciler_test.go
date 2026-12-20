@@ -5,11 +5,15 @@
 package reconciler
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/alicebob/miniredis/v2/server"
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 	"github.com/inditextech/redkey-robin/internal/config"
 	"github.com/inditextech/redkey-robin/internal/kubernetes"
@@ -343,3 +347,73 @@ func TestHasReplicaNodes(t *testing.T) {
 // This behavior is tested via hasReplicaNodes (unit) and the integration test
 // "does not use fast scaling when transitioning from replicas>0 to replicas=0".
 // A full handler-level unit test is not feasible without mocking Redis connections.
+
+// fakeForgetNode is a node whose Redis answers CLUSTER FORGET with forgetReply (an error, or OK when empty) and
+// SHUTDOWN with OK.
+func fakeForgetNode(t *testing.T, name, id, forgetReply string) *redis.Node {
+	t.Helper()
+	srv, err := server.NewServer("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+	if err := srv.Register("CLUSTER", func(c *server.Peer, _ string, args []string) {
+		if len(args) > 0 && strings.EqualFold(args[0], "FORGET") && forgetReply != "" {
+			c.WriteError(forgetReply)
+			return
+		}
+		c.WriteOK()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Register("SHUTDOWN", func(c *server.Peer, _ string, _ []string) { c.WriteOK() }); err != nil {
+		t.Fatal(err)
+	}
+	n := redis.NewNode(name, srv.Addr().String(), "")
+	n.ID = id
+	t.Cleanup(func() { _ = n.Close() })
+	return n
+}
+
+// redkey-robin#198: the replica of a node that a scale-down removes refuses to forget it, since it is its master, and
+// setReplicas re-points it to a kept primary right after. That is not a failure to log as a warning, as the refusal of
+// any other kind is.
+func TestRemoveNodes_DoesNotWarnWhenAReplicaOfTheNodeRefusesToForgetIt(t *testing.T) {
+	cases := []struct {
+		name, reply string
+		wantWarn    bool
+	}{
+		{"a replica of the node", "ERR Can't forget my master!", false},
+		{"a node that already forgot it", "ERR Unknown node 4f3c", false},
+		{"any other error", "ERR some other failure", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			cr := NewClusterReconciler(fake.NewClientBuilder().WithScheme(clusterTestScheme).Build(),
+				"test-cluster", "default", config.NewRuntimeConfig())
+			cr.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			cr.runtimeConfig.SetFromRobinConfig(&redisv1.RobinConfig{
+				Cluster: &redisv1.RobinConfigCluster{ClusterMeetWaitSeconds: intPtr(0)},
+			})
+
+			keep := []*redis.Node{
+				fakeForgetNode(t, "c-0", "id-0", ""),
+				fakeForgetNode(t, "c-3", "id-3", tc.reply),
+			}
+			removed := fakeForgetNode(t, "c-7", "id-7", "")
+			removed.Flags = "master"
+
+			if err := cr.removeNodes(context.Background(), keep, []*redis.Node{removed}); err != nil {
+				t.Fatal(err)
+			}
+
+			if warned := strings.Contains(logs.String(), "Failed to forget node"); warned != tc.wantWarn {
+				t.Errorf("warned = %v, want %v:\n%s", warned, tc.wantWarn, logs.String())
+			}
+			if !strings.Contains(logs.String(), "Removed node from cluster") {
+				t.Errorf("the node was not removed:\n%s", logs.String())
+			}
+		})
+	}
+}

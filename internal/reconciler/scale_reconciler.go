@@ -1570,8 +1570,11 @@ func (cr *ClusterReconciler) removeNodes(ctx context.Context, keep, remove []*re
 			if k.ID == n.ID {
 				continue
 			}
-			if err := k.Client().ClusterForget(ctx, n.ID); err != nil && !redis.IsUnknownNode(err) {
-				// A node that already forgot it is not a failure; log the others and continue.
+			// A node that already forgot it is not a failure, and nor is a replica of the node, which refuses to forget
+			// its primary: setReplicas re-points it to a kept primary right after the removal, and the health check
+			// does the same with any that is left. Log the others and continue.
+			err := k.Client().ClusterForget(ctx, n.ID)
+			if err != nil && !redis.IsUnknownNode(err) && !redis.IsForgetMyMaster(err) {
 				cr.logger.Warn("Failed to forget node, continuing", "from", k.Name, "node", n.Name, "error", err)
 			}
 		}
