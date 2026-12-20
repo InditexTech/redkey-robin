@@ -1135,7 +1135,7 @@ func (cr *ClusterReconciler) initAllNodes(ctx context.Context, password string) 
 	for _, name := range names {
 		node, err := cr.initNode(ctx, name, podAddrs[name], password)
 		if err != nil {
-			cr.logger.Error("Failed to initialize node", "node", name, "error", err)
+			logCycleError(ctx, cr.logger.With("node", name), "Failed to initialize node", err)
 			closeNodes(nodes)
 			return nil, err
 		}

@@ -29,6 +29,14 @@ func (e podNotServingError) Error() string {
 	return fmt.Sprintf("pod %s not found or has no IP", e.name)
 }
 
+// podWillNotAnswerError is the error of a cycle that needs the Redis node of a pod that will not answer again at the
+// address Robin has: the pod is gone, is being deleted or has another IP, or its Redis container was restarted in
+// place and the restart guard keeps Redis stopped until Robin recreates the pod (redkey-robin#138). The next cycle
+// recreates the pod or sees its replacement, so it is a failure that is retried, not one that needs a person.
+type podWillNotAnswerError struct{ reason string }
+
+func (e podWillNotAnswerError) Error() string { return e.reason }
+
 // retriedError marks an error as a failure that the next cycle retries by design.
 type retriedError struct{ err error }
 
@@ -46,13 +54,15 @@ func retried(err error) error {
 // cycleErrorLevel is the level of an error that ends a reconcile cycle or a step of it.
 func cycleErrorLevel(err error) slog.Level {
 	var notServing podNotServingError
+	var willNotAnswer podWillNotAnswerError
 	var again retriedError
 	switch {
 	case errors.Is(err, context.Canceled), errors.As(err, &notServing), errors.Is(err, redis.ErrMigrationsInProgress):
 		// Robin is stopping, waits for a pod, or waits for a slot migration in progress (redkey-robin#175).
 		return slog.LevelInfo
-	case apierrors.IsConflict(err), errors.As(err, &again):
-		// Another writer updated the object meanwhile (redkey-robin#168), or the next cycle retries it.
+	case apierrors.IsConflict(err), errors.As(err, &willNotAnswer), errors.As(err, &again):
+		// Another writer updated the object meanwhile (redkey-robin#168), a node that cannot answer is about to be
+		// replaced (redkey-robin#188), or the next cycle retries it.
 		return slog.LevelWarn
 	}
 	return slog.LevelError

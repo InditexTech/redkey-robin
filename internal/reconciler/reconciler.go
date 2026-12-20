@@ -156,7 +156,7 @@ func (r *Reconciler) reconcile(ctx context.Context) (schedule reconcileSchedule,
 	r.cycleWait = waitReason{}
 	owner, err := r.clusterReconciler.getOwner(ctx)
 	if err != nil {
-		r.logger.Error("Failed to read owner Redkey", "error", err)
+		logCycleError(ctx, r.logger, "Failed to read owner Redkey", err)
 		return reconcileAfterInterval, true
 	}
 	if !owner.DeletionTimestamp.IsZero() {
@@ -173,7 +173,7 @@ func (r *Reconciler) reconcile(ctx context.Context) (schedule reconcileSchedule,
 		return reconcileAfterInterval, false
 	}
 	if err := kubernetes.ReconcilePVCRetention(ctx, r.client, owner, targetConfig.Spec.DeletePVC); err != nil {
-		r.logger.Error("Failed to reconcile PVC retention", "error", err)
+		logCycleError(ctx, r.logger, "Failed to reconcile PVC retention", err)
 		return reconcileAfterInterval, true
 	}
 
