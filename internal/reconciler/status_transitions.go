@@ -18,8 +18,9 @@ import redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 //   - Topology scale-up → ScalingUp
 //   - Topology scale-down → ScalingDown
 //   - Kubernetes/Redis config changes only (no topology) → Upgrading
-//   - Topology + other changes → scaling status takes priority (ScalingUp/ScalingDown)
-//     After scaling completes, remaining changes are detected in the next reconciliation pass.
+//   - Topology + other changes → scaling status takes priority (ScalingUp/ScalingDown).
+//     When the scaling completes, finishScaling goes on with the rest (remainingOperationStatus) instead of
+//     marking the configuration as Applied (redkey-robin#194).
 func DetermineStatusTransition(report ChangeReport) string {
 	// No changes or only Robin changes: no status transition.
 	if !report.HasAnyChange() || report.OnlyRobinChanges() {
@@ -49,4 +50,14 @@ func DetermineStatusTransition(report ChangeReport) string {
 	}
 
 	return ""
+}
+
+// remainingOperationStatus returns the status of the operation that the changes in report still need once the
+// topology is applied: the changes of the pod template and of the Redis configuration go through an upgrade, and
+// "" means that nothing is left (the Service and PDB changes, and the auth and Robin ones, do not need an operation).
+func remainingOperationStatus(report ChangeReport) string {
+	return DetermineStatusTransition(ChangeReport{
+		HasKubernetesChanges:  report.HasKubernetesChanges,
+		HasRedisConfigChanges: report.HasRedisConfigChanges,
+	})
 }

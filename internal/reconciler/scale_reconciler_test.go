@@ -172,7 +172,7 @@ func TestHandleScalingDown_DoesNotShrinkWithoutTheKeptNodes(t *testing.T) {
 
 	cr := NewClusterReconciler(fakeClient, "test-cluster", "default", config.NewRuntimeConfig())
 
-	schedule, err := cr.handleScalingDown(context.Background(), cfg)
+	schedule, err := cr.handleScalingDown(context.Background(), cfg, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

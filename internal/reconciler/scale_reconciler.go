@@ -169,7 +169,7 @@ func (cr *ClusterReconciler) handleScalingUp(
 		return reconcileAfterWaitInterval, nil
 	}
 
-	return cr.finishScaling(ctx, config, nodes, "scale up")
+	return cr.finishScaling(ctx, config, previous, nodes, "scale up")
 }
 
 // growStatefulSetForScaleUp scales the StatefulSet to the target size and waits for every
@@ -700,7 +700,9 @@ func (cr *ClusterReconciler) failOverToSurvivors(ctx context.Context, replicas [
 // shrink (promoting a surviving replica when needed), drains the dropped shards, removes the pods
 // the shrink deletes, and finally shrinks the StatefulSet.
 // See docs/operator-guide/scaling.md (Scale Down flow) for the detailed protocol.
-func (cr *ClusterReconciler) handleScalingDown(ctx context.Context, config *redisv1.RedkeyConfig) (reconcileSchedule, error) {
+func (cr *ClusterReconciler) handleScalingDown(
+	ctx context.Context, config, previous *redisv1.RedkeyConfig,
+) (reconcileSchedule, error) {
 	targetTotal := totalNodes(config)
 	targetPrimaries := int(config.Spec.Primaries)
 	cr.logger.Info("Starting scale-down reconciliation", "targetTotal", targetTotal, "targetPrimaries", targetPrimaries)
@@ -749,7 +751,7 @@ func (cr *ClusterReconciler) handleScalingDown(ctx context.Context, config *redi
 	}
 
 	if len(nodes) <= targetTotal {
-		return cr.completeShrunkScaleDown(ctx, config, nodes, targetTotal)
+		return cr.completeShrunkScaleDown(ctx, config, previous, nodes, targetTotal)
 	}
 
 	plan := planScaleDown(nodes, targetPrimaries, int(config.Spec.ReplicasPerPrimary), targetTotal, cr.ordinalOf)
@@ -858,7 +860,7 @@ func (cr *ClusterReconciler) handleScalingDown(ctx context.Context, config *redi
 		return reconcileAfterWaitInterval, nil
 	}
 
-	return cr.finishScaling(ctx, config, keep, "scale down")
+	return cr.finishScaling(ctx, config, previous, keep, "scale down")
 }
 
 // completeShrunkScaleDown handles a scale-down in which no pod that the shrink removes answered: either they are gone
@@ -871,7 +873,7 @@ func (cr *ClusterReconciler) handleScalingDown(ctx context.Context, config *redi
 // owns slots, the cluster would stay down for them (redkey-robin#144). Waiting lets the pod come back, and the next
 // cycle drains it.
 func (cr *ClusterReconciler) completeShrunkScaleDown(
-	ctx context.Context, config *redisv1.RedkeyConfig, nodes []*redis.Node, targetTotal int,
+	ctx context.Context, config, previous *redisv1.RedkeyConfig, nodes []*redis.Node, targetTotal int,
 ) (reconcileSchedule, error) {
 	cr.updateSubstatus(ctx, config, redisv1.SubstatusVerifying)
 	kept, ok := keptNodesAfterScaleDown(nodes, targetTotal, cr.ordinalOf)
@@ -892,7 +894,7 @@ func (cr *ClusterReconciler) completeShrunkScaleDown(
 		cr.waitFor(ctx, slog.LevelInfo, "Cluster not yet healthy after scale down, will retry")
 		return reconcileAfterWaitInterval, nil
 	}
-	return cr.finishScaling(ctx, config, kept, "scale down")
+	return cr.finishScaling(ctx, config, previous, kept, "scale down")
 }
 
 // keptNodesAfterScaleDown returns the nodes that a scale-down keeps, those on the ordinals below targetTotal, and false
@@ -1054,14 +1056,22 @@ func (cr *ClusterReconciler) handleFastScaling(ctx context.Context, config *redi
 		return reconcileAfterWaitInterval, nil
 	}
 
-	return cr.finishScaling(ctx, config, nodes, "fast scaling")
+	// Fast scaling builds the StatefulSet and the rest of the objects from this configuration, so nothing is left
+	// of the changes that came with the scale.
+	return cr.finishScaling(ctx, config, nil, nodes, "fast scaling")
 }
 
 // --- Scaling helpers ---
 
 // finishScaling transitions the cluster to Ready, marks the config as applied, and
-// records the final node topology in the status.
-func (cr *ClusterReconciler) finishScaling(ctx context.Context, config *redisv1.RedkeyConfig, nodes []*redis.Node, op string) (reconcileSchedule, error) {
+// records the final node topology in the status. previous is the configuration that the cluster was running before
+// this one: when the changes between them need another operation besides the scale (the image, the resources, the
+// labels or the Redis configuration, which the scale leaves alone), the cluster goes on to it with the configuration
+// still in progress, instead of being marked Applied with those changes lost (redkey-robin#194). It is nil when
+// nothing is left to compare.
+func (cr *ClusterReconciler) finishScaling(
+	ctx context.Context, config, previous *redisv1.RedkeyConfig, nodes []*redis.Node, op string,
+) (reconcileSchedule, error) {
 	// Before declaring the operation complete, ensure the cluster actually matches the
 	// desired primary/replica distribution. A pod recreated during scaling can rejoin with
 	// the wrong role (e.g. a replica comes back as an empty primary), leaving the wrong
@@ -1087,6 +1097,20 @@ func (cr *ClusterReconciler) finishScaling(ctx context.Context, config *redisv1.
 	}
 
 	config.Status.Substatus.Status = ""
+	if previous != nil {
+		if next := remainingOperationStatus(DetectChanges(previous.Spec, config.Spec)); next != "" {
+			cr.logger.Info("Scaling complete, the other changes of the configuration need an operation",
+				"operation", op, "newStatus", next)
+			if err := cr.updateNodeStatus(ctx, config, nodes); err != nil {
+				cr.logger.Warn("Failed to update node status after scaling", "error", err)
+			}
+			if err := cr.updateClusterStatus(ctx, config, next); err != nil {
+				return reconcileAfterInterval, err
+			}
+			return reconcileImmediately, nil
+		}
+	}
+
 	if err := cr.updateClusterStatus(ctx, config, redisv1.ClusterStatusReady); err != nil {
 		return reconcileAfterInterval, err
 	}
