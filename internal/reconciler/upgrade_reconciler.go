@@ -746,9 +746,11 @@ func (cr *ClusterReconciler) getPodAddr(ctx context.Context, ordinal int32) (str
 	return addr, nil
 }
 
-// forgetNodeFromAll makes every cluster member (up to nodeCount) forget the specified node.
+// forgetNodeFromAll makes every cluster member (up to nodeCount) forget the specified node. A pod that is being deleted
+// is left out, and each call is bounded: the address of a terminating pod stops answering, and a call to it waited for
+// the dial timeouts of the client, 15 s or more (redkey-robin#150).
 func (cr *ClusterReconciler) forgetNodeFromAll(ctx context.Context, nodeID, password string, nodeCount int) error {
-	podAddrs, err := kubernetes.GetPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
+	podAddrs, err := kubernetes.GetServingPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
 	if err != nil {
 		return fmt.Errorf("getting pod addresses for forget: %w", err)
 	}
@@ -760,18 +762,20 @@ func (cr *ClusterReconciler) forgetNodeFromAll(ctx context.Context, nodeID, pass
 			continue
 		}
 		c := redis.NewClient(addr, password)
-		myID, _ := c.ClusterMyID(ctx)
+		opCtx, cancel := context.WithTimeout(ctx, membershipPeerOpTimeout)
+		myID, _ := c.ClusterMyID(opCtx)
 		if myID == nodeID {
+			cancel()
 			_ = c.Close()
 			continue
 		}
-		if err := c.ClusterForget(ctx, nodeID); err != nil {
-			// Ignore "Unknown node" errors — node may already be forgotten by this member.
-			if !strings.Contains(err.Error(), "Unknown node") {
-				_ = c.Close()
-				return fmt.Errorf("node %s forgetting %s: %w", name, nodeID, err)
-			}
+		// A member that already forgot the node is not a failure.
+		if err := c.ClusterForget(opCtx, nodeID); err != nil && !redis.IsUnknownNode(err) {
+			cancel()
+			_ = c.Close()
+			return fmt.Errorf("node %s forgetting %s: %w", name, nodeID, err)
 		}
+		cancel()
 		_ = c.Close()
 	}
 	return nil

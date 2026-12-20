@@ -426,6 +426,18 @@ func (c *Client) ClusterFailoverTakeover(ctx context.Context) error {
 	return nil
 }
 
+// IsUnknownNode reports whether err is the reply of CLUSTER FORGET to a node ID that the peer does not know: it has
+// already forgotten it, which is what was asked for.
+func IsUnknownNode(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "Unknown node")
+}
+
+// IsForgetMyMaster reports whether err is the refusal of CLUSTER FORGET by a replica of the node to forget: a node
+// cannot forget its own master.
+func IsForgetMyMaster(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "forget my master")
+}
+
 // ClusterForget removes a node from the cluster's node table.
 func (c *Client) ClusterForget(ctx context.Context, nodeID string) error {
 	err := c.client.ClusterForget(ctx, nodeID).Err()
@@ -455,9 +467,15 @@ func (c *Client) ClusterSetSlotNode(ctx context.Context, slot int, nodeID string
 
 // ShutdownSave instructs the node to persist its dataset and shut down cleanly.
 // Redis closes the connection as part of SHUTDOWN, so the "connection closed" /
-// EOF responses returned by go-redis are treated as success.
+// EOF responses returned by go-redis are treated as success. The command is sent once: go-redis retries a command whose
+// connection ended in EOF, and the retry finds the port of the node that did shut down closed and fails with
+// "connection refused" (redkey-robin#150).
 func (c *Client) ShutdownSave(ctx context.Context) error {
-	err := c.client.Do(ctx, "SHUTDOWN", "SAVE").Err()
+	opts := *c.client.Options()
+	opts.MaxRetries = -1
+	once := goredis.NewClient(&opts)
+	defer func() { _ = once.Close() }()
+	err := once.Do(ctx, "SHUTDOWN", "SAVE").Err()
 	if err == nil || isShutdownConnError(err) {
 		return nil
 	}

@@ -327,7 +327,7 @@ func (cr *ClusterReconciler) sanitizeScaleUpNodes(ctx context.Context, nodes []*
 
 	for _, id := range staleIDs {
 		for _, k := range nodes {
-			if err := k.Client().ClusterForget(ctx, id); err != nil && !strings.Contains(err.Error(), "Unknown node") {
+			if err := k.Client().ClusterForget(ctx, id); err != nil && !redis.IsUnknownNode(err) {
 				cr.logger.Warn("Failed to forget stale node ID, continuing", "from", k.Name, "nodeID", id, "error", err)
 			}
 		}

@@ -74,6 +74,9 @@ type Config struct {
 type Engine struct {
 	cfg Config
 	env Env
+	// deleted are the pods that this step has already deleted: the snapshot that its actions run on still shows them
+	// as reachable, and a call to one waits for the dial timeouts of the client (redkey-robin#150).
+	deleted map[int]bool
 }
 
 // NewEngine creates an engine.
@@ -101,6 +104,7 @@ type Result struct {
 
 // Step inspects the cluster, decides the next step and runs it.
 func (e *Engine) Step(ctx context.Context) (Result, error) {
+	e.deleted = nil
 	inputs, err := e.env.Pods(ctx)
 	if err != nil {
 		return Result{}, fmt.Errorf("listing pods: %w", err)
@@ -459,10 +463,22 @@ func (e *Engine) recycle(ctx context.Context, snap Snapshot, a Action) error {
 				"reset if it comes back with state", "pod", a.Pod, "error", incomplete)
 		}
 	}
-	if err := e.env.DeletePod(ctx, a.Pod); err != nil {
+	if err := e.deletePod(ctx, a.Pod); err != nil {
 		return err
 	}
 	e.forgetEverywhere(ctx, snap, a.Pod, ps.ID)
+	return nil
+}
+
+// deletePod deletes the pod and remembers that this step did.
+func (e *Engine) deletePod(ctx context.Context, ordinal int) error {
+	if err := e.env.DeletePod(ctx, ordinal); err != nil {
+		return err
+	}
+	if e.deleted == nil {
+		e.deleted = map[int]bool{}
+	}
+	e.deleted[ordinal] = true
 	return nil
 }
 
@@ -500,7 +516,7 @@ func (e *Engine) recycleWithoutAnswer(ctx context.Context, snap Snapshot, a Acti
 	}
 	e.cfg.Logger.Info("Rolling upgrade: recycling a pod that does not answer; the shard is served without it",
 		"pod", a.Pod, "nodeID", id, "owner", a.Owner, "protectors", a.Protectors)
-	if err := e.env.DeletePod(ctx, a.Pod); err != nil {
+	if err := e.deletePod(ctx, a.Pod); err != nil {
 		return err
 	}
 	e.forgetEverywhere(ctx, snap, a.Pod, id)
@@ -525,19 +541,38 @@ func (e *Engine) reset(ctx context.Context, snap Snapshot, a Action) error {
 	return nil
 }
 
+// forgetTimeout bounds each CLUSTER FORGET of forgetEverywhere: a pod that is gone does not refuse the connection, it
+// drops it, and the client would wait for its dial timeouts, 15 s or more, for each one.
+const forgetTimeout = 3 * time.Second
+
+// forgetTargets are the pods that forgetEverywhere sends CLUSTER FORGET to: the reachable ones, but the pod that the
+// node belonged to and the pods that the step has already deleted (the snapshot still shows them as reachable).
+func forgetTargets(snap Snapshot, except int, deleted map[int]bool) []Pod {
+	var out []Pod
+	for _, p := range snap.Pods {
+		if p.Ordinal != except && p.Reachable && !deleted[p.Ordinal] {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // forgetEverywhere makes every other reachable pod forget id (best effort).
 func (e *Engine) forgetEverywhere(ctx context.Context, snap Snapshot, except int, id string) {
 	if id == "" {
 		return
 	}
-	for _, p := range snap.Pods {
-		if p.Ordinal == except || !p.Reachable {
-			continue
+	for _, p := range forgetTargets(snap, except, e.deleted) {
+		if ctx.Err() != nil {
+			return
 		}
 		c := redis.NewClient(p.Addr, e.cfg.Password)
-		err := c.ClusterForget(ctx, id)
+		opCtx, cancel := context.WithTimeout(ctx, forgetTimeout)
+		err := c.ClusterForget(opCtx, id)
+		cancel()
 		_ = c.Close()
-		if err != nil && !strings.Contains(err.Error(), "Unknown node") && !strings.Contains(err.Error(), "forget my master") {
+		// A pod that already forgot the node, or that replicates it, is not a failure, and neither is Robin stopping.
+		if err != nil && !redis.IsUnknownNode(err) && !redis.IsForgetMyMaster(err) && ctx.Err() == nil {
 			e.cfg.Logger.Warn("Rolling upgrade: failed to forget node, continuing", "from", p.Ordinal, "nodeID", id, "error", err)
 		}
 	}

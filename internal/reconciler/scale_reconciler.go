@@ -1494,8 +1494,8 @@ func (cr *ClusterReconciler) removeNodes(ctx context.Context, keep, remove []*re
 			if k.ID == n.ID {
 				continue
 			}
-			if err := k.Client().ClusterForget(ctx, n.ID); err != nil {
-				// A node may already not know about the forgotten node; log and continue.
+			if err := k.Client().ClusterForget(ctx, n.ID); err != nil && !redis.IsUnknownNode(err) {
+				// A node that already forgot it is not a failure; log the others and continue.
 				cr.logger.Warn("Failed to forget node, continuing", "from", k.Name, "node", n.Name, "error", err)
 			}
 		}

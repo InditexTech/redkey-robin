@@ -1242,3 +1242,27 @@ func TestRecordRoundTrip(t *testing.T) {
 		t.Fatalf("round trip mismatch: %+v", got)
 	}
 }
+
+// redkey-robin#150: the actions of a step run on the snapshot that was taken before it, which still shows as reachable
+// a pod that an earlier action of the step deleted, and a CLUSTER FORGET to it waits for the dial timeouts.
+func TestForgetTargetsLeaveOutTheNodePodAndThePodsDeletedByTheStep(t *testing.T) {
+	snap := Snapshot{Pods: []Pod{
+		{Ordinal: 0, Reachable: true},
+		{Ordinal: 1, Reachable: true},
+		{Ordinal: 2, Reachable: false},
+		{Ordinal: 3, Reachable: true},
+		{Ordinal: 4, Reachable: true},
+	}}
+
+	var got []int
+	for _, p := range forgetTargets(snap, 1, map[int]bool{3: true}) {
+		got = append(got, p.Ordinal)
+	}
+	if want := []int{0, 4}; !reflect.DeepEqual(got, want) {
+		t.Errorf("forget targets = %v, want %v: not the pod of the node (1), a pod that does not answer (2) nor a pod "+
+			"that the step deleted (3)", got, want)
+	}
+	if got := forgetTargets(snap, 1, nil); len(got) != 3 {
+		t.Errorf("without deleted pods the targets are the 3 other reachable ones, got %d", len(got))
+	}
+}
