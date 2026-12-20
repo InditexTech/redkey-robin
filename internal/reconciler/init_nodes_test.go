@@ -53,3 +53,32 @@ func TestInitNodes_DoNotWaitForAPodThatIsBeingDeleted(t *testing.T) {
 		}
 	}
 }
+
+// redkey-robin#150: the nodes that forget a node are the ones that can be talked to, and each call is bounded. The
+// address of a pod that is being deleted stops answering, and a call to it waited for the dial timeouts of the client,
+// 15 s or more. It is an address that nothing answers; the context ends the test if the helper dials it.
+func TestForgetNodeFromAll_DoesNotWaitForAPodThatIsBeingDeleted(t *testing.T) {
+	now := metav1.Now()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "test-cluster-0", Namespace: "default",
+			Labels:            map[string]string{kubernetes.ClusterLabel: "test-cluster", kubernetes.ComponentLabel: kubernetes.ComponentRedis},
+			DeletionTimestamp: &now,
+			Finalizers:        []string{"test/keep"},
+		},
+		Status: corev1.PodStatus{PodIP: "192.0.2.1"},
+	}
+	cr := NewClusterReconciler(fake.NewClientBuilder().WithScheme(clusterTestScheme).WithObjects(pod).Build(),
+		"test-cluster", "default", config.NewRuntimeConfig())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+
+	if err := cr.forgetNodeFromAll(ctx, "4f3c", "", 1); err != nil {
+		t.Fatalf("a pod that is being deleted is not one of the members that forget the node: got %v", err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("took %v, want no call to the pod that is being deleted", took)
+	}
+}

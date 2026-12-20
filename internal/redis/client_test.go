@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"strings"
@@ -552,5 +553,63 @@ func TestCheckConnection_DoesNotCheckAfterASuccess(t *testing.T) {
 
 	if err != nil {
 		t.Fatalf("expected success, got %v", err)
+	}
+}
+
+// redkey-robin#150: Redis closes the connection as part of SHUTDOWN, and go-redis retries a command whose connection
+// ended in EOF. The retry finds the port of the node that did shut down closed, so a node that shut down fine was
+// reported as a failure ("connection refused"). The listener closes before the connection, so that the port is closed
+// when the client sees the EOF.
+func TestShutdownSaveDoesNotRetryAfterTheConnectionIsClosed(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = conn.Read(make([]byte, 512))
+		_ = ln.Close()
+		_ = conn.Close()
+	}()
+
+	c := NewClient(ln.Addr().String(), "")
+	defer func() { _ = c.Close() }()
+	if err := c.ShutdownSave(context.Background()); err != nil {
+		t.Fatalf("the node closed the connection, as it does when it shuts down: got %v", err)
+	}
+}
+
+func TestShutdownSaveReportsAFailure(t *testing.T) {
+	mr := miniredis.RunT(t)
+	addr := mr.Addr()
+	mr.Close()
+
+	c := NewClient(addr, "")
+	defer func() { _ = c.Close() }()
+	if err := c.ShutdownSave(context.Background()); err == nil {
+		t.Fatal("a node that cannot be reached did not shut down cleanly")
+	}
+}
+
+func TestForgetErrors(t *testing.T) {
+	unknown := errors.New("CLUSTER FORGET 4f3c on 10.0.0.1:6379: ERR Unknown node 4f3c")
+	master := errors.New("CLUSTER FORGET 4f3c on 10.0.0.1:6379: ERR Can't forget my master!")
+	for name, tc := range map[string]struct {
+		err             error
+		unknown, master bool
+	}{
+		"no error":            {nil, false, false},
+		"an unknown node":     {unknown, true, false},
+		"the master of it":    {master, false, true},
+		"another failure":     {errors.New("dial tcp 10.0.0.1:6379: i/o timeout"), false, false},
+		"wrapped unknown one": {fmt.Errorf("forgetting: %w", unknown), true, false},
+	} {
+		if IsUnknownNode(tc.err) != tc.unknown || IsForgetMyMaster(tc.err) != tc.master {
+			t.Errorf("%s: IsUnknownNode = %v, IsForgetMyMaster = %v, want %v and %v", name,
+				IsUnknownNode(tc.err), IsForgetMyMaster(tc.err), tc.unknown, tc.master)
+		}
 	}
 }

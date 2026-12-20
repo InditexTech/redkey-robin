@@ -292,13 +292,16 @@ func (hr *HealthReconciler) forgetFromAllPeers(ctx context.Context, nodes []heal
 			defer cancel()
 			client := hr.clientFactory(addr, password)
 			defer func() { _ = client.Close() }()
-			if forgetErr := client.ClusterForget(opCtx, targetID); forgetErr != nil {
+			switch forgetErr := client.ClusterForget(opCtx, targetID); {
+			case forgetErr == nil, redis.IsUnknownNode(forgetErr):
+				// Done, or the peer had already forgotten it.
+			case redis.IsForgetMyMaster(forgetErr):
+				// Not a failure: the replica is moved to a live primary below, which is logged.
+				mu.Lock()
+				followers = append(followers, addr)
+				mu.Unlock()
+			default:
 				hr.logger.Warn("Failed to forget node from peer", "peer", addr, "targetID", targetID, "error", forgetErr)
-				if strings.Contains(forgetErr.Error(), "forget my master") {
-					mu.Lock()
-					followers = append(followers, addr)
-					mu.Unlock()
-				}
 			}
 		}(node.Addr)
 	}
@@ -340,7 +343,7 @@ func (hr *HealthReconciler) moveReplicaAndForget(ctx context.Context, addr, pass
 		hr.logger.Warn("Failed to move a replica to a live primary", "replica", addr, "primaryID", primaryID, "error", err)
 		return
 	}
-	if err := client.ClusterForget(opCtx, targetID); err != nil {
+	if err := client.ClusterForget(opCtx, targetID); err != nil && !redis.IsUnknownNode(err) {
 		hr.logger.Warn("Failed to forget node from a moved replica", "replica", addr, "targetID", targetID, "error", err)
 	}
 }
