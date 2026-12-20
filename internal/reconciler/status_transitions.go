@@ -12,6 +12,8 @@ import redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 //
 // Transition rules:
 //   - Only Robin changes → "" (no transition; mark as Applied)
+//   - Service override and PDB changes (with or without Robin and auth changes) → "" (no transition; applied in
+//     place and marked as Applied, redkey-robin#81)
 //   - Topology scale to zero → ScalingToZero
 //   - Topology scale-up → ScalingUp
 //   - Topology scale-down → ScalingDown

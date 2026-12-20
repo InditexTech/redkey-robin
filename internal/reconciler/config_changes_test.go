@@ -9,6 +9,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
@@ -380,7 +381,9 @@ func TestDetectChanges_KubernetesOnly_Override(t *testing.T) {
 	}
 }
 
-func TestDetectChanges_KubernetesOnly_Pdb(t *testing.T) {
+// redkey-robin#81: the PDB and the Service override are applied in place, they are not changes of the Kubernetes
+// objects that need an upgrade.
+func TestDetectChanges_InPlaceOnly_Pdb(t *testing.T) {
 	previous := baseSpec()
 	target := baseSpec()
 	target.Sequence = 2
@@ -391,8 +394,72 @@ func TestDetectChanges_KubernetesOnly_Pdb(t *testing.T) {
 
 	report := DetectChanges(previous, target)
 
-	if !report.HasKubernetesChanges {
-		t.Error("expected HasKubernetesChanges")
+	if !report.HasInPlaceChanges || report.HasKubernetesChanges {
+		t.Errorf("expected only HasInPlaceChanges, got %+v", report)
+	}
+	if !report.OnlyInPlaceChanges() {
+		t.Error("expected OnlyInPlaceChanges")
+	}
+}
+
+func TestDetectChanges_InPlaceOnly_ServiceOverride(t *testing.T) {
+	serviceWith := func(labels map[string]string) *redisv1.RedkeyOverrideSpec {
+		return &redisv1.RedkeyOverrideSpec{Service: &redisv1.PartialService{Metadata: metav1.ObjectMeta{Labels: labels}}}
+	}
+	for name, tc := range map[string]struct{ previous, target *redisv1.RedkeyOverrideSpec }{
+		"a label on a Service without override": {nil, serviceWith(map[string]string{"team": "infra"})},
+		"another label":                         {serviceWith(map[string]string{"team": "a"}), serviceWith(map[string]string{"team": "b"})},
+		"the Service override removed":          {serviceWith(map[string]string{"team": "a"}), nil},
+		"a Service override next to a StatefulSet one that stays": {
+			&redisv1.RedkeyOverrideSpec{StatefulSet: &redisv1.PartialStatefulSet{Spec: &redisv1.PartialStatefulSetSpec{MinReadySeconds: int32Ptr(10)}}},
+			&redisv1.RedkeyOverrideSpec{
+				StatefulSet: &redisv1.PartialStatefulSet{Spec: &redisv1.PartialStatefulSetSpec{MinReadySeconds: int32Ptr(10)}},
+				Service:     &redisv1.PartialService{Metadata: metav1.ObjectMeta{Labels: map[string]string{"team": "a"}}},
+			},
+		},
+	} {
+		previous, target := baseSpec(), baseSpec()
+		target.Sequence = 2
+		previous.Override, target.Override = tc.previous, tc.target
+
+		report := DetectChanges(previous, target)
+
+		if !report.HasInPlaceChanges || report.HasKubernetesChanges {
+			t.Errorf("%s: expected only HasInPlaceChanges, got %+v", name, report)
+		}
+	}
+}
+
+func TestDetectChanges_StatefulSetOverrideStaysAKubernetesChange(t *testing.T) {
+	previous, target := baseSpec(), baseSpec()
+	target.Sequence = 2
+	target.Override = &redisv1.RedkeyOverrideSpec{
+		StatefulSet: &redisv1.PartialStatefulSet{Spec: &redisv1.PartialStatefulSetSpec{MinReadySeconds: int32Ptr(10)}},
+		Service:     &redisv1.PartialService{Metadata: metav1.ObjectMeta{Labels: map[string]string{"team": "a"}}},
+	}
+
+	report := DetectChanges(previous, target)
+
+	if !report.HasKubernetesChanges || !report.HasInPlaceChanges {
+		t.Errorf("a StatefulSet override changes the pod template, and the Service one is in place: got %+v", report)
+	}
+	if report.OnlyInPlaceChanges() {
+		t.Error("a change of the pod template is not an in-place change")
+	}
+}
+
+func TestOnlyInPlaceChanges_IgnoresRobinAndAuthChanges(t *testing.T) {
+	if !(ChangeReport{HasInPlaceChanges: true, HasRobinChanges: true, HasAuthChanges: true}).OnlyInPlaceChanges() {
+		t.Error("Robin and auth changes are not operations on the cluster")
+	}
+	for name, r := range map[string]ChangeReport{
+		"nothing":  {},
+		"topology": {HasInPlaceChanges: true, HasTopologyChanges: true},
+		"upgrade":  {HasInPlaceChanges: true, HasRedisConfigChanges: true},
+	} {
+		if r.OnlyInPlaceChanges() {
+			t.Errorf("%s: not an in-place change only", name)
+		}
 	}
 }
 

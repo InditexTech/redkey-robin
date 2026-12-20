@@ -1080,6 +1080,12 @@ func (cr *ClusterReconciler) finishScaling(ctx context.Context, config *redisv1.
 		return reconcileAfterWaitInterval, nil
 	}
 
+	// The Service and the PDB follow the configuration: a change of spec.override.service or spec.pdb that came with
+	// the scale is applied here, and the PDB depends on the number of primaries (redkey-robin#81).
+	if err := cr.applyInPlaceChanges(ctx, config); err != nil {
+		return reconcileAfterInterval, err
+	}
+
 	config.Status.Substatus.Status = ""
 	if err := cr.updateClusterStatus(ctx, config, redisv1.ClusterStatusReady); err != nil {
 		return reconcileAfterInterval, err

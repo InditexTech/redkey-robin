@@ -38,6 +38,12 @@ func (cr *ClusterReconciler) reconcileStandalone(ctx context.Context, targetConf
 		// initializing. This branch only triggers if a config was left mid-flight.
 		return cr.handleStandaloneInitializing(ctx, targetConfig)
 	case redisv1.ClusterStatusReady:
+		// A configuration that only changes the Service or the PDB and is still InProgress while the cluster is
+		// Ready did not get to apply them (the first attempt failed): drive it again (redkey-robin#81).
+		if targetConfig.Status.ConfigPhase == redisv1.ConfigPhaseInProgress && previousConfig != nil &&
+			DetectChanges(previousConfig.Spec, targetConfig.Spec).OnlyInPlaceChanges() {
+			return cr.handleStandaloneConfigChange(ctx, targetConfig, previousConfig)
+		}
 		return cr.handleStandaloneReady(ctx, targetConfig)
 	case redisv1.ClusterStatusScalingToZero:
 		// Tearing down the single node is identical to the cluster case.
@@ -65,6 +71,7 @@ func (cr *ClusterReconciler) handleStandaloneConfigChange(ctx context.Context, t
 		"hasRobinChanges", report.HasRobinChanges,
 		"hasTopologyChanges", report.HasTopologyChanges,
 		"hasKubernetesChanges", report.HasKubernetesChanges,
+		"hasInPlaceChanges", report.HasInPlaceChanges,
 		"hasRedisConfigChanges", report.HasRedisConfigChanges,
 		"hasAuthChanges", report.HasAuthChanges,
 	)
@@ -100,9 +107,15 @@ func (cr *ClusterReconciler) handleStandaloneConfigChange(ctx context.Context, t
 		return reconcileImmediately, nil
 	}
 
-	// Only auth and/or Robin changes (already applied / hot-reloaded). Mark Applied
-	// and reflect the previous operational status.
-	cr.logger.Info("No standalone cluster operation required, marking config as Applied", "config", targetConfig.Name)
+	// Only auth, Robin and/or Service and PDB changes: the first two are already applied (hot-reloaded), the last
+	// are applied in place (redkey-robin#81). Mark Applied and reflect the previous operational status.
+	cr.logger.Info("No standalone cluster operation required, marking config as Applied", "config", targetConfig.Name,
+		"inPlaceChanges", report.HasInPlaceChanges)
+	if report.HasInPlaceChanges {
+		if err := cr.applyInPlaceChanges(ctx, targetConfig); err != nil {
+			return reconcileAfterInterval, err
+		}
+	}
 	if targetConfig.Status.Status != previousConfig.Status.Status {
 		targetConfig.Status.Status = previousConfig.Status.Status
 		if err := cr.client.Status().Update(ctx, targetConfig); err != nil {

@@ -198,6 +198,7 @@ func (cr *ClusterReconciler) handleConfigChange(ctx context.Context, targetConfi
 		"hasRobinChanges", report.HasRobinChanges,
 		"hasTopologyChanges", report.HasTopologyChanges,
 		"hasKubernetesChanges", report.HasKubernetesChanges,
+		"hasInPlaceChanges", report.HasInPlaceChanges,
 		"hasRedisConfigChanges", report.HasRedisConfigChanges,
 		"hasAuthChanges", report.HasAuthChanges,
 		"hasPurgeKeysOnRebalanceChange", report.HasPurgeKeysOnRebalanceChange,
@@ -223,7 +224,12 @@ func (cr *ClusterReconciler) handleConfigChange(ctx context.Context, targetConfi
 	if newStatus == "" {
 		// No cluster operation required (auth-only was already applied via CONFIG SET above).
 		cr.logger.Info("No cluster operation required, marking config as Applied",
-			"config", targetConfig.Name)
+			"config", targetConfig.Name, "inPlaceChanges", report.HasInPlaceChanges)
+		if report.HasInPlaceChanges {
+			if err := cr.applyInPlaceChanges(ctx, targetConfig); err != nil {
+				return reconcileAfterInterval, err
+			}
+		}
 		if err := cr.setConfigPhaseApplied(ctx, targetConfig); err != nil {
 			return reconcileAfterInterval, err
 		}
@@ -247,6 +253,23 @@ func (cr *ClusterReconciler) handleConfigChange(ctx context.Context, targetConfi
 	}
 
 	return reconcileImmediately, nil
+}
+
+// applyInPlaceChanges applies the changes of spec.override.service and spec.pdb to the headless Service and the
+// PodDisruptionBudget (redkey-robin#81). Neither is part of the pod template, so the cluster is left alone: no pod is
+// recycled and no operation runs. It is idempotent, so a failure is retried.
+func (cr *ClusterReconciler) applyInPlaceChanges(ctx context.Context, config *redisv1.RedkeyConfig) error {
+	owner, err := cr.getOwner(ctx)
+	if err != nil {
+		return fmt.Errorf("getting owner Redkey to apply the Service and PDB changes: %w", err)
+	}
+	if err := kubernetes.ReconcileService(ctx, cr.client, config, owner); err != nil {
+		return fmt.Errorf("reconciling the Service: %w", err)
+	}
+	if err := kubernetes.ReconcilePDB(ctx, cr.client, config, owner); err != nil {
+		return fmt.Errorf("reconciling the PodDisruptionBudget: %w", err)
+	}
+	return nil
 }
 
 // handleNew ensures Kubernetes objects exist and transitions to Initializing.
@@ -529,6 +552,15 @@ func (cr *ClusterReconciler) handleReady(ctx context.Context, config *redisv1.Re
 						return reconcileAfterInterval, err
 					}
 					return reconcileImmediately, nil
+				}
+			}
+			// The Service and PDB changes that remain because applying them failed when the configuration started
+			// are applied in place; an upgrade, if there is one, has applied them, and a scale applies them when it
+			// finishes (finishScaling).
+			if report.HasInPlaceChanges {
+				cr.logger.Info("Applying the Service and PDB changes in place", "config", config.Name)
+				if err := cr.applyInPlaceChanges(ctx, config); err != nil {
+					return reconcileAfterInterval, err
 				}
 			}
 		}

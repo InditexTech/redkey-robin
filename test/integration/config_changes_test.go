@@ -10,7 +10,12 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
@@ -176,6 +181,32 @@ var _ = Describe("Config Changes Detection (integration)", func() {
 				phase:     redisv1.ConfigPhaseApplied,
 				status:    redisv1.ClusterStatusReady,
 			}),
+			Entry("Service override-only change is marked Applied without cluster operation", "changes-service", configChange{
+				next: func(s *redisv1.RedkeyConfigSpec) {
+					s.Override = &redisv1.RedkeyOverrideSpec{Service: &redisv1.PartialService{
+						Metadata: metav1.ObjectMeta{Labels: map[string]string{"platform.inditex.dev/team": "infra"}},
+					}}
+				},
+				phase:  redisv1.ConfigPhaseApplied,
+				status: redisv1.ClusterStatusReady,
+			}),
+			Entry("PDB-only change is marked Applied without cluster operation", "changes-pdb", configChange{
+				next: func(s *redisv1.RedkeyConfigSpec) {
+					s.Pdb = redisv1.Pdb{Enabled: true, PdbSizeUnavailable: intstr.FromInt(1)}
+				},
+				phase:  redisv1.ConfigPhaseApplied,
+				status: redisv1.ClusterStatusReady,
+			}),
+			Entry("Service override + image change still transitions to Upgrading", "changes-service-image", configChange{
+				next: func(s *redisv1.RedkeyConfigSpec) {
+					s.Image = "redis:9-bookworm"
+					s.Override = &redisv1.RedkeyOverrideSpec{Service: &redisv1.PartialService{
+						Metadata: metav1.ObjectMeta{Labels: map[string]string{"platform.inditex.dev/team": "infra"}},
+					}}
+				},
+				phase:  redisv1.ConfigPhaseInProgress,
+				status: redisv1.ClusterStatusUpgrading,
+			}),
 			Entry("auth + image change still transitions to Upgrading", "changes-authimg", configChange{
 				next: func(s *redisv1.RedkeyConfigSpec) {
 					s.Image = "redis:9-bookworm"
@@ -186,6 +217,52 @@ var _ = Describe("Config Changes Detection (integration)", func() {
 				status:    redisv1.ClusterStatusUpgrading,
 			}),
 		)
+
+		// redkey-robin#81: the Service gets the label and the PDB is created, and no pod of the cluster is deleted nor
+		// is its StatefulSet touched, which an upgrade would do.
+		It("applies a Service override and a PDB in place, without deleting a pod or changing the StatefulSet", func() {
+			scalingStatefulSet(3)
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Name: clusterName + "-0", Namespace: testNamespace,
+				Labels: map[string]string{clusterLabel: clusterName, "redkey.inditex.dev/component": "redis"},
+			}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "redis", Image: "redis:7"}}}}
+			Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0))
+				_ = k8sClient.Delete(ctx, &policyv1.PodDisruptionBudget{
+					ObjectMeta: metav1.ObjectMeta{Name: clusterName + "-pdb", Namespace: testNamespace},
+				})
+			})
+			var before appsv1.StatefulSet
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: clusterName, Namespace: testNamespace}, &before)).To(Succeed())
+
+			runConfigChange("changes-in-place", configChange{
+				next: func(s *redisv1.RedkeyConfigSpec) {
+					s.Override = &redisv1.RedkeyOverrideSpec{Service: &redisv1.PartialService{
+						Metadata: metav1.ObjectMeta{Labels: map[string]string{"platform.inditex.dev/team": "infra"}},
+					}}
+					s.Pdb = redisv1.Pdb{Enabled: true, PdbSizeUnavailable: intstr.FromInt(1)}
+				},
+				phase:  redisv1.ConfigPhaseApplied,
+				status: redisv1.ClusterStatusReady,
+			})
+
+			var svc corev1.Service
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: clusterName, Namespace: testNamespace}, &svc)).To(Succeed())
+			Expect(svc.Labels).To(HaveKeyWithValue("platform.inditex.dev/team", "infra"))
+			var pdb policyv1.PodDisruptionBudget
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: clusterName + "-pdb", Namespace: testNamespace}, &pdb)).
+				To(Succeed())
+			Expect(pdb.Spec.MaxUnavailable).NotTo(BeNil())
+			Expect(pdb.Spec.MaxUnavailable.IntValue()).To(Equal(1))
+
+			var after appsv1.StatefulSet
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: clusterName, Namespace: testNamespace}, &after)).To(Succeed())
+			Expect(after.ResourceVersion).To(Equal(before.ResourceVersion), "the StatefulSet must not be touched")
+			var stillThere corev1.Pod
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), &stillThere)).To(Succeed(), "no pod may be deleted")
+			Expect(stillThere.DeletionTimestamp).To(BeNil())
+		})
 
 		It("scaling takes priority over Kubernetes/Redis changes", func() {
 			cfg2 := runConfigChange("changes-combined", configChange{

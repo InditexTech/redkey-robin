@@ -35,8 +35,13 @@ type ChangeReport struct {
 	HasTopologyChanges bool
 
 	// HasKubernetesChanges is true when fields affecting K8s objects differ
-	// (Labels, Resources, Image, Override, Pdb, Storage, StorageClassName, Ephemeral, DeletePVC).
+	// (Labels, Annotations, Resources, Image, Override.StatefulSet, Storage, StorageClassName, Ephemeral, DeletePVC).
 	HasKubernetesChanges bool
+
+	// HasInPlaceChanges is true when fields that are applied to the Service or the PodDisruptionBudget differ
+	// (Override.Service, Pdb). They never touch the pod template, so they are applied in place, without an
+	// operation on the cluster (redkey-robin#81).
+	HasInPlaceChanges bool
 
 	// HasRedisConfigChanges is true when Redis configuration fields differ
 	// (RedisConfig, Version).
@@ -67,6 +72,12 @@ func (r ChangeReport) OnlyRobinChanges() bool {
 		!r.HasPurgeKeysOnRebalanceChange
 }
 
+// OnlyInPlaceChanges returns true if the Service and/or the PDB changed and nothing that requires an operation on
+// the cluster did (Robin and auth changes do not).
+func (r ChangeReport) OnlyInPlaceChanges() bool {
+	return r.HasInPlaceChanges && !r.RequiresClusterOperation()
+}
+
 // RequiresClusterOperation returns true if any change requires an operation on the cluster.
 func (r ChangeReport) RequiresClusterOperation() bool {
 	return r.HasTopologyChanges || r.HasKubernetesChanges || r.HasRedisConfigChanges
@@ -77,6 +88,7 @@ func (r ChangeReport) HasAnyChange() bool {
 	return r.HasRobinChanges ||
 		r.HasTopologyChanges ||
 		r.HasKubernetesChanges ||
+		r.HasInPlaceChanges ||
 		r.HasRedisConfigChanges ||
 		r.HasAuthChanges ||
 		r.HasPurgeKeysOnRebalanceChange
@@ -101,6 +113,9 @@ func DetectChanges(previous, target redisv1.RedkeyConfigSpec) ChangeReport {
 
 	// Kubernetes object changes.
 	report.HasKubernetesChanges = detectKubernetesChanges(previous, target)
+
+	// Service and PodDisruptionBudget changes, applied in place.
+	report.HasInPlaceChanges = detectInPlaceChanges(previous, target)
 
 	// Redis config changes (RedisConfig, Version — NOT Auth).
 	report.HasRedisConfigChanges = detectRedisConfigChanges(previous, target)
@@ -164,13 +179,16 @@ func detectKubernetesChanges(previous, target redisv1.RedkeyConfigSpec) bool {
 	if !resourcesEqual(previous.Resources, target.Resources) {
 		return true
 	}
-	if !overrideEqual(previous.Override, target.Override) {
-		return true
-	}
-	if !pdbEqual(previous.Pdb, target.Pdb) {
+	if !statefulSetOverrideEqual(previous.Override, target.Override) {
 		return true
 	}
 	return false
+}
+
+// detectInPlaceChanges returns true if any field that is only applied to the Service or the PodDisruptionBudget
+// differs: the Service override and the PDB. Neither is part of the pod template.
+func detectInPlaceChanges(previous, target redisv1.RedkeyConfigSpec) bool {
+	return !serviceOverrideEqual(previous.Override, target.Override) || !pdbEqual(previous.Pdb, target.Pdb)
 }
 
 // detectRedisConfigChanges returns true if any Redis configuration field differs
@@ -227,14 +245,28 @@ func resourcesEqual(a, b *v1.ResourceRequirements) bool {
 	return reflect.DeepEqual(*a, *b)
 }
 
-func overrideEqual(a, b *redisv1.RedkeyOverrideSpec) bool {
-	if a == nil && b == nil {
-		return true
+// statefulSetOverrideEqual compares the StatefulSet part of the overrides: it is what ends up in the pod template.
+func statefulSetOverrideEqual(a, b *redisv1.RedkeyOverrideSpec) bool {
+	var sa, sb *redisv1.PartialStatefulSet
+	if a != nil {
+		sa = a.StatefulSet
 	}
-	if a == nil || b == nil {
-		return false
+	if b != nil {
+		sb = b.StatefulSet
 	}
-	return reflect.DeepEqual(*a, *b)
+	return reflect.DeepEqual(sa, sb)
+}
+
+// serviceOverrideEqual compares the Service part of the overrides.
+func serviceOverrideEqual(a, b *redisv1.RedkeyOverrideSpec) bool {
+	var sa, sb *redisv1.PartialService
+	if a != nil {
+		sa = a.Service
+	}
+	if b != nil {
+		sb = b.Service
+	}
+	return reflect.DeepEqual(sa, sb)
 }
 
 func pdbEqual(a, b redisv1.Pdb) bool {

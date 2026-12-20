@@ -416,6 +416,15 @@ The Kind cluster uses a local registry at `localhost:5005`. Both robin and opera
 
 ---
 
+## In-Place Changes (Service override and PDB)
+
+`spec.override.service` and `spec.pdb` are applied to the headless Service and the PodDisruptionBudget, never to the pod template, so a change of only those does not need an operation on the cluster (#81). Before, any difference in `Override` or `Pdb` was a `HasKubernetesChanges` and moved the cluster to `Upgrading`: a Rolling N+1 upgrade just to update Service metadata, and, in an ephemeral cluster with no replicas and `purgeKeysOnRebalance`, the Fast Upgrade, which deletes every pod and so every key.
+
+- `DetectChanges` splits them: `override.statefulSet` stays a `HasKubernetesChanges` (it is part of the pod template), while `override.service` and `pdb` set `HasInPlaceChanges`. `HasAnyChange()` includes it; `RequiresClusterOperation()` does not (`OnlyInPlaceChanges()` is `HasInPlaceChanges` without an operation, auth and Robin changes aside).
+- `DetermineStatusTransition` returns `""` for them, with or without Robin and auth changes. `handleConfigChange` (cluster) and `handleStandaloneConfigChange` call `applyInPlaceChanges` (`ReconcileService` and `ReconcilePDB`, which are idempotent) before marking the config `Applied` and keeping the previous status.
+- With an operation, the Service and the PDB are applied by it: the upgrade reconciles them, and `finishScaling` does when a scale finishes (`finishScaling` marks the configuration `Applied` itself, so the post-scaling pass of `handleReady`, which only looks at changes that need an operation, never runs after a scale; that pass also retries a cluster whose first attempt to apply them failed). A standalone cluster that is `Ready` with the configuration still `InProgress` and only in-place changes left drives `handleStandaloneConfigChange` again, otherwise it would stay `InProgress` for ever.
+- Related, not done: the Fast Upgrade could skip the pods that already run the update revision, so that a change that leaves the pod template alone never deletes pods.
+
 ## Auth Hot-Reload via CONFIG SET — Design Knowledge
 
 Auth changes (requirepass/masterauth) are applied via hot-reload (CONFIG SET) instead of triggering a cluster operation. This section documents the design invariants.
