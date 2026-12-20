@@ -124,6 +124,9 @@ type Pod struct {
 	Keys        int64
 	LinkUp      bool
 	Syncing     bool
+	// Persisting reports whether the pod has not yet written its data to its AOF (see redis.SelfState): after a
+	// full sync, a crash would bring it back with the data from before the sync.
+	Persisting bool
 }
 
 // Snapshot is the state of every pod of the cluster during an upgrade, regular and extra.

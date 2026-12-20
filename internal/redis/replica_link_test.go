@@ -67,3 +67,22 @@ func TestNodeAddress(t *testing.T) {
 		}
 	}
 }
+
+func TestAOFPending(t *testing.T) {
+	cases := []struct {
+		name string
+		info string
+		want bool
+	}{
+		{"AOF disabled", "aof_enabled:0\r\naof_rewrite_in_progress:1\r\naof_last_bgrewrite_status:err\r\n", false},
+		{"AOF written", "aof_enabled:1\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_bgrewrite_status:ok\r\n", false},
+		{"rewrite after a full sync", "aof_enabled:1\r\naof_rewrite_in_progress:1\r\naof_rewrite_scheduled:0\r\naof_last_bgrewrite_status:ok\r\n", true},
+		{"rewrite scheduled", "aof_enabled:1\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:1\r\naof_last_bgrewrite_status:ok\r\n", true},
+		{"last rewrite failed", "aof_enabled:1\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_bgrewrite_status:err\r\n", true},
+	}
+	for _, tc := range cases {
+		if got := aofPending(ParseInfoAll(tc.info)); got != tc.want {
+			t.Errorf("%s: aofPending = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

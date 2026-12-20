@@ -291,7 +291,7 @@ func (p planner) surplusAction(rec *Record) (Action, bool) {
 	inStep := func(x int) bool { return slices.Contains(rec.Source, x) || slices.Contains(rec.Destination, x) }
 	for _, o := range t.owners {
 		replicas := t.members[o][1:]
-		if len(replicas) <= r {
+		if len(replicas) <= r || t.pod(o).Persisting {
 			continue
 		}
 		var spare []int
@@ -314,7 +314,7 @@ func (p planner) surplusAction(rec *Record) (Action, bool) {
 		for _, x := range spare {
 			var protectors []int
 			for _, y := range replicas {
-				if pod := t.pod(y); y != x && len(protectors) < r && pod.LinkUp && !pod.Syncing {
+				if pod := t.pod(y); y != x && len(protectors) < r && pod.LinkUp && !pod.Syncing && !pod.Persisting {
 					protectors = append(protectors, y)
 				}
 			}
@@ -582,7 +582,11 @@ func (p planner) adoptOwner(rec *Record) (*Record, bool) {
 func (p planner) attachDestination(owner int, dest []int, d Decision) (Decision, bool) {
 	t := p.t
 	var acts []Action
-	var syncing []int
+	var syncing, persisting []int
+	if t.pod(owner).Persisting {
+		// The owner may be a destination pod that Redis promoted by itself right after its sync.
+		persisting = append(persisting, owner)
+	}
 	for _, x := range dest {
 		if x == owner {
 			continue
@@ -591,8 +595,11 @@ func (p planner) attachDestination(owner int, dest []int, d Decision) (Decision,
 		o, member := t.groupOf[x]
 		switch {
 		case member && o == owner:
-			if !pod.LinkUp || pod.Syncing {
+			switch {
+			case !pod.LinkUp || pod.Syncing:
 				syncing = append(syncing, x)
+			case pod.Persisting:
+				persisting = append(persisting, x)
 			}
 		case member:
 			d.Blocked = fmt.Sprintf("destination pod %d belongs to the shard served by pod %d", x, o)
@@ -608,6 +615,10 @@ func (p planner) attachDestination(owner int, dest []int, d Decision) (Decision,
 		d.Actions = acts
 	case len(syncing) > 0:
 		d.Wait = fmt.Sprintf("waiting for pods %v to finish syncing with the shard primary (pod %d)", syncing, owner)
+	case len(persisting) > 0:
+		// Until the AOF rewrite that follows a full sync finishes, a crash brings the pod back with the data from
+		// before the sync, and as a primary it would hand that to its replicas (redkey-robin#187).
+		d.Wait = fmt.Sprintf("waiting for pods %v to write the shard to their AOF (shard primary: pod %d)", persisting, owner)
 	default:
 		return d, true
 	}

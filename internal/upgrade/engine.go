@@ -258,7 +258,7 @@ func Inspect(ctx context.Context, primaries, replicasPerPrimary int, inputs []Po
 		}
 		p.Reachable = true
 		p.ID, p.Master, p.MasterID = st.ID, st.Master, st.MasterID
-		p.Slots, p.Keys, p.LinkUp, p.Syncing = st.Slots, st.Keys, st.LinkUp, st.Syncing
+		p.Slots, p.Keys, p.LinkUp, p.Syncing, p.Persisting = st.Slots, st.Keys, st.LinkUp, st.Syncing, st.Persisting
 		for _, n := range st.Nodes {
 			if strings.Contains(n.Flags, "myself") {
 				p.SlotRanges, p.ConfigEpoch = n.Slots, n.Epoch
@@ -354,6 +354,9 @@ func (e *Engine) failover(ctx context.Context, snap Snapshot, a Action) error {
 	if ps.Master || ps.MasterID != ts.ID || !ps.LinkUp || ps.Syncing {
 		return fmt.Errorf("refusing to fail over to pod %d: it is not a synced replica of pod %d", a.Pod, a.Target)
 	}
+	if ps.Persisting {
+		return fmt.Errorf("refusing to fail over to pod %d: it has not written the shard to its AOF yet", a.Pod)
+	}
 	// The primary that hands the shard over is a replica from the failover on.
 	if err := e.setNoFailover(ctx, snap.Pods[a.Target].Addr, true); err != nil {
 		return fmt.Errorf("keeping pod %d from taking the shard back by itself: %w", a.Target, err)
@@ -411,6 +414,9 @@ func (e *Engine) guardShard(ctx context.Context, snap Snapshot, a Action) error 
 	if !os.Master || os.Slots == 0 {
 		return fmt.Errorf("refusing to %s pod %d: pod %d no longer serves the shard", kind, a.Pod, a.Owner)
 	}
+	if os.Persisting {
+		return fmt.Errorf("refusing to %s pod %d: pod %d has not written the shard to its AOF yet", kind, a.Pod, a.Owner)
+	}
 	for _, x := range a.Protectors {
 		if x == a.Pod {
 			return fmt.Errorf("refusing to %s pod %d: it protects the shard", kind, a.Pod)
@@ -421,6 +427,9 @@ func (e *Engine) guardShard(ctx context.Context, snap Snapshot, a Action) error 
 		}
 		if st.Master || st.MasterID != os.ID || !st.LinkUp || st.Syncing {
 			return fmt.Errorf("refusing to %s pod %d: pod %d is not a synced replica of pod %d yet", kind, a.Pod, x, a.Owner)
+		}
+		if st.Persisting {
+			return fmt.Errorf("refusing to %s pod %d: pod %d has not written the shard to its AOF yet", kind, a.Pod, x)
 		}
 	}
 	return nil
