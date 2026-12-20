@@ -164,6 +164,10 @@ func (cr *ClusterReconciler) canAbandonUpgrade(ctx context.Context, stuck, previ
 // abandonUpgrade puts the Kubernetes objects back as the last applied configuration left them, which is what the
 // upgrade changed before it moved anything: the ConfigMap, the pod template, the Service and the PodDisruptionBudget,
 // and the size of the StatefulSet, which drops the extra pods. Every step is idempotent, so a failure is retried.
+//
+// The template goes back to what the regular pods run, the config-checksum annotation included: the checksum of the
+// applied configuration is only the same when the pods were created by an upgrade, and a cluster that was never
+// upgraded has none, so stamping it would leave an update revision that no pod runs (redkey-robin#155).
 func (cr *ClusterReconciler) abandonUpgrade(ctx context.Context, stuck, previous *redisv1.RedkeyConfig) error {
 	owner, err := cr.getOwner(ctx)
 	if err != nil {
@@ -176,7 +180,15 @@ func (cr *ClusterReconciler) abandonUpgrade(ctx context.Context, stuck, previous
 	if err := kubernetes.UpdateConfigMap(ctx, cr.client, cr.clusterName, cr.namespace, previous, password); err != nil {
 		return fmt.Errorf("restoring the ConfigMap: %w", err)
 	}
+	total := previous.Spec.Primaries + previous.Spec.Primaries*previous.Spec.ReplicasPerPrimary
 	checksum := kubernetes.ComputeConfigChecksum(previous.Spec.Image, previous.Spec.Version, previous.Spec.RedisConfig)
+	podsChecksum, found, err := kubernetes.RegularPodsConfigChecksum(ctx, cr.client, cr.clusterName, cr.namespace, int(total))
+	if err != nil {
+		return fmt.Errorf("reading the template that the pods run: %w", err)
+	}
+	if found {
+		checksum = podsChecksum
+	}
 	if err := kubernetes.UpdateStatefulSetTemplate(ctx, cr.client, cr.clusterName, cr.namespace, previous, owner, checksum); err != nil {
 		return fmt.Errorf("restoring the StatefulSet template: %w", err)
 	}
@@ -186,7 +198,6 @@ func (cr *ClusterReconciler) abandonUpgrade(ctx context.Context, stuck, previous
 	if err := kubernetes.ReconcilePDB(ctx, cr.client, previous, owner); err != nil {
 		return fmt.Errorf("restoring the PodDisruptionBudget: %w", err)
 	}
-	total := previous.Spec.Primaries + previous.Spec.Primaries*previous.Spec.ReplicasPerPrimary
 	if err := kubernetes.ScaleStatefulSet(ctx, cr.client, cr.clusterName, cr.namespace, total); err != nil {
 		return fmt.Errorf("removing the extra pods: %w", err)
 	}

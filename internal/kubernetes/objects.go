@@ -967,7 +967,8 @@ func DeletePVCs(ctx context.Context, c client.Client, clusterName, namespace str
 const ConfigChecksumAnnotation = "redkey.inditex.dev/config-checksum"
 
 // UpdateStatefulSetTemplate updates the StatefulSet's pod template to reflect the new configuration:
-// image, resources, labels, annotations, and config checksum. It does NOT change the replica count.
+// image, resources, labels, annotations, and config checksum (an empty checksum removes the annotation, which is how
+// the template of a cluster that was never upgraded looks). It does NOT change the replica count.
 // The update strategy is set to OnDelete so that no pods are automatically recreated — the
 // reconciler controls which specific pods are recycled via manual deletion, ensuring only drained
 // primaries and their replicas are affected (preserving HA for active shards).
@@ -1023,10 +1024,14 @@ func updateStatefulSetTemplate(ctx context.Context, c client.Client, clusterName
 	sts.Spec = base.Spec
 
 	// Stamp the config checksum so a change in redis.conf triggers pod recreation.
-	if sts.Spec.Template.Annotations == nil {
-		sts.Spec.Template.Annotations = make(map[string]string)
+	if configChecksum == "" {
+		delete(sts.Spec.Template.Annotations, ConfigChecksumAnnotation)
+	} else {
+		if sts.Spec.Template.Annotations == nil {
+			sts.Spec.Template.Annotations = make(map[string]string)
+		}
+		sts.Spec.Template.Annotations[ConfigChecksumAnnotation] = configChecksum
 	}
-	sts.Spec.Template.Annotations[ConfigChecksumAnnotation] = configChecksum
 
 	// Set update strategy to OnDelete so that no pods are automatically recreated.
 	// The reconciler will manually delete specific pods (drained primary + its replicas)

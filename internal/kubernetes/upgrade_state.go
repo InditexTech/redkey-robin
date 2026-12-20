@@ -33,6 +33,9 @@ type RedisPodStatus struct {
 	Terminating bool
 	// Revision is the pod's controller-revision-hash label.
 	Revision string
+	// ConfigChecksum is the config-checksum annotation that the pod got from the pod template it was created from,
+	// empty when the template had none (a cluster that was never upgraded).
+	ConfigChecksum string
 	// OOMKilled reports whether the Redis container was last terminated by an OOM kill.
 	OOMKilled bool
 	// Addr is the pod's Redis address (IP:port), empty when the pod has no IP yet.
@@ -57,9 +60,10 @@ func ListRedisPods(ctx context.Context, c client.Client, clusterName, namespace 
 			continue
 		}
 		st := RedisPodStatus{
-			Ordinal:     ordinal,
-			Terminating: pod.DeletionTimestamp != nil,
-			Revision:    pod.Labels[PodTemplateHashLabel],
+			Ordinal:        ordinal,
+			Terminating:    pod.DeletionTimestamp != nil,
+			Revision:       pod.Labels[PodTemplateHashLabel],
+			ConfigChecksum: pod.Annotations[ConfigChecksumAnnotation],
 		}
 		for _, cond := range pod.Status.Conditions {
 			if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
@@ -78,6 +82,36 @@ func ListRedisPods(ctx context.Context, c client.Client, clusterName, namespace 
 		out[ordinal] = st
 	}
 	return out, nil
+}
+
+// RegularPodsConfigChecksum returns the config-checksum annotation that the regular pods of the cluster (the ones with
+// an ordinal below regularTotal, not the extra pods of an upgrade) got from the pod template they run, and whether
+// there is any such pod. It is "" for a cluster that was never upgraded, whose template has no checksum. When the pods
+// differ, the most common value wins and the lowest ordinal breaks a tie: a pod that was recreated while an upgrade was
+// stuck carries the template of that upgrade (redkey-robin#155).
+func RegularPodsConfigChecksum(ctx context.Context, c client.Client, clusterName, namespace string, regularTotal int) (string, bool, error) {
+	pods, err := ListRedisPods(ctx, c, clusterName, namespace)
+	if err != nil {
+		return "", false, err
+	}
+	counts := map[string]int{}
+	first := map[string]int{}
+	for ordinal, pod := range pods {
+		if ordinal >= regularTotal || pod.Terminating {
+			continue
+		}
+		counts[pod.ConfigChecksum]++
+		if lowest, seen := first[pod.ConfigChecksum]; !seen || ordinal < lowest {
+			first[pod.ConfigChecksum] = ordinal
+		}
+	}
+	best, found := "", false
+	for checksum, n := range counts {
+		if !found || n > counts[best] || n == counts[best] && first[checksum] < first[best] {
+			best, found = checksum, true
+		}
+	}
+	return best, found, nil
 }
 
 // UpgradeStateName returns the name of the ConfigMap recording a Rolling N+1 upgrade.
