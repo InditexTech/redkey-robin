@@ -143,6 +143,24 @@ func TestPlanScaleDown(t *testing.T) {
 			replicas: []string{"c-3", "c-4", "c-5"}, remove: []string{"c-6", "c-7", "c-8"},
 		},
 		{
+			// Run 50646392891 (redkey-robin#195): the same change, and no surviving pod came back empty, so nothing
+			// can take the shard of pod 8. A shard that keeps more pods than it needs gives one of its replicas, the
+			// highest ordinal of those, by replication.
+			name:      "replicas only: a shard with no surviving pod is handed to a surplus replica when no primary is empty",
+			nodes:     scaleDownLayout("0:M", "1:M", "2:R1", "3:R0", "4:R0", "5:R1", "6:R8", "7:R8", "8:M"),
+			primaries: 3, r: 1, total: 6,
+			keep: []string{"c-0", "c-1"}, attach: []string{"c-5>c-8"},
+			replicas: []string{"c-2", "c-3", "c-4"}, remove: []string{"c-6", "c-7", "c-8"},
+		},
+		{
+			// An empty primary is the first choice: it holds nothing that a shard needs.
+			name:      "replicas only: an empty primary is preferred to a surplus replica",
+			nodes:     scaleDownLayout("0:M", "1:M", "2:E", "3:R0", "4:R0", "5:R1", "6:R8", "7:R8", "8:M"),
+			primaries: 3, r: 1, total: 6,
+			keep: []string{"c-0", "c-1"}, attach: []string{"c-2>c-8"},
+			replicas: []string{"c-3", "c-4", "c-5"}, remove: []string{"c-6", "c-7", "c-8"},
+		},
+		{
 			// Once attached, the empty pod is a surviving replica of the shard: the next pass fails it over.
 			name:      "replicas only: the attached pod is then promoted",
 			nodes:     scaleDownLayout("0:M", "1:M", "2:R7", "3:R0", "4:R1", "5:R0", "6:R7", "7:M", "8:R7"),
@@ -203,5 +221,51 @@ func TestOrderReplicasForPrimariesKeepsExistingAssignments(t *testing.T) {
 	// Primary 0 keeps 3, primary 1 keeps 5, primary 2 gets the first unassigned replica (4).
 	if want := []string{"c-3", "c-5", "c-4", "c-6"}; !slices.Equal(got, want) {
 		t.Fatalf("order = %v, want %v", got, want)
+	}
+}
+
+// surplusReplicas gives the replicas that a kept shard has beyond what it ends with, and never the one that a shard whose
+// primary is on a removed ordinal is failed over to.
+func TestSurplusReplicas(t *testing.T) {
+	// The ordinals below 8 survive. Shard 0 has its primary and 3 replicas on surviving ordinals; shard 8 has its
+	// primary on a removed ordinal and 3 replicas that survive, the first of which takes it over; shard 10 has nothing
+	// that survives.
+	nodes := scaleDownLayout("0:M", "1:R0", "2:R0", "3:R0", "8:M", "4:R8", "5:R8", "6:R8", "10:M", "11:R10", "12:R10")
+	var shards []*scaleDownShard
+	byID := map[string]*scaleDownShard{}
+	for _, n := range nodes {
+		if n.IsPrimary() {
+			sh := &scaleDownShard{owner: n}
+			shards = append(shards, sh)
+			byID[n.ID] = sh
+		}
+	}
+	for _, n := range nodes {
+		if sh, ok := byID[n.PrimaryID]; ok && n.IsReplica() {
+			sh.replicas = append(sh.replicas, n)
+		}
+	}
+	survives := func(n *redis.Node) bool { return testOrdinalOf(n.Name) < 8 }
+	for _, sh := range shards {
+		switch {
+		case survives(sh.owner):
+			sh.class = 0
+		case slices.ContainsFunc(sh.replicas, survives):
+			sh.class = 1
+		default:
+			sh.class = 2
+		}
+	}
+
+	// With 1 replica per primary each shard ends with 2 pods: shard 0 has 4 and gives 2, shard 8 has 3 survivors and
+	// gives 1, not the first of them (c-4), which it fails over to.
+	got := names(surplusReplicas(shards, 1, survives, testOrdinalOf))
+	if want := []string{"c-6", "c-3", "c-2"}; !slices.Equal(got, want) {
+		t.Errorf("surplus with 1 replica = %v, want %v (highest ordinals first)", got, want)
+	}
+	// With 2 replicas each ends with 3: shard 0 gives 1, shard 8 gives none.
+	got = names(surplusReplicas(shards, 2, survives, testOrdinalOf))
+	if want := []string{"c-3"}; !slices.Equal(got, want) {
+		t.Errorf("surplus with 2 replicas = %v, want %v", got, want)
 	}
 }

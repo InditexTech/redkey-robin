@@ -446,15 +446,17 @@ type scaleDownPlan struct {
 	// failovers are surviving replicas to promote, with a coordinated failover, because the primary
 	// of their (kept) shard sits on an ordinal the shrink deletes. They run before any drain.
 	failovers []*redis.Node
-	// attaches hand a kept shard that has no pod on a surviving ordinal to a surviving primary without slots by
-	// replication: the pod becomes a replica of the shard's primary, and once it is synced the shard is one with a
-	// surviving replica, which a coordinated failover moves onto it (redkey-robin#148). They run before any drain.
+	// attaches hand a kept shard that has no pod on a surviving ordinal to a surviving primary without slots, or to a
+	// surviving replica that its shard does not need, by replication: the pod becomes a replica of the shard's
+	// primary, and once it is synced the shard is one with a surviving replica, which a coordinated failover moves
+	// onto it (redkey-robin#148 and #195). They run before any drain.
 	attaches []scaleDownAttach
 	// err reports a layout the scale-down cannot reach without losing a shard's data.
 	err error
 }
 
 // scaleDownAttach makes node a replica of owner, the primary of a kept shard that has no pod on a surviving ordinal.
+// node is a primary without slots or a replica that is surplus in its own shard.
 type scaleDownAttach struct {
 	node, owner *redis.Node
 }
@@ -476,10 +478,12 @@ type scaleDownShard struct {
 // completeWithEmptySurvivors completes the kept shards of a plan with the surviving primaries without slots, when the
 // shards that can be kept as they are (kept of them) are fewer than targetPrimaries. With replicas, each takes one of
 // the unservable shards by replication (attaches); otherwise, or when there are more of them, it receives slots in the
-// drain. It records an error when there are too few.
+// drain. With replicas, and when there are too few of them, the surviving replicas that their shards do not need
+// (surplusReplicas) take the rest of the unservable shards the same way (redkey-robin#195). It records an error when
+// there are still too few.
 func (p *scaleDownPlan) completeWithEmptySurvivors(
-	unservable []*scaleDownShard, keep map[*redis.Node]bool, kept, targetPrimaries, replicasPerPrimary, targetTotal int,
-	survives func(*redis.Node) bool, ordinalOf func(string) int,
+	shards, unservable []*scaleDownShard, keep map[*redis.Node]bool, kept, targetPrimaries, replicasPerPrimary,
+	targetTotal int, survives func(*redis.Node) bool, ordinalOf func(string) int,
 ) {
 	first := unservable[0]
 	var empty []*redis.Node
@@ -503,6 +507,19 @@ func (p *scaleDownPlan) completeWithEmptySurvivors(
 			kept++
 		}
 	}
+	if replicasPerPrimary > 0 {
+		for _, n := range surplusReplicas(shards, replicasPerPrimary, survives, ordinalOf) {
+			if len(unservable) == 0 || kept >= targetPrimaries {
+				break
+			}
+			sh := unservable[0]
+			unservable = unservable[1:]
+			p.attaches = append(p.attaches, scaleDownAttach{node: n, owner: sh.owner})
+			p.drainPrimaries = slices.DeleteFunc(p.drainPrimaries, func(d *redis.Node) bool { return d == sh.owner })
+			keep[n] = true
+			kept++
+		}
+	}
 	for _, n := range empty {
 		if kept >= targetPrimaries {
 			break
@@ -512,9 +529,38 @@ func (p *scaleDownPlan) completeWithEmptySurvivors(
 		kept++
 	}
 	if kept < targetPrimaries {
-		p.err = fmt.Errorf("no pod of the shard served by %s survives the scale-down to %d pods, "+
-			"and there is no surviving primary without slots to take its slots", first.owner.Name, targetTotal)
+		p.err = fmt.Errorf("no pod of the shard served by %s survives the scale-down to %d pods, and there is no "+
+			"surviving primary without slots, nor a surviving replica that its shard does not need, to take its slots",
+			first.owner.Name, targetTotal)
 	}
+}
+
+// surplusReplicas returns the surviving replicas that the shards that are kept have beyond the replicasPerPrimary that
+// each ends with, the highest ordinals first. A shard whose primary is on a removed ordinal is failed over to its
+// first surviving replica, so that one stays. Re-pointing a surplus replica to another shard leaves its own shard
+// with the replicas that it keeps.
+func surplusReplicas(
+	shards []*scaleDownShard, replicasPerPrimary int, survives func(*redis.Node) bool, ordinalOf func(string) int,
+) []*redis.Node {
+	var out []*redis.Node
+	for _, sh := range shards {
+		if sh.class == 2 {
+			continue
+		}
+		pods := slices.DeleteFunc(slices.Clone(sh.replicas), func(n *redis.Node) bool { return !survives(n) })
+		size := len(pods)
+		if survives(sh.owner) {
+			size++
+		} else if len(pods) > 0 {
+			pods = pods[1:]
+		}
+		slices.SortStableFunc(pods, func(a, b *redis.Node) int { return ordinalOf(b.Name) - ordinalOf(a.Name) })
+		if extra := size - (replicasPerPrimary + 1); extra > 0 {
+			out = append(out, pods[:min(extra, len(pods))]...)
+		}
+	}
+	slices.SortStableFunc(out, func(a, b *redis.Node) int { return ordinalOf(b.Name) - ordinalOf(a.Name) })
+	return out
 }
 
 // planScaleDown classifies nodes by their current role and decides which shards survive. Decisions
@@ -597,7 +643,7 @@ func planScaleDown(
 	// cluster without replicas gets here when a pod of a surviving ordinal came back empty. Only when
 	// there are not enough of them either would the scale-down lose data.
 	if len(unservable) > 0 && kept < targetPrimaries {
-		p.completeWithEmptySurvivors(unservable, keep, kept, targetPrimaries, replicasPerPrimary, targetTotal,
+		p.completeWithEmptySurvivors(shards, unservable, keep, kept, targetPrimaries, replicasPerPrimary, targetTotal,
 			survives, ordinalOf)
 	}
 	attached := func(n *redis.Node) bool {
