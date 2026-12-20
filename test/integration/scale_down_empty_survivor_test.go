@@ -20,6 +20,20 @@ import (
 var _ = Describe("Scale-down drain onto a surviving primary without slots (real Redis)", Label("redis"), func() {
 	ctx := context.Background()
 
+	// slotRanges returns the slot ranges of the primaries that own slots, by node ID, as node sees the cluster.
+	slotRanges := func(ctx context.Context, node *redisServer) map[string]string {
+		GinkgoHelper()
+		nodes, err := node.client().GetClusterNodes(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		out := map[string]string{}
+		for _, n := range nodes {
+			if redis.OwnsSlots(n.Slots) {
+				out[n.ID] = n.Slots
+			}
+		}
+		return out
+	}
+
 	It("moves the slots of the dropped primaries onto a surviving primary that owns none, keeping the data", func() {
 		requireRedisBinaries()
 		a := startUpgradeServer("a", true)
@@ -75,19 +89,7 @@ var _ = Describe("Scale-down drain onto a surviving primary without slots (real 
 		waitRedisConverged(ctx, a, b, removed, empty)
 		writeRedisKeys(ctx, a, asmKeys)
 
-		ranges := func() map[string]string {
-			GinkgoHelper()
-			nodes, err := a.client().GetClusterNodes(ctx)
-			Expect(err).NotTo(HaveOccurred())
-			out := map[string]string{}
-			for _, n := range nodes {
-				if redis.OwnsSlots(n.Slots) {
-					out[n.ID] = n.Slots
-				}
-			}
-			return out
-		}
-		before := ranges()
+		before := slotRanges(ctx, a)
 		removedID, emptyID := removed.id(ctx), empty.id(ctx)
 
 		Expect(empty.client().ClusterReplicate(ctx, removedID)).To(Succeed())
@@ -108,9 +110,59 @@ var _ = Describe("Scale-down drain onto a surviving primary without slots (real 
 		})
 		waitRedisConverged(ctx, a, b, removed, empty)
 
-		after := ranges()
+		after := slotRanges(ctx, a)
 		Expect(after).To(HaveLen(3))
 		Expect(after[emptyID]).To(Equal(before[removedID]), "the shard keeps its range on the pod that took it")
+		for _, kept := range []*redisServer{a, b} {
+			id := kept.id(ctx)
+			Expect(after[id]).To(Equal(before[id]), "the range of %s changed", kept.name)
+		}
+		expectRedisKeysReadable(ctx, a, asmKeys)
+	})
+
+	// redkey-robin#195: the same hand-over when no pod came back empty. A replica that its shard does not need (the shard
+	// keeps more pods than the replicas per primary ask for) is made a replica of the shard that has no pod on a surviving
+	// ordinal, and a coordinated failover hands the shard to it. No slot moves, and the shard that gave the replica is
+	// left with the ones that it keeps.
+	It("hands a whole shard to a surplus replica of another shard by replication, keeping every slot range", func() {
+		requireRedisBinaries()
+		a := startUpgradeServer("a", true)
+		b := startUpgradeServer("b", true)
+		removed := startUpgradeServer("removed", true)
+		spare := startUpgradeServer("spare", true)
+		formRedisCluster(ctx, a, b, removed)
+		meetRedis(ctx, a, spare)
+		waitRedisConverged(ctx, a, b, removed, spare)
+		aID, removedID, spareID := a.id(ctx), removed.id(ctx), spare.id(ctx)
+
+		syncedReplicaOf := func(g Gomega, id string) {
+			st, err := spare.client().GetSelfState(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(st.MasterID).To(Equal(id))
+			g.Expect(st.LinkUp && !st.Syncing).To(BeTrue(), "the replica has not finished its sync")
+		}
+		Expect(spare.client().ClusterReplicate(ctx, aID)).To(Succeed())
+		eventuallyRedis(func(g Gomega) { syncedReplicaOf(g, aID) })
+		writeRedisKeys(ctx, a, asmKeys)
+		before := slotRanges(ctx, a)
+
+		Expect(spare.client().ClusterReplicate(ctx, removedID)).To(Succeed())
+		eventuallyRedis(func(g Gomega) { syncedReplicaOf(g, removedID) })
+		Expect(spare.client().ClusterFailover(ctx)).To(Succeed())
+		eventuallyRedis(func(g Gomega) {
+			st, err := spare.client().GetSelfState(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(st.Master && st.Slots > 0).To(BeTrue(), "the coordinated failover did not complete")
+			old, err := removed.client().GetSelfState(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(old.Master).To(BeFalse())
+			g.Expect(old.MasterID).To(Equal(spareID), "the old primary must follow the pod that took its shard")
+		})
+		waitRedisConverged(ctx, a, b, removed, spare)
+
+		after := slotRanges(ctx, a)
+		Expect(after).To(HaveLen(3))
+		Expect(after[spareID]).To(Equal(before[removedID]), "the shard keeps its range on the pod that took it")
 		for _, kept := range []*redisServer{a, b} {
 			id := kept.id(ctx)
 			Expect(after[id]).To(Equal(before[id]), "the range of %s changed", kept.name)
