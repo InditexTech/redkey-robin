@@ -157,4 +157,49 @@ var _ = Describe("Replica link health (real Redis)", Label("redis"), func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(synced).To(BeTrue(), "the replica must hold a complete copy after the re-attach (offset %d)", offset)
 	})
+
+	// redkey-robin#200: a node that was a primary, with replication history of its own, and is pointed at a primary that
+	// is already down never connects to it. It has copied nothing, yet its INFO replication looked like the one of a
+	// synchronized replica, with a higher offset than the real one, and Robin promoted it with a takeover when the
+	// primary died: the real replicas resynchronized from it and lost the shard (run 50688103446).
+	It("does not take for synchronized a former primary that was pointed at a primary that is down", func() {
+		a, b, c, replica := linkCluster(ctx)
+		// It pings its replicas every second, so that its offset moves with no keys (it owns no slots).
+		fresh := startUpgradeServer("fresh", false, "repl-ping-replica-period 1")
+		witness := startUpgradeServer("witness", false)
+		meetRedis(ctx, a, fresh)
+		meetRedis(ctx, a, witness)
+		waitRedisConverged(ctx, a, b, c, replica, fresh, witness)
+
+		By("giving the node an offset of its own history: it is the primary of a replica for a while")
+		Expect(witness.client().ClusterReplicate(ctx, fresh.id(ctx))).To(Succeed())
+		var historyOffset int64
+		eventuallyRedis(func(g Gomega) {
+			link, err := witness.client().GetReplicaLink(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(link.LinkUp).To(BeTrue())
+			historyOffset = masterReplOffset(ctx, fresh)
+			g.Expect(historyOffset).To(BeNumerically(">", 0), "the node has not replicated anything yet")
+		})
+		witness.stop()
+
+		By("stopping the primary of the real replica and pointing the former primary at it")
+		primaryID := b.id(ctx)
+		b.stop()
+		Expect(fresh.client().ClusterReplicate(ctx, primaryID)).To(Succeed())
+
+		eventuallyRedis(func(g Gomega) {
+			link, err := replica.client().GetReplicaLink(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(link.LinkUp).To(BeFalse(), "the primary is down")
+			offset, synced, err := replica.client().ReplicaSyncedOffset(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(synced).To(BeTrue(), "the replica that lost its primary holds a complete copy (offset %d)", offset)
+
+			freshOffset, freshSynced, err := fresh.client().ReplicaSyncedOffset(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(freshOffset).To(BeNumerically(">", 0), "the node keeps the offset of its own history")
+			g.Expect(freshSynced).To(BeFalse(), "a node that never connected to its primary copied nothing")
+		})
+	})
 })
