@@ -1,0 +1,29 @@
+internal/redis/replica_sync_test.go
+  s_00d6d1a4b466b8::t_722b6fd716ef82 1-64
+AGENTS.md
+  s_00d6d1a4b466b8::t_78ac5732ca1bb8 286
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_8d8aa993d1384b 22
+internal/redis/self_state.go
+  s_00d6d1a4b466b8::t_3ba28b588ddc65 122-125,131-144,146,150,152-153
+test/integration/redis_helpers_test.go
+  s_00d6d1a4b466b8::t_ab8de357e67a69 14,186-196
+test/integration/replica_link_test.go
+  s_00d6d1a4b466b8::t_026772ecaf6ccc 160-204
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "c44f09ac3b97e4059fe344fea8a454b9f4c3eaf4",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
