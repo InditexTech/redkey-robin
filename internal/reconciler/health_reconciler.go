@@ -380,13 +380,9 @@ func pickPrimaryForReplica(topology []redis.ClusterNode, forgottenID string, ass
 	return best
 }
 
-// meetMissingNodes meets the live pods that are missing from the cluster (the ones the seed does not list
-// and the ones some other node does not list, see podsUnknownToSomeNode), from every in-cluster peer. It
-// reports whether it met any. seedView is what the seed listed and views the view of every node.
-func (hr *HealthReconciler) meetMissingNodes(
-	ctx context.Context, nodes []health.Node, seedAddr string, seedView []redis.ClusterNode,
-	views [][]redis.ClusterNode, password string,
-) bool {
+// seedClusterIPs returns the IPs of the nodes that the seed lists, which are the members of the cluster for the meet
+// below.
+func seedClusterIPs(seedAddr string, seedView []redis.ClusterNode) map[string]struct{} {
 	// The node we queried reports itself in CLUSTER NODES with an empty IP (the
 	// "myself" entry shows ":6379@16379"). If we indexed that empty string, the seed —
 	// which is always a live cluster member — would not be recognized as in-cluster.
@@ -403,9 +399,24 @@ func (hr *HealthReconciler) meetMissingNodes(
 		}
 		clusterIPs[ip] = struct{}{}
 	}
+	return clusterIPs
+}
+
+// meetMissingNodes meets the live pods that are missing from the cluster (the ones the seed does not list
+// and the ones some other node does not list, see podsUnknownToSomeNode, or that list no other node, see
+// isolatedMembers), from every in-cluster peer. It reports whether it met any. seedView is what the seed listed
+// and views the view of every node.
+func (hr *HealthReconciler) meetMissingNodes(
+	ctx context.Context, nodes []health.Node, seedAddr string, seedView []redis.ClusterNode,
+	views [][]redis.ClusterNode, password string,
+) bool {
+	clusterIPs := seedClusterIPs(seedAddr, seedView)
 
 	met := false
 	unknown := podsUnknownToSomeNode(nodes, views, clusterIPs)
+	for ip := range isolatedMembers(nodes, views, clusterIPs) {
+		unknown[ip] = struct{}{}
+	}
 	for i, node := range nodes {
 		ip := extractIP(node.Addr)
 		if i < len(views) && views[i] == nil {
@@ -453,7 +464,8 @@ func liveNodeAddresses(views [][]redis.ClusterNode) map[string]string {
 // read. The seed's view alone cannot tell: a node the others forgot (a persistent pod that came back with
 // another IP, forgotten as stale) is always in its own view, so if it is the seed nobody would meet it
 // again, and the other nodes ignore what an unknown node sends them. A node that lists no other node is
-// not a reader: it is not part of the cluster yet and healing meets it from the seed's view.
+// not a reader: it is not part of the cluster yet and healing meets it from the seed's view, or it is cut off
+// and isolatedMembers finds it.
 func podsUnknownToSomeNode(nodes []health.Node, views [][]redis.ClusterNode, clusterIPs map[string]struct{}) map[string]struct{} {
 	unknown := map[string]struct{}{}
 	for i, reader := range nodes {
@@ -485,6 +497,53 @@ func podsUnknownToSomeNode(nodes []health.Node, views [][]redis.ClusterNode, clu
 		}
 	}
 	return unknown
+}
+
+// isolatedMembers returns the IPs of the live pods that the seed lists but that list no other node (redkey-robin#203).
+// A node that was reset knows only itself, and the rest of the cluster keeps listing it, so no view says that it is cut
+// off: a replica that Robin promotes to an empty primary is reset and then met, and if Robin stops between the two
+// nothing meets it again. A node that does not answer is not one of them, and there is nobody to meet the node from
+// when the seed lists nothing else (the other pods are not in its view, which is for the meet of the missing nodes).
+func isolatedMembers(nodes []health.Node, views [][]redis.ClusterNode, clusterIPs map[string]struct{}) map[string]struct{} {
+	isolated := map[string]struct{}{}
+	if len(clusterIPs) < 2 {
+		return isolated
+	}
+	for i, node := range nodes {
+		ip := extractIP(node.Addr)
+		if _, member := clusterIPs[ip]; !member || i >= len(views) || len(views[i]) == 0 {
+			continue
+		}
+		listsOthers := slices.ContainsFunc(views[i], func(cn redis.ClusterNode) bool {
+			return !strings.Contains(cn.Flags, "myself")
+		})
+		if !listsOthers {
+			isolated[ip] = struct{}{}
+		}
+	}
+	return isolated
+}
+
+// meetIsolatedMembers meets, from every other member, the nodes that the seed lists and that list no other node.
+// It is for the flows that must not meet a node that is not in the cluster yet (see HealMembership): a node that the
+// seed lists is already part of the topology that they work from. It reports whether it met any.
+func (hr *HealthReconciler) meetIsolatedMembers(
+	ctx context.Context, nodes []health.Node, seedAddr string, seedView []redis.ClusterNode,
+	views [][]redis.ClusterNode, password string,
+) bool {
+	clusterIPs := seedClusterIPs(seedAddr, seedView)
+	isolated := isolatedMembers(nodes, views, clusterIPs)
+	met := false
+	for _, node := range nodes {
+		ip := extractIP(node.Addr)
+		if _, ok := isolated[ip]; !ok {
+			continue
+		}
+		hr.logger.Info("Meeting a node that lists no other node from all cluster members", "addr", node.Addr, "ip", ip)
+		hr.meetFromAllPeers(ctx, nodes, clusterIPs, password, ip)
+		met = true
+	}
+	return met
 }
 
 // meetFromAllPeers issues CLUSTER MEET <targetIP> to every in-cluster peer concurrently, each bounded
@@ -758,7 +817,9 @@ func mergeViews(
 //
 // meetMissing MUST be false for the scale-up flow: that flow rebalances slots across all
 // empty masters, so meeting a not-yet-classified empty node here could hand slots to a pod
-// destined to become a replica. Scale-up meets its own new nodes with explicit roles.
+// destined to become a replica. Scale-up meets its own new nodes with explicit roles. A
+// node that the seed already lists and that lists no other node is not new, it is cut off,
+// and it is met in every flow (see isolatedMembers).
 func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.Node, password string, meetMissing, ephemeral bool) (bool, error) {
 	if len(nodes) == 0 {
 		return false, fmt.Errorf("no nodes provided for membership healing")
@@ -906,6 +967,8 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 	met := false
 	if meetMissing {
 		met = hr.meetMissingNodes(ctx, nodes, seedAddr, clusterNodes, views, password)
+	} else {
+		met = hr.meetIsolatedMembers(ctx, nodes, seedAddr, clusterNodes, views, password)
 	}
 
 	// Re-cover slots orphaned by forgetting a slot-owning node (only possible on ephemeral

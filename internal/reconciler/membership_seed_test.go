@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 	"github.com/inditextech/redkey-robin/internal/config"
 	"github.com/inditextech/redkey-robin/internal/health"
 	"github.com/inditextech/redkey-robin/internal/redis"
@@ -117,6 +118,86 @@ func TestHealMembershipDoesNotMeetNorWaitForANodeThatDoesNotAnswer(t *testing.T)
 	if limit := membershipPeerOpTimeout + 2*time.Second; elapsed > limit {
 		t.Errorf("the healing took %s with a hung node, want at most %s", elapsed.Round(100*time.Millisecond), limit)
 	}
+}
+
+// A node that was reset to be promoted to an empty primary keeps its ID and lists only itself, while the seed and the
+// rest of the nodes still list it. If Robin stops before it meets the node nothing does, and the cluster stays split
+// in two views for as long as it lives (redkey-robin#203). The scale-up heals without meeting the pods that are not in
+// the cluster (meetMissing false), and it must meet this one too: the seed already lists it.
+func TestHealMembershipMeetsAMemberThatListsNoOtherNode(t *testing.T) {
+	for _, meetMissing := range []bool{true, false} {
+		t.Run(fmt.Sprintf("meetMissing=%v", meetMissing), func(t *testing.T) {
+			seed, reset := startStubNode(t, seedNodeID), startStubNode(t, victimNodeID)
+			// The seed is reached as localhost so that the node at 127.0.0.1 is not taken for it, since the healing
+			// tells the nodes apart by IP.
+			seed.nodes = fmt.Sprintf("%s :%d@1%d myself,master - 0 0 1 connected 0-16383\n%s %s@1%d master - 0 1 1 connected\n",
+				seedNodeID, seed.port(), seed.port(), victimNodeID, reset.addr(), reset.port())
+			reset.nodes = fmt.Sprintf("%s :%d@1%d myself,master - 0 0 0 connected\n", victimNodeID, reset.port(), reset.port())
+
+			changed, err := fastMembershipHealer().HealMembership(context.Background(),
+				[]health.Node{{Name: "seed", Addr: fmt.Sprintf("localhost:%d", seed.port())}, {Name: "reset", Addr: reset.addr()}},
+				"", meetMissing, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			meets := seed.commandsOf("CLUSTER MEET")
+			if !changed || len(meets) != 1 || meets[0][2] != "127.0.0.1" {
+				t.Errorf("the node that lists no other node was not met from the seed: changed=%v, CLUSTER MEET %v", changed, meets)
+			}
+		})
+	}
+}
+
+// The node that lists its peers is left alone: meeting is for the nodes that are cut off.
+func TestHealMembershipDoesNotMeetAMemberThatListsItsPeers(t *testing.T) {
+	for _, meetMissing := range []bool{true, false} {
+		t.Run(fmt.Sprintf("meetMissing=%v", meetMissing), func(t *testing.T) {
+			seed, peer := startStubNode(t, seedNodeID), startStubNode(t, victimNodeID)
+			seed.nodes = fmt.Sprintf("%s :%d@1%d myself,master - 0 0 1 connected 0-16383\n%s %s@1%d master - 0 1 1 connected\n",
+				seedNodeID, seed.port(), seed.port(), victimNodeID, peer.addr(), peer.port())
+			peer.nodes = fmt.Sprintf("%s :%d@1%d myself,master - 0 0 0 connected\n%s localhost:%d@1%d master - 0 1 1 connected\n",
+				victimNodeID, peer.port(), peer.port(), seedNodeID, seed.port(), seed.port())
+
+			changed, err := fastMembershipHealer().HealMembership(context.Background(),
+				[]health.Node{{Name: "seed", Addr: fmt.Sprintf("localhost:%d", seed.port())}, {Name: "peer", Addr: peer.addr()}},
+				"", meetMissing, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if meets := seed.commandsOf("CLUSTER MEET"); changed || len(meets) > 0 {
+				t.Errorf("a node that lists its peers was met: changed=%v, CLUSTER MEET %v", changed, meets)
+			}
+		})
+	}
+}
+
+// The scale-up heals the membership with meetMissing false because its rebalance would hand slots to a pod that is
+// met without a role: a pod that the seed does not list is not met, even when it lists no other node.
+func TestHealMembershipWithoutMeetMissingDoesNotMeetAPodThatIsNotInTheCluster(t *testing.T) {
+	seed, fresh := startStubNode(t, seedNodeID), startStubNode(t, victimNodeID)
+	seed.nodes = fmt.Sprintf("%s :%d@1%d myself,master - 0 0 1 connected 0-16383\n", seedNodeID, seed.port(), seed.port())
+	fresh.nodes = fmt.Sprintf("%s :%d@1%d myself,master - 0 0 0 connected\n", victimNodeID, fresh.port(), fresh.port())
+
+	changed, err := fastMembershipHealer().HealMembership(context.Background(),
+		[]health.Node{{Name: "seed", Addr: fmt.Sprintf("localhost:%d", seed.port())}, {Name: "fresh", Addr: fresh.addr()}},
+		"", false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if meets := seed.commandsOf("CLUSTER MEET"); changed || len(meets) > 0 {
+		t.Errorf("a pod that is not in the cluster was met: changed=%v, CLUSTER MEET %v", changed, meets)
+	}
+}
+
+func fastMembershipHealer() *HealthReconciler {
+	rc := config.NewRuntimeConfig()
+	rc.SetFromRobinConfig(&redisv1.RobinConfig{Cluster: &redisv1.RobinConfigCluster{ClusterMeetWaitSeconds: intPtr(0)}})
+	return NewHealthReconciler(nil, func(addr, password string) *redis.Client {
+		return redis.NewClient(addr, password)
+	}, rc, slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 
 func TestHealMembershipFailsWhenNoNodeAnswers(t *testing.T) {

@@ -193,7 +193,7 @@ func TestPodsUnknownToSomeNodeIgnoresNodesThatCannotTell(t *testing.T) {
 	views := [][]redis.ClusterNode{
 		viewOf("10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"),
 		nil,                // could not be queried
-		viewOf("10.0.0.3"), // lists no other node: not part of the cluster yet
+		viewOf("10.0.0.3"), // lists no other node: not a reader (isolatedMembers is for the ones that the seed lists)
 		viewOf("10.0.0.4", "10.0.0.1", "10.0.0.2", "10.0.0.3"),
 		viewOf("10.0.0.5"), // not in the seed's view either
 	}
@@ -201,6 +201,85 @@ func TestPodsUnknownToSomeNodeIgnoresNodesThatCannotTell(t *testing.T) {
 
 	if got := podsUnknownToSomeNode(nodes, views, clusterIPs); len(got) != 0 {
 		t.Errorf("unknown = %v, want none: the pod that the seed does not list is for the seed's view to meet", got)
+	}
+}
+
+// A node that was reset lists only itself, while the nodes that listed it before still do: the seed's view cannot
+// tell that it is cut off from the cluster, and nothing else would meet it (redkey-robin#203).
+func TestIsolatedMembersFindsAMemberThatListsNoOtherNode(t *testing.T) {
+	nodes := podsAt("10.0.0.1", "10.0.0.2", "10.0.0.3")
+	views := [][]redis.ClusterNode{
+		viewOf("10.0.0.1", "10.0.0.2", "10.0.0.3"),
+		viewOf("10.0.0.2", "10.0.0.1", "10.0.0.3"),
+		viewOf("10.0.0.3"),
+	}
+
+	got := isolatedMembers(nodes, views, setOf("10.0.0.1", "10.0.0.2", "10.0.0.3"))
+
+	if _, ok := got["10.0.0.3"]; !ok || len(got) != 1 {
+		t.Errorf("isolated = %v, want only 10.0.0.3, which lists no other node", got)
+	}
+}
+
+// There is nobody to meet a node from when the seed lists nothing else, and asking for it would report a change in
+// every cycle, which ends the cycle before the operation in progress can run (redkey-robin#146).
+func TestIsolatedMembersIgnoresWhatNobodyCouldMeetOrCannotTell(t *testing.T) {
+	tests := []struct {
+		name       string
+		nodes      []health.Node
+		views      [][]redis.ClusterNode
+		clusterIPs map[string]struct{}
+	}{
+		{
+			name:       "a cluster of one node",
+			nodes:      podsAt("10.0.0.1"),
+			views:      [][]redis.ClusterNode{viewOf("10.0.0.1")},
+			clusterIPs: setOf("10.0.0.1"),
+		},
+		{
+			name:  "a seed that lists no other node, with the rest of the pods not in its view",
+			nodes: podsAt("10.0.0.1", "10.0.0.2"),
+			views: [][]redis.ClusterNode{
+				viewOf("10.0.0.1"),
+				viewOf("10.0.0.2", "10.0.0.1"),
+			},
+			clusterIPs: setOf("10.0.0.1"),
+		},
+		{
+			name:  "a node that did not answer",
+			nodes: podsAt("10.0.0.1", "10.0.0.2", "10.0.0.3"),
+			views: [][]redis.ClusterNode{
+				viewOf("10.0.0.1", "10.0.0.2", "10.0.0.3"),
+				viewOf("10.0.0.2", "10.0.0.1", "10.0.0.3"),
+				nil,
+			},
+			clusterIPs: setOf("10.0.0.1", "10.0.0.2", "10.0.0.3"),
+		},
+		{
+			name:  "a node that lists no other node and that the seed does not list",
+			nodes: podsAt("10.0.0.1", "10.0.0.2", "10.0.0.3"),
+			views: [][]redis.ClusterNode{
+				viewOf("10.0.0.1", "10.0.0.2"),
+				viewOf("10.0.0.2", "10.0.0.1"),
+				viewOf("10.0.0.3"),
+			},
+			clusterIPs: setOf("10.0.0.1", "10.0.0.2"),
+		},
+		{
+			name:  "every node lists the others",
+			nodes: podsAt("10.0.0.1", "10.0.0.2", "10.0.0.3"),
+			views: [][]redis.ClusterNode{
+				viewOf("10.0.0.1", "10.0.0.2", "10.0.0.3"),
+				viewOf("10.0.0.2", "10.0.0.1", "10.0.0.3"),
+				viewOf("10.0.0.3", "10.0.0.1", "10.0.0.2"),
+			},
+			clusterIPs: setOf("10.0.0.1", "10.0.0.2", "10.0.0.3"),
+		},
+	}
+	for _, tc := range tests {
+		if got := isolatedMembers(tc.nodes, tc.views, tc.clusterIPs); len(got) != 0 {
+			t.Errorf("%s: isolated = %v, want none", tc.name, got)
+		}
 	}
 }
 
