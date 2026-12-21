@@ -59,7 +59,8 @@ type MigrationTask struct {
 }
 
 // Terminal reports whether the task is over: the only states redis-cli waits for are completed and canceled, and a
-// task that failed is retried by Redis, so it is still running.
+// task that failed is retried by the node that imports it, so it is still running. The retry is that node's: when it
+// restarted it lost the task and nothing retries the one that its source keeps (see OrphanMigrations).
 func (t MigrationTask) Terminal() bool {
 	return t.State == "completed" || t.State == "canceled"
 }

@@ -7,6 +7,7 @@ package reconciler
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -99,17 +100,58 @@ func migrationPeerGone(task redis.MigrationTask, view []redis.ClusterNode) bool 
 	return peer == nil || hasAnyFlag(peer.Flags, "fail", "fail?", "noaddr")
 }
 
+// orphanReport is what Sweep read from one node: the tasks it reports and, when it reports any, its view of the cluster.
+// read is false when the node did not answer, which says nothing about it.
+type orphanReport struct {
+	tasks []redis.MigrationTask
+	view  []redis.ClusterNode
+	read  bool
+}
+
+// migrationLostByPeer reports whether a migration that failed has been lost by its destination: the node it migrates
+// to is alive, answered, and lists no task with its ID (redkey-robin#207). The node that imports retries a task, and
+// the tasks live in memory: a destination that restarted (a persistent pod comes back with its data and its node ID,
+// not with its tasks) has none, so nothing retries the one that the source keeps, which stays `failed` with no retries
+// for ever and takes the rebalance for a migration in progress. reports are by the address clients reach a node at.
+// Only a migration that failed is judged: an import retries by itself, and a task in any other state is running.
+func migrationLostByPeer(task redis.MigrationTask, view []redis.ClusterNode, reports map[string]*orphanReport) bool {
+	if task.Operation != "migrate" || task.State != "failed" {
+		return false
+	}
+	for i := range view {
+		if view[i].ID != task.Dest {
+			continue
+		}
+		if hasAnyFlag(view[i].Flags, "fail", "fail?", "noaddr", "handshake") {
+			return false // gone, which migrationPeerGone says
+		}
+		peer, ok := reports[clientAddress(view[i])]
+		if !ok || !peer.read {
+			return false
+		}
+		return !slices.ContainsFunc(peer.tasks, func(t redis.MigrationTask) bool { return t.ID == task.ID })
+	}
+	return false
+}
+
 // due records which open tasks the node at addr reports at now with their other end gone, and returns those whose
 // other end has been gone for at least the limit. A task whose other end is back, or that is over or no longer
 // reported, is forgotten.
 func (o *OrphanMigrations) due(now time.Time, addr string, tasks []redis.MigrationTask, view []redis.ClusterNode) []redis.MigrationTask {
+	return o.dueWhere(now, addr, tasks, func(t redis.MigrationTask) bool { return migrationPeerGone(t, view) })
+}
+
+// dueWhere is due with the judgement of whether the other end of a task is gone.
+func (o *OrphanMigrations) dueWhere(
+	now time.Time, addr string, tasks []redis.MigrationTask, gone func(redis.MigrationTask) bool,
+) []redis.MigrationTask {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	previous := o.peerGoneSince[addr]
 	current := map[string]time.Time{}
 	var due []redis.MigrationTask
 	for _, t := range tasks {
-		if t.Terminal() || !migrationPeerGone(t, view) {
+		if t.Terminal() || !gone(t) {
 			continue
 		}
 		since, ok := previous[t.ID]
@@ -144,15 +186,17 @@ func (o *OrphanMigrations) forgetOthers(addrs []string) {
 	}
 }
 
-// Sweep reads the slot migration tasks and the cluster view of every node at addrs, all at once, and cancels on each
-// node the tasks whose other end has been gone for the limit. It returns the tasks it cancelled. A node that does not
-// answer, or that has no atomic slot migration (Redis before 8.4), is skipped.
+// Sweep reads the slot migration tasks and the cluster view of every node at addrs, all at once, and then cancels on
+// each node the tasks whose other end has been gone for the limit, or that their destination lost. It returns the
+// tasks it cancelled. A node that does not answer, or that has no atomic slot migration (Redis before 8.4), is
+// skipped. The nodes are read before any is judged because a migration that failed is judged against the tasks of its
+// destination.
 func (o *OrphanMigrations) Sweep(ctx context.Context, addrs []string, password string) []redis.MigrationTask {
 	o.forgetOthers(addrs)
 	var (
-		mu        sync.Mutex
-		cancelled []redis.MigrationTask
-		wg        sync.WaitGroup
+		mu      sync.Mutex
+		reports = make(map[string]*orphanReport, len(addrs))
+		wg      sync.WaitGroup
 	)
 	for _, addr := range addrs {
 		wg.Go(func() {
@@ -165,29 +209,61 @@ func (o *OrphanMigrations) Sweep(ctx context.Context, addrs []string, password s
 				o.logger.Debug("Cannot read the slot migration tasks of a node", "addr", addr, "error", err)
 				return
 			}
-			if len(tasks) == 0 {
-				o.due(time.Now(), addr, nil, nil)
-				return
-			}
-			view, err := c.GetClusterNodes(nodeCtx)
-			if err != nil {
-				o.logger.Debug("Cannot read the cluster view of a node", "addr", addr, "error", err)
-				return
-			}
-			for _, t := range o.due(time.Now(), addr, tasks, view) {
-				if err := c.ClusterMigrationCancel(nodeCtx, t.ID); err != nil {
-					o.logger.Warn("Failed to cancel an orphan slot migration task", "addr", addr, "task", t.ID, "error", err)
-					continue
+			report := &orphanReport{tasks: tasks, read: true}
+			if len(tasks) > 0 {
+				if report.view, err = c.GetClusterNodes(nodeCtx); err != nil {
+					o.logger.Debug("Cannot read the cluster view of a node", "addr", addr, "error", err)
+					report.view = nil
 				}
-				o.logger.Warn("Cancelled a slot migration task whose other end is gone",
-					"addr", addr, "task", t.ID, "operation", t.Operation, "slots", t.Slots, "state", t.State,
-					"source", t.Source, "dest", t.Dest, "retries", t.Retries, "lastError", t.LastError, "goneFor", o.limit)
-				mu.Lock()
-				cancelled = append(cancelled, t)
-				mu.Unlock()
 			}
+			mu.Lock()
+			reports[addr] = report
+			mu.Unlock()
 		})
 	}
 	wg.Wait()
+
+	var cancelled []redis.MigrationTask
+	for _, addr := range addrs {
+		report, ok := reports[addr]
+		if !ok {
+			continue
+		}
+		if len(report.tasks) == 0 {
+			o.due(time.Now(), addr, nil, nil)
+			continue
+		}
+		if report.view == nil {
+			continue
+		}
+		gone := func(t redis.MigrationTask) bool {
+			return migrationPeerGone(t, report.view) || migrationLostByPeer(t, report.view, reports)
+		}
+		due := o.dueWhere(time.Now(), addr, report.tasks, gone)
+		if len(due) == 0 {
+			continue
+		}
+		cancelled = append(cancelled, o.cancel(ctx, addr, password, due)...)
+	}
+	return cancelled
+}
+
+// cancel cancels the tasks on the node at addr and returns the ones it cancelled.
+func (o *OrphanMigrations) cancel(ctx context.Context, addr, password string, tasks []redis.MigrationTask) []redis.MigrationTask {
+	nodeCtx, stop := context.WithTimeout(ctx, orphanMigrationReadTimeout)
+	defer stop()
+	c := o.connect(addr, password)
+	defer func() { _ = c.Close() }()
+	var cancelled []redis.MigrationTask
+	for _, t := range tasks {
+		if err := c.ClusterMigrationCancel(nodeCtx, t.ID); err != nil {
+			o.logger.Warn("Failed to cancel an orphan slot migration task", "addr", addr, "task", t.ID, "error", err)
+			continue
+		}
+		o.logger.Warn("Cancelled a slot migration task whose other end is gone or lost it",
+			"addr", addr, "task", t.ID, "operation", t.Operation, "slots", t.Slots, "state", t.State,
+			"source", t.Source, "dest", t.Dest, "retries", t.Retries, "lastError", t.LastError, "goneFor", o.limit)
+		cancelled = append(cancelled, t)
+	}
 	return cancelled
 }

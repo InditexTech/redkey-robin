@@ -218,3 +218,64 @@ var _ = Describe("Slot migration tasks whose source is gone (real Redis)", Label
 		expectDrained(ctx, a, c, b)
 	})
 })
+
+// A destination that restarts loses the import task, which lives in memory, and the migration that its source keeps
+// stays `failed` with no retries for ever: Robin took it for a migration in progress and refused every rebalance, for
+// 16 minutes in a chaos soak (redkey-robin#207). The sweep cancels it, on the source, once the destination has not
+// listed it for the limit, and leaves alone the tasks that the destination does list.
+var _ = Describe("A slot migration whose destination lost it (real Redis)", Label("redis"), func() {
+	ctx := context.Background()
+
+	It("cancels the failed migration of the source and the drain that is retried finishes", func() {
+		requireRedisBinaries()
+		a := startUpgradeServer("a", false, "enable-debug-command yes")
+		b := startUpgradeServer("b", false, "enable-debug-command yes")
+		c := startUpgradeServer("c", false, "enable-debug-command yes")
+		formRedisCluster(ctx, a, b, c)
+		writeRedisKeys(ctx, a, asmKeys)
+		servers := map[string]*redisServer{a.id(ctx): a, b.id(ctx): b, c.id(ctx): c}
+
+		// A drain of b whose redis-cli is cut short, as when Robin restarts: the task stays open at the handoff.
+		stallHandoff(ctx, b, true)
+		Expect(drainWithDeadline(ctx, a, c, b, 5*time.Second)).To(HaveOccurred())
+		var task redis.MigrationTask
+		Eventually(func(g Gomega) {
+			tasks, err := b.client().ClusterMigrationTasks(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			for _, t := range tasks {
+				if t.Operation == "migrate" && !t.Terminal() {
+					task = t
+				}
+			}
+			g.Expect(task.ID).NotTo(BeEmpty(), "b has no migration in progress")
+		}).WithTimeout(30 * time.Second).WithPolling(time.Second).Should(Succeed())
+		dest := servers[task.Dest]
+		Expect(dest).NotTo(BeNil(), "the destination of the task is not one of the nodes")
+
+		// The destination restarts on its volume, with its ID and without its tasks.
+		dest.stop()
+		dest.start()
+		waitRedisConverged(ctx, a, b, c)
+		Eventually(func(g Gomega) {
+			tasks, err := b.client().ClusterMigrationTasks(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(tasks).To(ContainElement(SatisfyAll(HaveField("ID", task.ID), HaveField("State", "failed"))))
+		}).WithTimeout(30 * time.Second).WithPolling(time.Second).Should(Succeed())
+		lost, err := dest.client().ClusterMigrationTasks(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(lost).To(BeEmpty(), "the restarted destination remembers no task")
+
+		sweeper := reconciler.NewOrphanMigrations(3*time.Second, nil)
+		var cancelled []redis.MigrationTask
+		Eventually(func() []redis.MigrationTask {
+			cancelled = append(cancelled, sweeper.Sweep(ctx, []string{a.addr(), b.addr(), c.addr()}, "")...)
+			return cancelled
+		}).WithTimeout(30 * time.Second).WithPolling(time.Second).ShouldNot(BeEmpty())
+		Expect(cancelled).To(HaveLen(1))
+		Expect(cancelled[0].ID).To(Equal(task.ID))
+
+		// Nothing is left open, so the drain that the operation retries is not refused, and no key is lost.
+		stallHandoff(ctx, b, false)
+		expectDrained(ctx, a, c, b)
+	})
+})
