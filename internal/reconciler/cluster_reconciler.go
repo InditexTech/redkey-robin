@@ -40,10 +40,15 @@ type ClusterReconciler struct {
 	// the extra pods that Robin met into the cluster for it (see recordMetExtra).
 	metExtraConfig string
 	metExtraIDs    map[string]struct{}
-	// upgradeBlock is the reason the rolling upgrade was blocked for in the last cycle, so that a block is logged
-	// as an error once and not in every cycle while it lasts.
-	upgradeBlock string
-	orphans      *OrphanMigrations
+	// upgradeBlock is the reason the rolling upgrade was blocked for in the last cycle, upgradeBlockSince when the
+	// block began (it goes on while the upgrade stays blocked, whatever the reason) and upgradeBlockEscalated whether
+	// it was already logged as an error, so that it is logged once and not in every cycle while it lasts (see
+	// noteUpgradeBlock). now is the clock, which the tests replace.
+	upgradeBlock          string
+	upgradeBlockSince     time.Time
+	upgradeBlockEscalated bool
+	now                   func() time.Time
+	orphans               *OrphanMigrations
 	// waitReason is what the operation waited for, or was blocked by, in the cycle that runs (see waitReason).
 	waitReason waitReason
 }
@@ -76,6 +81,7 @@ func NewClusterReconciler(c client.Client, clusterName, namespace string, runtim
 		logger:           logger,
 		healthReconciler: healthReconciler,
 		orphans:          NewOrphanMigrations(orphanMigrationLimit, logger),
+		now:              time.Now,
 	}
 }
 
