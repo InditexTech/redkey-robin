@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -180,6 +181,17 @@ func (s *redisServer) stop() {
 		}
 	}).WithTimeout(redisStartupTimeout).Should(BeTrue(), "%s did not shut down, log:\n%s", s.name, s.log())
 	s.cmd = nil
+}
+
+// masterReplOffset returns the master_repl_offset of the node, read from its INFO replication.
+func masterReplOffset(ctx context.Context, s *redisServer) int64 {
+	GinkgoHelper()
+	c := goredis.NewClient(&goredis.Options{Addr: s.addr()})
+	defer func() { _ = c.Close() }()
+	info, err := c.Info(ctx, "replication").Result()
+	Expect(err).NotTo(HaveOccurred())
+	offset, _ := strconv.ParseInt(redis.ParseInfoAll(info)["master_repl_offset"], 10, 64)
+	return offset
 }
 
 func (s *redisServer) log() string {

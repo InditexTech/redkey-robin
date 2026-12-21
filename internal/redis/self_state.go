@@ -119,21 +119,36 @@ func (c *Client) ClusterFailover(ctx context.Context) error {
 }
 
 // ReplicaSyncedOffset returns the replication offset a replica has processed and whether it holds a
-// complete copy of its primary's dataset: it is not loading a full synchronization and has
-// processed some of the stream. A replica attached moments ago that has not finished its first full
-// synchronization holds no usable data even though it is listed as a replica.
+// complete copy of its primary's dataset: it is not loading a full synchronization, it has
+// processed some of the stream, and it has been connected to its primary. A replica attached moments ago
+// that has not finished its first full synchronization holds no usable data even though it is listed as
+// a replica.
 func (c *Client) ReplicaSyncedOffset(ctx context.Context) (int64, bool, error) {
 	info, err := c.client.Info(ctx, "replication").Result()
 	if err != nil {
 		return 0, false, fmt.Errorf("INFO replication on %s: %w", c.addr, err)
 	}
-	fields := ParseInfoAll(info)
+	offset, synced := replicaSyncState(ParseInfoAll(info))
+	return offset, synced, nil
+}
+
+// replicaSyncState reads the INFO replication fields of a node: the offset a replica has processed and whether
+// it holds a complete copy of its primary's dataset.
+//
+// A replica that was pointed at a primary and has never been connected to it has not copied anything from it,
+// but it can look synchronized: it is not loading anything (it is still connecting, or the primary died before the
+// transfer started) and, if it was a primary before, it keeps its own replication offset, which is not comparable
+// with the one of a real replica. Redis reports it as `master_link_down_since_seconds:-1`, which is what it
+// uses itself to never elect such a replica; a replica that lost its link has the time that it has been down,
+// and one that is connected has no such field (redkey-robin#200).
+func replicaSyncState(fields map[string]string) (offset int64, synced bool) {
 	if fields["role"] != replicaRole {
-		return 0, false, nil
+		return 0, false
 	}
 	offset, err := strconv.ParseInt(fields["slave_repl_offset"], 10, 64)
 	if err != nil {
-		return 0, false, nil
+		return 0, false
 	}
-	return offset, fields["master_sync_in_progress"] != "1" && offset > 0, nil
+	neverConnected := fields["master_link_status"] != "up" && fields["master_link_down_since_seconds"] == "-1"
+	return offset, fields["master_sync_in_progress"] != "1" && offset > 0 && !neverConnected
 }
