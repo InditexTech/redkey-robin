@@ -274,8 +274,26 @@ func (cr *ClusterReconciler) applyInPlaceChanges(ctx context.Context, config *re
 
 // handleNew ensures Kubernetes objects exist and transitions to Initializing.
 func (cr *ClusterReconciler) handleNew(ctx context.Context, config *redisv1.RedkeyConfig) (reconcileSchedule, error) {
-	// New cluster with 0 primaries: nothing to create, mark Applied immediately.
 	if config.Spec.Primaries == 0 {
+		// A config with no previous one that asks for 0 primaries is not always for a cluster that was never created:
+		// the lookahead of the scale to zero marks as Superseded the config that was starting and then starts this
+		// one, and when that second write fails the next cycle no longer has a config to supersede, so this one is
+		// selected as any other with nothing before it. Objects that exist are the ones of that config, and are
+		// deleted by the scale to zero (redkey-robin#160).
+		exists, err := kubernetes.ClusterObjectsExist(ctx, cr.client, cr.clusterName, cr.namespace)
+		if err != nil {
+			return reconcileAfterInterval, fmt.Errorf("checking the cluster objects of a zero-primary config: %w", err)
+		}
+		if exists {
+			cr.logger.Info("Config with 0 primaries and no previous config, but the cluster objects exist: scaling to zero",
+				"config", config.Name)
+			if err := cr.updateClusterStatus(ctx, config, redisv1.ClusterStatusScalingToZero); err != nil {
+				return reconcileAfterInterval, err
+			}
+			return reconcileImmediately, nil
+		}
+
+		// New cluster with 0 primaries: nothing to create, mark Applied immediately.
 		cr.logger.Info("New cluster with 0 primaries, marking config as Applied", "config", config.Name)
 		config.Status.Status = redisv1.ClusterStatusReady
 		config.Status.Nodes = map[string]*redisv1.RedisNode{}
@@ -490,6 +508,12 @@ func (cr *ClusterReconciler) formCluster(ctx context.Context, config *redisv1.Re
 
 // handleReady performs a health check on the ready cluster.
 func (cr *ClusterReconciler) handleReady(ctx context.Context, config *redisv1.RedkeyConfig, previousConfig *redisv1.RedkeyConfig) (reconcileSchedule, error) {
+	// A cluster scaled to zero has no pods: there is nothing to check, and looking for them logged an ERROR in every
+	// cycle until the operator removed Robin (redkey-robin#160).
+	if config.Spec.Primaries == 0 {
+		return reconcileAfterInterval, nil
+	}
+
 	// Build the health node list from current K8s pod state.
 	nodes, err := cr.buildHealthNodes(ctx, config)
 	if err != nil {

@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -95,6 +96,96 @@ func TestClusterReconciler_HandleNew_CreatesObjectsAndSetsInitializing(t *testin
 	}
 	if fetched.Status.Status != redisv1.ClusterStatusInitializing {
 		t.Fatalf("expected status Initializing, got '%s'", fetched.Status.Status)
+	}
+}
+
+func zeroPrimaryConfig() *redisv1.RedkeyConfig {
+	cfg := testClusterConfig("")
+	cfg.Spec.Primaries = 0
+	return cfg
+}
+
+// redkey-robin#160: a config with no previous one that asks for 0 primaries is a cluster that was never created, unless the
+// lookahead of the scale to zero superseded the config that created the objects and failed to start this one.
+func TestClusterReconciler_HandleNew_ZeroPrimariesWithoutObjectsIsAppliedAtOnce(t *testing.T) {
+	cfg := zeroPrimaryConfig()
+	fakeClient := fake.NewClientBuilder().WithScheme(clusterTestScheme).WithObjects(testOwnerCluster(), cfg).
+		WithStatusSubresource(&redisv1.RedkeyConfig{}).Build()
+	cr := NewClusterReconciler(fakeClient, "test-cluster", "default", config.NewRuntimeConfig())
+
+	if _, err := cr.ReconcileCluster(context.Background(), cfg, nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var fetched redisv1.RedkeyConfig
+	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: "test-config", Namespace: "default"}, &fetched); err != nil {
+		t.Fatal(err)
+	}
+	if fetched.Status.ConfigPhase != redisv1.ConfigPhaseApplied || fetched.Status.Status != redisv1.ClusterStatusReady {
+		t.Fatalf("the config is %s/%s, want Applied/Ready", fetched.Status.ConfigPhase, fetched.Status.Status)
+	}
+}
+
+func TestClusterReconciler_HandleNew_ZeroPrimariesWithObjectsScalesToZero(t *testing.T) {
+	cfg := zeroPrimaryConfig()
+	leftovers := []client.Object{
+		makeStatefulSet(6),
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"}},
+	}
+	fakeClient := fake.NewClientBuilder().WithScheme(clusterTestScheme).
+		WithObjects(append([]client.Object{testOwnerCluster(), cfg}, leftovers...)...).
+		WithStatusSubresource(&redisv1.RedkeyConfig{}).Build()
+	cr := NewClusterReconciler(fakeClient, "test-cluster", "default", config.NewRuntimeConfig())
+	ctx := context.Background()
+
+	schedule, err := cr.ReconcileCluster(ctx, cfg, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if schedule != reconcileImmediately {
+		t.Fatalf("schedule = %v, want the scale to zero to start at once", schedule)
+	}
+	var fetched redisv1.RedkeyConfig
+	if err := fakeClient.Get(ctx, types.NamespacedName{Name: "test-config", Namespace: "default"}, &fetched); err != nil {
+		t.Fatal(err)
+	}
+	if fetched.Status.Status != redisv1.ClusterStatusScalingToZero || fetched.Status.ConfigPhase == redisv1.ConfigPhaseApplied {
+		t.Fatalf("the config is %s/%s, want it ScalingToZero and not Applied", fetched.Status.ConfigPhase, fetched.Status.Status)
+	}
+
+	// The next cycle deletes what the first config created and applies this one.
+	if _, err := cr.ReconcileCluster(ctx, &fetched, nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	exists, err := kubernetes.ClusterObjectsExist(ctx, fakeClient, "test-cluster", "default")
+	if err != nil || exists {
+		t.Fatalf("the cluster objects still exist (error %v)", err)
+	}
+	if err := fakeClient.Get(ctx, types.NamespacedName{Name: "test-config", Namespace: "default"}, &fetched); err != nil {
+		t.Fatal(err)
+	}
+	if fetched.Status.ConfigPhase != redisv1.ConfigPhaseApplied || fetched.Status.Status != redisv1.ClusterStatusReady {
+		t.Fatalf("the config is %s/%s, want Applied/Ready", fetched.Status.ConfigPhase, fetched.Status.Status)
+	}
+}
+
+// A cluster scaled to zero has no pods to check: Robin logged `no pods found for cluster health check` as an ERROR in every
+// cycle until the operator removed it.
+func TestClusterReconciler_HandleReady_ZeroPrimariesHasNothingToCheck(t *testing.T) {
+	cfg := zeroPrimaryConfig()
+	cfg.Status.ConfigPhase = redisv1.ConfigPhaseApplied
+	cfg.Status.Status = redisv1.ClusterStatusReady
+	fakeClient := fake.NewClientBuilder().WithScheme(clusterTestScheme).WithObjects(testOwnerCluster(), cfg).
+		WithStatusSubresource(&redisv1.RedkeyConfig{}).Build()
+	cr := NewClusterReconciler(fakeClient, "test-cluster", "default", config.NewRuntimeConfig())
+
+	schedule, err := cr.ReconcileCluster(context.Background(), cfg, nil)
+	if err != nil {
+		t.Fatalf("a cluster scaled to zero has nothing to check, got: %v", err)
+	}
+	if schedule != reconcileAfterInterval {
+		t.Fatalf("schedule = %v, want the regular interval", schedule)
 	}
 }
 

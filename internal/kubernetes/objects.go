@@ -208,6 +208,27 @@ func StatefulSetExists(ctx context.Context, c client.Client, clusterName, namesp
 	return true, nil
 }
 
+// ClusterObjectsExist reports whether any of the objects that Robin creates for a cluster (the StatefulSet, the
+// headless Service, the ConfigMap and the PodDisruptionBudget) exists. The PVCs are not looked at: a persistent
+// cluster keeps them after a scale to zero on purpose.
+func ClusterObjectsExist(ctx context.Context, c client.Client, clusterName, namespace string) (bool, error) {
+	for _, obj := range []client.Object{
+		&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: namespace}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: namespace}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: namespace}},
+		&policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: clusterName + "-pdb", Namespace: namespace}},
+	} {
+		err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+		if err == nil {
+			return true, nil
+		}
+		if !errors.IsNotFound(err) {
+			return false, fmt.Errorf("getting %T %s: %w", obj, obj.GetName(), err)
+		}
+	}
+	return false, nil
+}
+
 // DeleteStatefulSet deletes the cluster's StatefulSet. It is used by fast scaling, which
 // wipes and recreates the StatefulSet. Missing StatefulSets are treated as success.
 func DeleteStatefulSet(ctx context.Context, c client.Client, clusterName, namespace string) error {

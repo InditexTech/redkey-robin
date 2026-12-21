@@ -13,6 +13,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -889,6 +890,38 @@ func TestStatefulSetExists(t *testing.T) {
 	}
 	if missing {
 		t.Fatal("expected missing StatefulSet to not exist")
+	}
+}
+
+func TestClusterObjectsExist(t *testing.T) {
+	meta := func(name string) metav1.ObjectMeta { return metav1.ObjectMeta{Name: name, Namespace: "default"} }
+	cases := map[string]struct {
+		objects []client.Object
+		want    bool
+	}{
+		"nothing":     {nil, false},
+		"StatefulSet": {[]client.Object{&appsv1.StatefulSet{ObjectMeta: meta("test-cluster")}}, true},
+		"Service":     {[]client.Object{&corev1.Service{ObjectMeta: meta("test-cluster")}}, true},
+		"ConfigMap":   {[]client.Object{&corev1.ConfigMap{ObjectMeta: meta("test-cluster")}}, true},
+		"PDB":         {[]client.Object{&policyv1.PodDisruptionBudget{ObjectMeta: meta("test-cluster-pdb")}}, true},
+		"another cluster's objects": {[]client.Object{
+			&appsv1.StatefulSet{ObjectMeta: meta("other")}, &corev1.Service{ObjectMeta: meta("other")},
+		}, false},
+		"only a PVC (kept after a scale to zero)": {[]client.Object{
+			&corev1.PersistentVolumeClaim{ObjectMeta: meta("data-test-cluster-0")},
+		}, false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			fakeClient := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(tc.objects...).Build()
+			got, err := ClusterObjectsExist(context.Background(), fakeClient, "test-cluster", "default")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("ClusterObjectsExist = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

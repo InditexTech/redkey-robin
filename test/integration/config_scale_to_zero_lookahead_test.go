@@ -154,6 +154,24 @@ var _ = Describe("Scale-to-zero lookahead (integration)", func() {
 		expectClusterObjectsGone()
 	})
 
+	// redkey-robin#160: the lookahead marks the config that was starting as Superseded and then starts the
+	// scale-to-zero. When that second write fails (a conflict), the next cycle finds the first config terminal, no
+	// config to supersede and no previous Applied one, and the scale-to-zero was applied as a cluster that was never
+	// created: no objects were deleted. This is the state it leaves, without depending on the conflict.
+	It("finishes a scale-to-zero whose lookahead had already superseded the first config", func() {
+		scalingOwner(3, 0, nil)
+		createPlaceholderClusterObjects()
+
+		createAndSetPhase(newConfig("lookahead-left-1", 1, 3, 0), redisv1.ConfigPhaseSuperseded)
+		createAndSetPhase(newConfig("lookahead-left-2", 2, 0, 0), redisv1.ConfigPhasePending)
+
+		startScalingReconciler()
+
+		expectConfigPhase("lookahead-left-2", redisv1.ConfigPhaseApplied)
+		expectConfigStatus("lookahead-left-2", redisv1.ClusterStatusReady)
+		expectClusterObjectsGone()
+	})
+
 	It("does not abandon an in-progress config on a storage cluster that keeps its PVCs", func() {
 		scalingOwner(3, 1, nil)
 		createPlaceholderClusterObjects()
