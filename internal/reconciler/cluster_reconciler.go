@@ -414,7 +414,7 @@ func (cr *ClusterReconciler) handleConfiguring(ctx context.Context, config *redi
 
 	// Update node topology in status
 	if err := cr.updateNodeStatus(ctx, config, nodes); err != nil {
-		cr.logger.Error("Failed to update node status", "error", err)
+		logCycleError(ctx, cr.logger, "Failed to update node status", err)
 		// Non-critical, continue
 	}
 
@@ -433,7 +433,7 @@ func (cr *ClusterReconciler) handleConfiguring(ctx context.Context, config *redi
 func (cr *ClusterReconciler) formCluster(ctx context.Context, config *redisv1.RedkeyConfig, nodes []*redis.Node) bool {
 	// Step 1: Meet all nodes
 	if err := cr.meetNodes(ctx, nodes); err != nil {
-		cr.logger.Error("Failed to meet nodes", "error", err)
+		cr.retryLater(ctx, "Failed to meet nodes, will retry", err)
 		return false
 	}
 
@@ -475,7 +475,7 @@ func (cr *ClusterReconciler) formCluster(ctx context.Context, config *redisv1.Re
 			}
 			return false
 		}
-		cr.logger.Error("Failed to assign slots", "error", err)
+		cr.retryLater(ctx, "Failed to assign slots, will retry", err)
 		return false
 	}
 
@@ -501,7 +501,7 @@ func (cr *ClusterReconciler) formCluster(ctx context.Context, config *redisv1.Re
 	// Step 4: Verify cluster state
 	clusterOK, err := cr.verifyCluster(ctx, nodes[0], nodes)
 	if err != nil {
-		cr.logger.Error("Failed to verify cluster", "error", err)
+		cr.retryLater(ctx, "Failed to verify cluster, will retry", err)
 		return false
 	}
 	if !clusterOK {
@@ -1045,7 +1045,7 @@ func (cr *ClusterReconciler) getOwner(ctx context.Context) (*redisv1.Redkey, err
 func (cr *ClusterReconciler) getPassword(ctx context.Context, config *redisv1.RedkeyConfig) string {
 	password, err := kubernetes.GetRedisPassword(ctx, cr.client, config.Spec.Auth.SecretName, cr.namespace)
 	if err != nil {
-		cr.logger.Error("Failed to read auth secret, proceeding without password", "error", err)
+		logCycleError(ctx, cr.logger, "Failed to read auth secret, proceeding without password", err)
 		return ""
 	}
 	return password

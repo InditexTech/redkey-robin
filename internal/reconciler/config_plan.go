@@ -75,8 +75,8 @@ func (r *Reconciler) selectConfig(ctx context.Context) (previousConfig *redisv1.
 		)
 		for _, cfg := range lookahead.Superseded {
 			if err := r.markConfigSuperseded(ctx, cfg); err != nil {
-				r.logger.Error("Failed to mark config as Superseded, retrying scale-to-zero lookahead on next cycle",
-					"name", cfg.Name, "error", err)
+				logCycleError(ctx, r.logger.With("name", cfg.Name),
+					"Failed to mark config as Superseded, retrying scale-to-zero lookahead on next cycle", err)
 				return nil, nil, false, err
 			}
 		}
@@ -154,8 +154,7 @@ func (r *Reconciler) initConfigPhase(ctx context.Context, cfg *redisv1.RedkeyCon
 func (r *Reconciler) applySupersedingStatus(ctx context.Context, sr SupersedingResult) *redisv1.RedkeyConfig {
 	for _, cfg := range sr.Superseded {
 		if err := r.markConfigSuperseded(ctx, cfg); err != nil {
-			r.logger.Error("Failed to mark config as Superseded, falling back",
-				"name", cfg.Name, "error", err)
+			logCycleError(ctx, r.logger.With("name", cfg.Name), "Failed to mark config as Superseded, falling back", err)
 			// This config could not be superseded — use it as the active config.
 			return cfg
 		}
