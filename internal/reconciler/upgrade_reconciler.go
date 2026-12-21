@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 	"github.com/inditextech/redkey-robin/internal/kubernetes"
@@ -427,6 +428,44 @@ func (cr *ClusterReconciler) handleUpgradeScalingUp(ctx context.Context, config 
 	return reconcileImmediately, nil
 }
 
+// upgradeBlockEscalation is how long the rolling upgrade has to stay blocked before the block is logged as an error.
+// The planner refuses to act on a state that it cannot account for, and the state that a failover leaves for a moment
+// (the shard that a pod belonged to is now served by another) is one of them, which the next snapshot resolves: a
+// failover completes in about 15 to 20 s with the default cluster-node-timeout. An error is for what someone has to
+// look at (redkey-robin#204).
+const upgradeBlockEscalation = time.Minute
+
+// noteUpgradeBlock logs the reason the rolling upgrade is blocked for, or notes that it is not (reason is empty). A
+// block is logged as a warning when it begins and, once, as an error when it has lasted upgradeBlockEscalation, and not
+// in every cycle while it lasts. The time is counted from the cycle in which the upgrade became blocked, so a reason
+// that changes while it stays blocked does not start it again, and it is logged again at the level that it has reached.
+func (cr *ClusterReconciler) noteUpgradeBlock(reason string) {
+	if reason == "" {
+		cr.upgradeBlock, cr.upgradeBlockSince, cr.upgradeBlockEscalated = "", time.Time{}, false
+		return
+	}
+	now := time.Now
+	if cr.now != nil {
+		now = cr.now
+	}
+	if cr.upgradeBlockSince.IsZero() {
+		cr.upgradeBlockSince = now()
+	}
+	lasted := now().Sub(cr.upgradeBlockSince)
+	changed := reason != cr.upgradeBlock
+	cr.upgradeBlock = reason
+	switch {
+	case lasted >= upgradeBlockEscalation && (changed || !cr.upgradeBlockEscalated):
+		cr.upgradeBlockEscalated = true
+		cr.logger.Error("Rolling upgrade: blocked, the upgrade cannot continue safely",
+			"reason", reason, "blockedFor", lasted.Round(time.Second))
+	case changed:
+		cr.logger.Warn("Rolling upgrade: blocked, waiting to see if the next snapshot resolves it", "reason", reason)
+	default:
+		cr.logger.Debug("Rolling upgrade: still blocked", "reason", reason, "blockedFor", lasted.Round(time.Second))
+	}
+}
+
 // handleUpgradeShards runs one step of the shard-by-shard upgrade engine.
 func (cr *ClusterReconciler) handleUpgradeShards(ctx context.Context, config *redisv1.RedkeyConfig) (reconcileSchedule, error) {
 	if config.Status.Substatus.Status == redisv1.SubstatusUpgradeRollingUpdate {
@@ -452,19 +491,13 @@ func (cr *ClusterReconciler) handleUpgradeShards(ctx context.Context, config *re
 	}, &upgradeEnv{cr: cr, config: config})
 
 	res, err := engine.Step(ctx)
-	block := cr.upgradeBlock
-	cr.upgradeBlock = res.Blocked
+	cr.noteUpgradeBlock(res.Blocked)
 	switch {
 	case err != nil:
 		cr.retryLater(ctx, "Rolling upgrade: step failed, will retry", err)
 		return reconcileAfterWaitInterval, nil
 	case res.Blocked != "":
 		cr.waitReason = waitReason{kind: waitKindBlocked, text: res.Blocked}
-		if res.Blocked != block {
-			cr.logger.Error("Rolling upgrade: blocked, the upgrade cannot continue safely", "reason", res.Blocked)
-		} else {
-			cr.logger.Debug("Rolling upgrade: still blocked", "reason", res.Blocked)
-		}
 		return reconcileAfterInterval, nil
 	case res.Done:
 		cr.logger.Info("Rolling upgrade: every shard upgraded, removing the extra pods")
