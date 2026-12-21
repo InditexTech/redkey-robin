@@ -136,3 +136,75 @@ func TestOrphanMigrations_Due(t *testing.T) {
 		}
 	})
 }
+
+// The node that imports retries a task and keeps its tasks in memory, so a destination that restarted has none, and the
+// migration that its source keeps stays failed for ever. In the soak without replicas of run 50875555115 one blocked
+// every rebalance of a cluster for 16 minutes (redkey-robin#207).
+func TestMigrationLostByPeer(t *testing.T) {
+	failed := redis.MigrationTask{ID: "t1", Operation: "migrate", State: "failed", Slots: "2731-4095", Source: "pod-0", Dest: "pod-3"}
+	view := func(destFlags string) []redis.ClusterNode {
+		return []redis.ClusterNode{
+			{ID: "pod-0", Flags: "myself,master", Slots: "2731-8191"},
+			{ID: "pod-3", Addr: "10.0.0.3:6379@16379", IP: "10.0.0.3", Flags: destFlags},
+		}
+	}
+	answers := func(tasks ...redis.MigrationTask) map[string]*orphanReport {
+		return map[string]*orphanReport{"10.0.0.3:6379": {tasks: tasks, read: true}}
+	}
+	cases := []struct {
+		name    string
+		task    redis.MigrationTask
+		view    []redis.ClusterNode
+		reports map[string]*orphanReport
+		want    bool
+	}{
+		{"the destination restarted and has no task", failed, view("master"), answers(), true},
+		{"the destination has other tasks but not this one", failed, view("master"),
+			answers(redis.MigrationTask{ID: "other", Operation: "import", State: "completed"}), true},
+		{"the destination lists the task, whatever its state", failed, view("master"),
+			answers(redis.MigrationTask{ID: "t1", Operation: "import", State: "connecting"}), false},
+		{"the destination did not answer", failed, view("master"),
+			map[string]*orphanReport{"10.0.0.3:6379": {read: false}}, false},
+		{"the destination was not read", failed, view("master"), map[string]*orphanReport{}, false},
+		{"the destination is failing", failed, view("master,fail"), answers(), false},
+		{"the destination is not in the view", failed, view("master")[:1], answers(), false},
+		{"the migration is running", redis.MigrationTask{ID: "t1", Operation: "migrate", State: "send-bulk-and-stream", Dest: "pod-3"},
+			view("master"), answers(), false},
+		{"an import retries by itself", redis.MigrationTask{ID: "t1", Operation: "import", State: "failed", Dest: "pod-3"},
+			view("master"), answers(), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := migrationLostByPeer(tc.task, tc.view, tc.reports); got != tc.want {
+				t.Fatalf("migrationLostByPeer = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A destination that is only slow to show its task is not judged at once: the migration is cancelled once it has not
+// been listed for the limit in a row, and not at all if the destination lists it again.
+func TestOrphanMigrations_DueWhenTheDestinationLostTheTask(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 21, 4, 0, 0, time.UTC)
+	at := func(seconds int) time.Time { return t0.Add(time.Duration(seconds) * time.Second) }
+	task := redis.MigrationTask{ID: "t1", Operation: "migrate", State: "failed"}
+	lost, listed := func(redis.MigrationTask) bool { return true }, func(redis.MigrationTask) bool { return false }
+
+	o := NewOrphanMigrations(2*time.Minute, nil)
+	if due := o.dueWhere(at(0), "pod-0", []redis.MigrationTask{task}, lost); len(due) != 0 {
+		t.Fatalf("due as soon as it was lost: %v", due)
+	}
+	if due := o.dueWhere(at(119), "pod-0", []redis.MigrationTask{task}, lost); len(due) != 0 {
+		t.Fatalf("due before the limit: %v", due)
+	}
+	if due := o.dueWhere(at(120), "pod-0", []redis.MigrationTask{task}, lost); len(due) != 1 {
+		t.Fatalf("due at the limit = %v, want the task", due)
+	}
+
+	o = NewOrphanMigrations(2*time.Minute, nil)
+	o.dueWhere(at(0), "pod-0", []redis.MigrationTask{task}, lost)
+	o.dueWhere(at(60), "pod-0", []redis.MigrationTask{task}, listed)
+	if due := o.dueWhere(at(150), "pod-0", []redis.MigrationTask{task}, lost); len(due) != 0 {
+		t.Fatalf("the destination listed the task at 60 s and the count started again: %v", due)
+	}
+}
