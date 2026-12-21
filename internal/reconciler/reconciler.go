@@ -217,8 +217,8 @@ func (r *Reconciler) reconcile(ctx context.Context) (schedule reconcileSchedule,
 		if forceScaleToZero {
 			// Reached through the scale-to-zero lookahead: go straight to ScalingToZero.
 			if err := r.startScaleToZero(ctx, targetConfig, previousConfig); err != nil {
-				r.logger.Error("Failed to start scale-to-zero configuration",
-					"name", targetConfig.Name, "error", err)
+				logCycleError(ctx, r.logger.With("name", targetConfig.Name),
+					"Failed to start scale-to-zero configuration", err)
 				scheduleRequired = reconcileAfterInterval
 				onReconcilingError = true
 				break
@@ -236,8 +236,8 @@ func (r *Reconciler) reconcile(ctx context.Context) (schedule reconcileSchedule,
 
 		// Start applying a new config.
 		if err := r.setConfigPhaseInProgress(ctx, targetConfig); err != nil {
-			r.logger.Error("Failed to set ConfigPhase to InProgress",
-				"name", targetConfig.Name, "error", err)
+			logCycleError(ctx, r.logger.With("name", targetConfig.Name),
+				"Failed to set ConfigPhase to InProgress", err)
 			// We'll retry on the next cycle.
 			scheduleRequired = reconcileAfterInterval
 			onReconcilingError = true
@@ -250,10 +250,8 @@ func (r *Reconciler) reconcile(ctx context.Context) (schedule reconcileSchedule,
 
 		// Copy previousConfig cluster status to targetConfig so that we have the latest status available when applying Robin configuration.
 		if err := r.copyPreviousClusterStatus(ctx, targetConfig, previousConfig); err != nil {
-			r.logger.Error("Failed to persist copied status from previous configuration",
-				"name", targetConfig.Name,
-				"error", err,
-			)
+			logCycleError(ctx, r.logger.With("name", targetConfig.Name),
+				"Failed to persist copied status from previous configuration", err)
 			scheduleRequired = reconcileAfterInterval
 			onReconcilingError = true
 			break
@@ -271,7 +269,7 @@ func (r *Reconciler) reconcile(ctx context.Context) (schedule reconcileSchedule,
 			if targetConfig.Spec.IsStandalone() {
 				schedule, err := r.clusterReconciler.handleStandaloneConfigChange(ctx, targetConfig, previousConfig)
 				if err != nil {
-					r.logger.Error("Standalone config change error", "error", err)
+					logCycleError(ctx, r.logger, "Standalone config change error", err)
 					scheduleRequired = schedule
 					onReconcilingError = true
 					break
@@ -283,7 +281,7 @@ func (r *Reconciler) reconcile(ctx context.Context) (schedule reconcileSchedule,
 
 			schedule, err := r.clusterReconciler.handleConfigChange(ctx, targetConfig, previousConfig)
 			if err != nil {
-				r.logger.Error("Config change detection error", "error", err)
+				logCycleError(ctx, r.logger, "Config change detection error", err)
 				scheduleRequired = schedule
 				onReconcilingError = true
 				break

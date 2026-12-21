@@ -216,6 +216,7 @@ There is currently no dedicated e2e target in this repository. Treat `make test-
 - Tests mirror their subject file with a `_test.go` suffix in the same package for unit coverage.
 - Integration tests live under `test/integration/` and depend on envtest plus CRDs from the sibling operator repository.
 - Use structured logging via `log/slog`; do not use `fmt.Print*` for operational output.
+- The level of a log line says who has to act (`internal/reconciler/cycle_errors.go`): an ERROR is for what needs a person, a failure that the next cycle retries is a WARN, and a wait or a stop of Robin is an INFO. A failure that ends a cycle, or a phase of it, is logged through `logCycleError`, `retryLater` or `logRetried`, which apply `cycleErrorLevel` (`context.Canceled` is INFO, a conflict or a retried error is WARN), and not with `logger.Error(msg, "error", err)`, which makes every failure one: a pod deleted during a scale-down logged `Failed to remove nodes during scale down: context canceled` as an ERROR and failed a soak (#208). `TestEveryErrorLogOfAnErrorIsOnPurpose` fails on a `logger.Error` call that logs an error and is not listed in it with its reason.
 
 ### Architecture conventions
 

@@ -161,7 +161,7 @@ func (cr *ClusterReconciler) handleScalingUp(
 	cr.updateSubstatus(ctx, config, redisv1.SubstatusVerifying)
 	ok, err = cr.verifyCluster(ctx, topo.reference, nodes)
 	if err != nil {
-		cr.logger.Error("Failed to verify cluster after scale up", "error", err)
+		cr.retryLater(ctx, "Failed to verify cluster after scale up, will retry", err)
 		return reconcileAfterWaitInterval, nil
 	}
 	if !ok {
@@ -323,7 +323,7 @@ func (cr *ClusterReconciler) meetScaleUpPrimaries(ctx context.Context, topo scal
 	// Meet unmet primaries with all existing cluster members so gossip propagates.
 	meetGroup := append(append([]*redis.Node{}, topo.existingPrimaries...), unmeetPrimaries...)
 	if err := cr.meetNodes(ctx, meetGroup); err != nil {
-		cr.logger.Error("Failed to meet new primary nodes during scale up", "error", err)
+		cr.retryLater(ctx, "Failed to meet new primary nodes during scale up, will retry", err)
 		return false
 	}
 	converged, err := cr.checkGossipConvergence(ctx, meetGroup)
@@ -871,7 +871,7 @@ func (cr *ClusterReconciler) handleScalingDown(
 	cr.updateSubstatus(ctx, config, redisv1.SubstatusRemovingNodes)
 	cr.logger.Info("Removing surplus nodes from cluster", "count", len(remove))
 	if err := cr.removeNodes(ctx, keep, remove); err != nil {
-		cr.logger.Error("Failed to remove nodes during scale down", "error", err)
+		cr.retryLater(ctx, "Failed to remove nodes during scale down, will retry", err)
 		return reconcileAfterWaitInterval, nil
 	}
 
@@ -1169,7 +1169,7 @@ func (cr *ClusterReconciler) finishScaling(
 	cr.refreshHealthConditions(ctx, config, cr.getPassword(ctx, config))
 
 	if err := cr.updateNodeStatus(ctx, config, nodes); err != nil {
-		cr.logger.Error("Failed to update node status after scaling", "error", err)
+		logCycleError(ctx, cr.logger, "Failed to update node status after scaling", err)
 		// Non-critical, continue.
 	}
 	cr.logger.Info("Scaling complete, status set to Ready", "operation", op)

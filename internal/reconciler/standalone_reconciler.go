@@ -173,7 +173,7 @@ func (cr *ClusterReconciler) handleStandaloneInitializing(ctx context.Context, c
 	}
 
 	if err := cr.updateStandaloneNodeStatus(ctx, config, addr); err != nil {
-		cr.logger.Error("Failed to update standalone node status", "error", err)
+		logCycleError(ctx, cr.logger, "Failed to update standalone node status", err)
 		// Non-critical, continue.
 	}
 
@@ -275,7 +275,7 @@ func (cr *ClusterReconciler) handleStandaloneUpgrading(ctx context.Context, conf
 	}
 
 	if err := cr.updateStandaloneNodeStatus(ctx, config, addr); err != nil {
-		cr.logger.Error("Failed to update standalone node status during upgrade", "error", err)
+		logCycleError(ctx, cr.logger, "Failed to update standalone node status during upgrade", err)
 	}
 
 	if err := cr.updateClusterStatus(ctx, config, redisv1.ClusterStatusReady); err != nil {
@@ -343,7 +343,7 @@ func (cr *ClusterReconciler) recycleStandalonePod(ctx context.Context) (bool, er
 func (cr *ClusterReconciler) standaloneNodeReachable(ctx context.Context, password string) (string, bool) {
 	podAddrs, err := kubernetes.GetPodAddresses(ctx, cr.client, cr.clusterName, cr.namespace)
 	if err != nil {
-		cr.logger.Error("Failed to get standalone pod address", "error", err)
+		logCycleError(ctx, cr.logger, "Failed to get standalone pod address", err)
 		return "", false
 	}
 	addr, ok := podAddrs[fmt.Sprintf("%s-0", cr.clusterName)]
