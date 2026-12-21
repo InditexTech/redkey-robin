@@ -1,0 +1,30 @@
+internal/reconciler/migration_orphans.go
+  s_00d6d1a4b466b8::t_9cf0ee334a4a48 118
+  s_00d6d1a4b466b8::t_e797bf05d31e6b 10,103-117,119-136,141-147,154,189-193,197-199,212-216,219-221,225-267
+AGENTS.md
+  s_00d6d1a4b466b8::t_aa8c06e8b4e617 368-369
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_01217425555046 22
+internal/reconciler/migration_orphans_test.go
+  s_00d6d1a4b466b8::t_f4d69f988668e6 139-210
+internal/redis/cluster_migration.go
+  s_00d6d1a4b466b8::t_ad089676b97aa0 62-63
+test/integration/asm_rebalance_test.go
+  s_00d6d1a4b466b8::t_b40e23adb3858c 221-281
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "82a2c97b20ec4b450a8b053972a26afa4ed5d5fa",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
