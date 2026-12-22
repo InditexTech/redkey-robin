@@ -1,0 +1,28 @@
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_05888d513cee04 23
+internal/reconciler/cycle_errors.go
+  s_00d6d1a4b466b8::t_cd80ed222ab575 67
+  s_00d6d1a4b466b8::t_c2217e73716e15 11,13-15
+  s_00d6d1a4b466b8::t_624ffbb55e465a 69-70,76-95
+  s_00d6d1a4b466b8::t_9576222e739c6a 96-97
+internal/reconciler/node_unreachable_test.go
+  s_00d6d1a4b466b8::t_02feafda76090d 1-90
+AGENTS.md
+  s_00d6d1a4b466b8::t_95cea6785f253f 219
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "913c00db2ad8794c27e28a573eb537e5b8b5e021",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
