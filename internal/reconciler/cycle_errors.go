@@ -8,7 +8,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
+	"net/url"
+	"syscall"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
@@ -60,12 +64,35 @@ func cycleErrorLevel(err error) slog.Level {
 	case errors.Is(err, context.Canceled), errors.As(err, &notServing), errors.Is(err, redis.ErrMigrationsInProgress):
 		// Robin is stopping, waits for a pod, or waits for a slot migration in progress (redkey-robin#175).
 		return slog.LevelInfo
-	case apierrors.IsConflict(err), errors.As(err, &willNotAnswer), errors.As(err, &again):
+	case apierrors.IsConflict(err), errors.As(err, &willNotAnswer), errors.As(err, &again), nodeUnreachable(err):
 		// Another writer updated the object meanwhile (redkey-robin#168), a node that cannot answer is about to be
-		// replaced (redkey-robin#188), or the next cycle retries it.
+		// replaced (redkey-robin#188), the next cycle retries it, or a node that a fault has just killed refused the
+		// connection (redkey-robin#218).
 		return slog.LevelWarn
 	}
 	return slog.LevelError
+}
+
+// nodeUnreachable reports whether err is a network failure reaching a Redis node: it refused the connection, reset it,
+// closed it or did not answer in time. It is what a pod that a fault has just killed or restarted does to the cycle that
+// still has its address, and the next cycle sees its replacement; a node that stays unreachable is reported by the
+// Progressing condition. An error of the Kubernetes API (an HTTP client, whose errors are a *url.Error) is not one: an API
+// server that does not answer is not a pod that is gone.
+func nodeUnreachable(err error) bool {
+	var apiErr *url.Error
+	if err == nil || errors.As(err, &apiErr) {
+		return false
+	}
+	for _, cause := range []error{
+		syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.EPIPE, syscall.ETIMEDOUT,
+		io.EOF, io.ErrUnexpectedEOF, context.DeadlineExceeded,
+	} {
+		if errors.Is(err, cause) {
+			return true
+		}
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // logCycleError logs the error that ends a reconcile cycle at the level of cycleErrorLevel.
