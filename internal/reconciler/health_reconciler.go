@@ -579,11 +579,13 @@ func (hr *HealthReconciler) meetFromAllPeers(ctx context.Context, nodes []health
 // disconnect). Only replicas that completed their full synchronization are candidates, and the one
 // with the highest replication offset wins, as in Redis' own election: a replica attached moments
 // ago (for instance a pod receiving a shard during a Rolling N+1 upgrade) holds no data yet, and
-// TAKEOVER ignores the validity checks that keep Redis from electing it. Only one replica is
-// promoted; any others re-replicate the new primary via gossip.
+// TAKEOVER ignores the validity checks that keep Redis from electing it. A replica that holds the data of
+// another shard is not a candidate either: it can be a replica that was pointed at the dead primary a
+// moment ago and has not copied anything from it, and its offset, from another stream, is not
+// comparable with the others (redkey-robin#211). Only one replica is promoted; any others re-replicate the
+// new primary via gossip.
 func (hr *HealthReconciler) promoteReplicaOfDeadMaster(ctx context.Context, clusterNodes []redis.ClusterNode, expectedIPs map[string]struct{}, password, masterID string) bool {
-	var best redis.ClusterNode
-	bestOffset := int64(-1)
+	var candidates []redis.ClusterNode
 	for _, rn := range clusterNodes {
 		if rn.Primary != masterID || rn.IP == "" {
 			continue
@@ -594,16 +596,31 @@ func (hr *HealthReconciler) promoteReplicaOfDeadMaster(ctx context.Context, clus
 		if _, live := expectedIPs[rn.IP]; !live {
 			continue // only promote a replica backed by a live pod
 		}
+		candidates = append(candidates, rn)
+	}
+	if len(candidates) == 0 {
+		return false
+	}
+	otherShards := hr.otherShardsReplicationIDs(ctx, clusterNodes, expectedIPs, password, masterID)
+
+	var best redis.ClusterNode
+	bestOffset := int64(-1)
+	for _, rn := range candidates {
 		client := hr.clientFactory(clientAddress(rn), password)
-		offset, synced, err := client.ReplicaSyncedOffset(ctx)
+		state, err := client.ReplicaState(ctx)
 		_ = client.Close()
-		if err != nil || !synced {
+		if err != nil || !state.Synced {
 			hr.logger.Info("Not promoting a replica of a dead master that holds no complete copy",
 				"replicaID", rn.ID, "replicaIP", rn.IP, "masterID", masterID, "error", err)
 			continue
 		}
-		if offset > bestOffset {
-			best, bestOffset = rn, offset
+		if id, shared := sharedReplicationID(state.ReplIDs, otherShards); shared {
+			hr.logger.Info("Not promoting a replica of a dead master that holds the data of another shard",
+				"replicaID", rn.ID, "replicaIP", rn.IP, "masterID", masterID, "replicationID", id)
+			continue
+		}
+		if state.Offset > bestOffset {
+			best, bestOffset = rn, state.Offset
 		}
 	}
 	if bestOffset < 0 {
@@ -620,6 +637,62 @@ func (hr *HealthReconciler) promoteReplicaOfDeadMaster(ctx context.Context, clus
 	hr.logger.Info("Promoted replica of dead master to primary via failover takeover",
 		"replicaID", best.ID, "replicaIP", best.IP, "masterID", masterID, "offset", bestOffset)
 	return true
+}
+
+// otherShardsReplicationIDs returns the replication IDs that the live primaries of the other shards hold: the
+// primaries that own slots, are not failing and are not the dead one. A replica that holds one of them has the
+// data of that shard. It reads the primaries in parallel and skips the ones it cannot read, so it can only miss
+// a shard, never block the takeover.
+func (hr *HealthReconciler) otherShardsReplicationIDs(
+	ctx context.Context, clusterNodes []redis.ClusterNode, expectedIPs map[string]struct{}, password, deadMasterID string,
+) map[string]struct{} {
+	var owners []redis.ClusterNode
+	for _, cn := range clusterNodes {
+		if cn.ID == deadMasterID || cn.IP == "" || !strings.Contains(cn.Flags, "master") ||
+			isConfirmedFail(cn.Flags) || !redis.OwnsSlots(cn.Slots) {
+			continue
+		}
+		if _, live := expectedIPs[cn.IP]; live {
+			owners = append(owners, cn)
+		}
+	}
+	ids := make([][]string, len(owners))
+	var wg sync.WaitGroup
+	for i := range owners {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			defer panics.Recover(hr.logger, panics.MembershipViews)
+			queryCtx, cancel := context.WithTimeout(ctx, membershipPeerOpTimeout)
+			defer cancel()
+			client := hr.clientFactory(clientAddress(owners[i]), password)
+			defer func() { _ = client.Close() }()
+			got, err := client.ReplicationIDs(queryCtx)
+			if err != nil {
+				hr.logger.Debug("Cannot read the replication IDs of a primary", "node", owners[i].ID, "error", err)
+				return
+			}
+			ids[i] = got
+		}(i)
+	}
+	wg.Wait()
+	all := make(map[string]struct{})
+	for _, got := range ids {
+		for _, id := range got {
+			all[id] = struct{}{}
+		}
+	}
+	return all
+}
+
+// sharedReplicationID returns the first of ids that is also in others.
+func sharedReplicationID(ids []string, others map[string]struct{}) (string, bool) {
+	for _, id := range ids {
+		if _, ok := others[id]; ok {
+			return id, true
+		}
+	}
+	return "", false
 }
 
 // PromoteReplicasOfDeadPrimaries promotes, with CLUSTER FAILOVER TAKEOVER, the synced replica of every primary that

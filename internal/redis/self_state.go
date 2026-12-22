@@ -124,12 +124,66 @@ func (c *Client) ClusterFailover(ctx context.Context) error {
 // that has not finished its first full synchronization holds no usable data even though it is listed as
 // a replica.
 func (c *Client) ReplicaSyncedOffset(ctx context.Context) (int64, bool, error) {
+	state, err := c.ReplicaState(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	return state.Offset, state.Synced, nil
+}
+
+// ReplicaState is what the INFO replication of a node says about the copy that it holds.
+type ReplicaState struct {
+	// Offset and Synced are what ReplicaSyncedOffset returns.
+	Offset int64
+	Synced bool
+	// ReplIDs are the replication IDs of the data it holds (see ReplicationIDs).
+	ReplIDs []string
+}
+
+// ReplicaState reads the INFO replication of the node once: the offset it has processed, whether it holds a
+// complete copy of its primary's dataset and the replication IDs of the data it holds.
+func (c *Client) ReplicaState(ctx context.Context) (ReplicaState, error) {
+	fields, err := c.infoReplication(ctx)
+	if err != nil {
+		return ReplicaState{}, err
+	}
+	offset, synced := replicaSyncState(fields)
+	return ReplicaState{Offset: offset, Synced: synced, ReplIDs: replicationIDs(fields)}, nil
+}
+
+// ReplicationIDs returns the replication IDs of the data that the node holds: master_replid, the ID of the
+// stream it is on (the one of the primary it copied, or a new one after a promotion), and master_replid2, the
+// previous one, which it still accepts for a partial synchronization. Two nodes that hold the data of the same
+// shard share one of them, and the nodes of different shards share none. A node that copied a primary only
+// moments ago keeps the IDs of the primary it had before.
+func (c *Client) ReplicationIDs(ctx context.Context) ([]string, error) {
+	fields, err := c.infoReplication(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return replicationIDs(fields), nil
+}
+
+func (c *Client) infoReplication(ctx context.Context) (map[string]string, error) {
 	info, err := c.client.Info(ctx, "replication").Result()
 	if err != nil {
-		return 0, false, fmt.Errorf("INFO replication on %s: %w", c.addr, err)
+		return nil, fmt.Errorf("INFO replication on %s: %w", c.addr, err)
 	}
-	offset, synced := replicaSyncState(ParseInfoAll(info))
-	return offset, synced, nil
+	return ParseInfoAll(info), nil
+}
+
+// unsetReplicationID is what master_replid2 holds while the node has no previous ID.
+const unsetReplicationID = "0000000000000000000000000000000000000000"
+
+// replicationIDs reads master_replid and master_replid2 from INFO replication fields, skipping the ones that are not set.
+func replicationIDs(fields map[string]string) []string {
+	var ids []string
+	for _, key := range []string{"master_replid", "master_replid2"} {
+		if id := fields[key]; id != "" && id != unsetReplicationID {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // replicaSyncState reads the INFO replication fields of a node: the offset a replica has processed and whether
