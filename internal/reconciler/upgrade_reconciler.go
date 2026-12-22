@@ -664,7 +664,12 @@ func (cr *ClusterReconciler) handleUpgradeScalingDown(ctx context.Context, confi
 	node0Client := redis.NewClient(node0Addr, password)
 	defer func() { _ = node0Client.Close() }()
 
-	checkResult, err := node0Client.ClusterCheck(ctx)
+	// redis-cli connects to every node of the gossip table, and a connect to a node that a fault has just killed or
+	// isolated waits for the kernel, minutes if the packets are dropped. The reconcile loop is single, so the check is
+	// bounded like the rest of the redis-cli commands (redkey-robin#220).
+	checkCtx, cancelCheck := context.WithTimeout(ctx, cr.runtimeConfig.ClusterCommandTimeout())
+	checkResult, err := node0Client.ClusterCheck(checkCtx)
+	cancelCheck()
 	if err != nil {
 		cr.waitFor(ctx, slog.LevelWarn, "Rolling upgrade: cluster check failed, will retry", "error", err)
 		return reconcileAfterWaitInterval, nil

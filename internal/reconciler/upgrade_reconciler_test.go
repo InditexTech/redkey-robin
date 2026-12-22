@@ -7,15 +7,19 @@ package reconciler
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 	"github.com/inditextech/redkey-robin/internal/config"
+	"github.com/inditextech/redkey-robin/internal/redis"
 	"github.com/inditextech/redkey-robin/internal/upgrade"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -369,6 +373,71 @@ func TestHandleUpgradeScalingDown_WaitsForPods(t *testing.T) {
 	// Not all pods ready yet, should schedule wait
 	if schedule != reconcileAfterWaitInterval {
 		t.Fatalf("expected reconcileAfterWaitInterval while pods not ready, got %v", schedule)
+	}
+}
+
+// A cluster check that does not answer must not hold the reconcile loop: redis-cli connects to every node of the
+// gossip table, and a node that a fault has just killed or isolated makes the connect wait for the kernel
+// (redkey-robin#220).
+func TestHandleUpgradeScalingDown_ClusterCheckIsBounded(t *testing.T) {
+	cfg := testClusterConfig(redisv1.ClusterStatusUpgrading)
+	cfg.Spec.PurgeKeysOnRebalance = boolPtr(false)
+	cfg.Spec.Primaries = 3
+	cfg.Spec.ReplicasPerPrimary = 0
+	cfg.Status.Substatus.Status = redisv1.SubstatusUpgradeScalingDown
+
+	replicas := int32(3)
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
+		Spec:       appsv1.StatefulSetSpec{Replicas: &replicas},
+		Status:     appsv1.StatefulSetStatus{ReadyReplicas: 3},
+	}
+	objs := make([]client.Object, 0, 6)
+	objs = append(objs, testOwnerCluster(), cfg, sts)
+	for o := range 3 {
+		pod := upgradePod(o, "test-cluster-new")
+		// Nothing listens on the Redis port of the loopback, so the healing that precedes the check fails at once.
+		pod.Status.PodIP = "127.0.0.1"
+		objs = append(objs, pod)
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(clusterTestScheme).
+		WithObjects(objs...).
+		WithStatusSubresource(&redisv1.RedkeyConfig{}).
+		Build()
+
+	rc := config.NewRuntimeConfig()
+	rc.SetFromRobinConfig(&redisv1.RobinConfig{
+		Cluster: &redisv1.RobinConfigCluster{ClusterCommandTimeoutSeconds: intPtr(1)},
+	})
+	cr := NewClusterReconciler(fakeClient, "test-cluster", "default", rc)
+
+	var checked atomic.Bool
+	original := redis.ExportNewRedisCLICommand()
+	redis.SetNewRedisCLICommand(func(ctx context.Context, args []string, env map[string]string) *redis.RedisCLICommand {
+		checked.Store(true)
+		return redis.NewCLICommandExported(ctx, "sh", []string{"-c", "exec sleep 60"}, env)
+	})
+	defer redis.SetNewRedisCLICommand(original)
+
+	// The deadline of the cycle is far above the bound of the check, so only the bound can end the check early.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	start := time.Now()
+	schedule, err := cr.handleUpgradeScalingDown(ctx, cfg)
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !checked.Load() {
+		t.Fatal("the phase did not reach the cluster check")
+	}
+	if schedule != reconcileAfterWaitInterval {
+		t.Fatalf("expected reconcileAfterWaitInterval after a check that did not answer, got %v", schedule)
+	}
+	if elapsed > 10*time.Second {
+		t.Fatalf("the cluster check held the cycle for %v, it must end at the cluster command timeout (1s)", elapsed)
 	}
 }
 
