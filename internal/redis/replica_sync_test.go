@@ -62,3 +62,25 @@ func TestReplicaSyncState(t *testing.T) {
 		})
 	}
 }
+
+// redkey-robin#211: the replication IDs say which shard's data a node holds, and the unset previous ID is not one.
+func TestReplicationIDs(t *testing.T) {
+	const a, b = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+	cases := []struct {
+		name string
+		info string
+		want []string
+	}{
+		{"one ID", "role:slave\r\nmaster_replid:" + a + "\r\nmaster_replid2:" + unsetReplicationID + "\r\n", []string{a}},
+		{"a previous ID", "role:master\r\nmaster_replid:" + a + "\r\nmaster_replid2:" + b + "\r\n", []string{a, b}},
+		{"no IDs", "role:master\r\nmaster_repl_offset:1\r\n", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := replicationIDs(ParseInfoAll(tc.info))
+			if len(got) != len(tc.want) || (len(got) > 0 && (got[0] != tc.want[0] || got[len(got)-1] != tc.want[len(tc.want)-1])) {
+				t.Errorf("replicationIDs = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

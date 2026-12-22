@@ -7,15 +7,21 @@ package integration_test
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	goredis "github.com/redis/go-redis/v9"
 
+	"github.com/inditextech/redkey-robin/internal/config"
 	"github.com/inditextech/redkey-robin/internal/health"
+	"github.com/inditextech/redkey-robin/internal/reconciler"
 	"github.com/inditextech/redkey-robin/internal/redis"
 )
 
@@ -201,5 +207,84 @@ var _ = Describe("Replica link health (real Redis)", Label("redis"), func() {
 			g.Expect(freshOffset).To(BeNumerically(">", 0), "the node keeps the offset of its own history")
 			g.Expect(freshSynced).To(BeFalse(), "a node that never connected to its primary copied nothing")
 		})
+	})
+
+	// redkey-robin#211: a replica that followed the primary of another shard, with a full copy of that shard, and was
+	// pointed at a primary that is down a moment ago looks synchronized: it was connected, and its offset (of the
+	// stream of the other shard) was higher than the one of the real replica. Robin promoted it with a takeover when
+	// the primary was declared failed, the real replica resynchronized from it and the shard was served with the data
+	// of another one (run 51038707146).
+	It("does not promote a replica that holds the data of another shard when the primary of a shard dies", func() {
+		a, b, c, replica := linkCluster(ctx)
+		foreign := startUpgradeServer("foreign", false, "cluster-replica-no-failover yes")
+		meetRedis(ctx, a, foreign)
+		waitRedisConverged(ctx, a, b, c, replica, foreign)
+
+		By("giving a a full copy in foreign and a longer replication stream than the one of b")
+		Expect(foreign.client().ClusterReplicate(ctx, a.id(ctx))).To(Succeed())
+		raw := goredis.NewClient(&goredis.Options{Addr: a.addr()})
+		DeferCleanup(func() { _ = raw.Close() })
+		for i, written := 0, 0; written < 500 && i < 20000; i++ {
+			if raw.Set(ctx, fmt.Sprintf("own-key-%d", i), i, 0).Err() == nil { // a MOVED error is a slot of another primary
+				written++
+			}
+		}
+		eventuallyRedis(func(g Gomega) {
+			state, err := foreign.client().ReplicaState(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(state.Synced).To(BeTrue())
+			g.Expect(masterReplOffset(ctx, a)).To(BeNumerically(">", masterReplOffset(ctx, b)),
+				"the offset of the stream of a must be higher than the one of b")
+		})
+		bIDs, err := b.client().ReplicationIDs(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		aIDs, err := a.client().ReplicationIDs(ctx)
+		Expect(err).NotTo(HaveOccurred())
+
+		By("stopping the primary b and pointing foreign at it")
+		primaryID := b.id(ctx)
+		b.stop()
+		Expect(foreign.client().ClusterReplicate(ctx, primaryID)).To(Succeed())
+		eventuallyRedis(func(g Gomega) {
+			cns, err := a.client().GetClusterNodes(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			failed, followers := false, 0
+			for _, cn := range cns {
+				failed = failed || (cn.ID == primaryID && slices.Contains(strings.Split(cn.Flags, ","), "fail"))
+				if cn.Primary == primaryID {
+					followers++
+				}
+			}
+			g.Expect(failed).To(BeTrue(), "b is not flagged as failed yet")
+			g.Expect(followers).To(Equal(2), "the cluster must list both replicas as replicas of b")
+
+			own, err := replica.client().ReplicaState(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(own.Synced).To(BeTrue(), "the real replica holds a complete copy")
+			g.Expect(own.ReplIDs).To(ContainElement(bIDs[0]))
+			other, err := foreign.client().ReplicaState(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(other.Synced).To(BeTrue(), "it looks synchronized: it was connected, to another primary")
+			g.Expect(other.ReplIDs).To(ContainElement(aIDs[0]), "foreign still holds the data of a")
+			g.Expect(other.Offset).To(BeNumerically(">", own.Offset), "and its offset is higher")
+		})
+
+		By("running the promotion of the replicas of the primaries that are dead")
+		hr := reconciler.NewHealthReconciler(nil, func(addr, password string) *redis.Client {
+			return redis.NewClient(addr, password)
+		}, config.NewRuntimeConfig(), slog.New(slog.NewTextHandler(GinkgoWriter, nil)))
+		nodes := []health.Node{
+			{Name: "a", Addr: a.addr()}, {Name: "c", Addr: c.addr()},
+			{Name: "replica", Addr: replica.addr()}, {Name: "foreign", Addr: foreign.addr()},
+		}
+		promoted, err := hr.PromoteReplicasOfDeadPrimaries(ctx, nodes, "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(promoted).To(BeTrue(), "the real replica of b must be promoted")
+
+		eventuallyRedis(func(g Gomega) {
+			g.Expect(replica.state(ctx).IsReplica).To(BeFalse(), "the replica that holds the copy of b must be the new primary")
+		})
+		Expect(foreign.state(ctx).IsReplica).To(BeTrue(), "the replica that holds the data of a must not take the shard of b")
+		expectRedisKeysReadable(ctx, a, replicaLinkKeys)
 	})
 })

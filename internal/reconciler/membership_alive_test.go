@@ -30,6 +30,8 @@ type stubNode struct {
 	nodes string
 	// forgetReply is the reply to CLUSTER FORGET ("-ERR Unknown node ..."), "+OK" when empty.
 	forgetReply string
+	// info is the reply to INFO replication; without it the node answers "-ERR unknown command".
+	info string
 
 	mu       sync.Mutex
 	forgot   []string
@@ -106,6 +108,14 @@ func (s *stubNode) serve(conn net.Conn) {
 			writeBulk(conn, s.id)
 		case "CLUSTER NODES":
 			writeBulk(conn, s.nodes)
+		case "INFO REPLICATION":
+			if s.info == "" {
+				_, _ = io.WriteString(conn, "-ERR unknown command\r\n")
+				continue
+			}
+			writeBulk(conn, s.info)
+		case "CLUSTER FAILOVER":
+			_, _ = io.WriteString(conn, "+OK\r\n")
 		case "CLUSTER FORGET":
 			s.mu.Lock()
 			s.forgot = append(s.forgot, args[2])
