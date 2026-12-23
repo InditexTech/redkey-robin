@@ -1174,6 +1174,80 @@ func TestPlanKeepsASurplusReplicaWhileTheOthersAreSyncing(t *testing.T) {
 	}
 }
 
+// A fault can land right after the step attached its destination pods. A replica cannot forget a master that is gone,
+// so healing points the destination at the live primary with the fewest replicas, which is not the shard that the step
+// moves (redkey-robin#222). That shard has one replica more: the step did not stop, it blocked for ever, because the
+// release of the surplus took the other replica and a destination is not a candidate. The step takes another free
+// pod as its destination, and goes on once the surplus is released.
+func TestPlanReplacesADestinationThatFollowsAnotherShard(t *testing.T) {
+	s := newSim(t, 3, 1, true, [][]int{{0, 2}, {3, 5, 4}, {7, 6}})
+	for _, o := range []int{1, 2, 3, 4, 5} { // pod 1 was recreated by the fault; pod 0 still runs the previous template
+		s.pods[o].current = true
+	}
+	s.rec = &Record{Version: RecordVersion, Config: simConfig, ConfigUID: simUID, Phase: PhaseTransfer, Step: 0,
+		Source: []int{0, 1}, Destination: []int{2, 4}}
+
+	d := s.step()
+	want := []Action{{Kind: ActionReset, Pod: 5, Owner: 3, Protectors: []int{4}}}
+	if !reflect.DeepEqual(d.Actions, want) || d.Blocked != "" {
+		t.Fatalf("the surplus replica of the other shard must be released first, got %s", describe(d))
+	}
+	d = s.step()
+	if d.Blocked != "" || d.Record == nil || d.Record.Phase != PhaseTransfer || !slices.Equal(d.Record.Destination, []int{2, 5}) ||
+		!slices.Equal(d.Record.Source, []int{0, 1}) {
+		t.Fatalf("the released pod must replace the destination that follows the other shard, got %s", describe(d))
+	}
+
+	s.run(nil)
+}
+
+// The shard that took the destination can need it: with no surplus the pod stays there and a free pod takes its place at once.
+func TestPlanReplacesADestinationThatTheOtherShardNeeds(t *testing.T) {
+	s := newSim(t, 3, 1, true, [][]int{{0, 2}, {3, 4}, {7, 6}})
+	for _, o := range []int{1, 2, 3, 4, 5} {
+		s.pods[o].current = true
+	}
+	s.rec = &Record{Version: RecordVersion, Config: simConfig, ConfigUID: simUID, Phase: PhaseTransfer, Step: 0,
+		Source: []int{0, 1}, Destination: []int{2, 4}}
+
+	d := Plan(Input{Snapshot: s.snapshot(), Record: s.rec, Config: simConfig, ConfigUID: simUID})
+	if d.Blocked != "" || len(d.Actions) > 0 || d.Record == nil || !slices.Equal(d.Record.Destination, []int{2, 5}) {
+		t.Fatalf("pod 5 must replace the destination pod 4, got %s", describe(d))
+	}
+
+	s.rec = d.Record
+	s.run(nil)
+}
+
+func TestPlanWaitsForAFreePodToReplaceADestinationThatFollowsAnotherShard(t *testing.T) {
+	s := newSim(t, 3, 1, true, [][]int{{0, 2}, {3, 4}, {7, 6}})
+	for _, o := range []int{1, 2, 3, 4} { // pod 5 still runs the previous template: it cannot be a destination
+		s.pods[o].current = true
+	}
+	s.rec = &Record{Version: RecordVersion, Config: simConfig, ConfigUID: simUID, Phase: PhaseTransfer, Step: 0,
+		Source: []int{0, 1}, Destination: []int{2, 4}}
+
+	d := Plan(Input{Snapshot: s.snapshot(), Record: s.rec, Config: simConfig, ConfigUID: simUID})
+	if d.Blocked != "" || d.Wait == "" || d.Record != nil || len(d.Actions) > 0 {
+		t.Fatalf("the step must wait for a free pod, got %s", describe(d))
+	}
+}
+
+func TestPlanReplacesADestinationThatFollowsAnotherShardAfterTheFailover(t *testing.T) {
+	s := newSim(t, 3, 1, true, [][]int{{2, 0}, {3, 4}, {7, 6}})
+	for _, o := range []int{2, 3, 4, 5} {
+		s.pods[o].current = true
+	}
+	s.rec = &Record{Version: RecordVersion, Config: simConfig, ConfigUID: simUID, Phase: PhaseRecycle, Step: 0,
+		Source: []int{0, 1}, Destination: []int{2, 4}}
+
+	d := Plan(Input{Snapshot: s.snapshot(), Record: s.rec, Config: simConfig, ConfigUID: simUID})
+	if d.Blocked != "" || len(d.Actions) > 0 || d.Record == nil || d.Record.Phase != PhaseRecycle ||
+		!slices.Equal(d.Record.Destination, []int{2, 5}) {
+		t.Fatalf("pod 5 must replace the destination pod 4 in the Recycle phase, got %s", describe(d))
+	}
+}
+
 func TestPlanWaitsForANotReadyPodAfterAnOOMKill(t *testing.T) {
 	s := newSim(t, 3, 1, true, canonical(3, 1))
 	s.step() // record the first step

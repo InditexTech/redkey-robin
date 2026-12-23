@@ -577,9 +577,9 @@ func (p planner) adoptOwner(rec *Record) (*Record, bool) {
 	return next, true
 }
 
-// attachDestination makes every destination pod a synced replica of the shard owner. It returns the
-// actions to run, or a wait/blocked decision while pods sync. complete is true when nothing is left.
-func (p planner) attachDestination(owner int, dest []int, d Decision) (Decision, bool) {
+// attachDestination makes every destination pod of the record a synced replica of the shard owner. It returns the
+// actions to run, or a wait decision while pods sync. complete is true when nothing is left.
+func (p planner) attachDestination(rec *Record, owner int, d Decision) (Decision, bool) {
 	t := p.t
 	var acts []Action
 	var syncing, persisting []int
@@ -587,7 +587,7 @@ func (p planner) attachDestination(owner int, dest []int, d Decision) (Decision,
 		// The owner may be a destination pod that Redis promoted by itself right after its sync.
 		persisting = append(persisting, owner)
 	}
-	for _, x := range dest {
+	for _, x := range rec.Destination {
 		if x == owner {
 			continue
 		}
@@ -602,8 +602,7 @@ func (p planner) attachDestination(owner int, dest []int, d Decision) (Decision,
 				persisting = append(persisting, x)
 			}
 		case member:
-			d.Blocked = fmt.Sprintf("destination pod %d belongs to the shard served by pod %d", x, o)
-			return d, false
+			return p.replaceDestination(rec, x, o, d), false
 		case pod.Master && pod.Keys > 0:
 			acts = append(acts, Action{Kind: ActionReset, Pod: x, Owner: -1})
 		default:
@@ -625,12 +624,49 @@ func (p planner) attachDestination(owner int, dest []int, d Decision) (Decision,
 	return d, false
 }
 
+// replaceDestination swaps the destination pod x, which replicates the shard served by pod o instead of the shard that
+// the step moves, for a free pod that runs the new template. A fault and the healing of the membership leave a
+// destination there: a replica cannot forget a master that is gone, so healing points it at the live primary with
+// the fewest replicas, whichever shard that is (redkey-robin#222). The pod stays in that shard, where it may be the
+// replica the shard needs, and surplusAction releases it if the shard has one more than replicasPerPrimary. Without
+// a free pod the step waits for one: the release of a surplus replica frees it.
+func (p planner) replaceDestination(rec *Record, x, o int, d Decision) Decision {
+	t := p.t
+	best := -1
+	for _, pod := range t.snap.Pods {
+		y := pod.Ordinal
+		if !pod.Reachable || !pod.Current || !t.free(y) || t.snap.IsExtra(y) != t.snap.IsExtra(x) ||
+			slices.Contains(rec.Source, y) || slices.Contains(rec.Destination, y) {
+			continue
+		}
+		if t.clean(y) {
+			best = y
+			break
+		}
+		if best < 0 {
+			best = y
+		}
+	}
+	if best < 0 {
+		d.Wait = fmt.Sprintf("destination pod %d replicates the shard served by pod %d: waiting for a free pod "+
+			"running the new template to take its place", x, o)
+		return d
+	}
+	next := rec.clone()
+	next.Destination = slices.Sorted(slices.Values(append(slices.DeleteFunc(next.Destination, func(y int) bool {
+		return y == x
+	}), best)))
+	d.Record = next
+	d.Substatus, d.Partition = p.mirror(next)
+	return d
+}
+
 func (p planner) planTransfer(rec *Record, d Decision) Decision {
 	owner, d, ok := p.shardOwner(rec, d)
 	if !ok {
 		return d
 	}
-	d, complete := p.attachDestination(owner, rec.Destination, d)
+	d, complete := p.attachDestination(rec, owner, d)
 	if !complete {
 		return d
 	}
@@ -665,7 +701,7 @@ func (p planner) planRecycle(rec *Record, d Decision) Decision {
 			d.Substatus, d.Partition = p.mirror(next)
 			return d
 		}
-		d2, complete := p.attachDestination(o, rec.Destination, d)
+		d2, complete := p.attachDestination(rec, o, d)
 		if !complete {
 			return d2
 		}
