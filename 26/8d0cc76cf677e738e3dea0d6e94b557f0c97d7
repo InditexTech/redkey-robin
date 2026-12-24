@@ -1,0 +1,33 @@
+internal/reconciler/scale_down_protection.go
+  s_00d6d1a4b466b8::t_9c645a072bf467 1-110
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_b900f127e655c1 22
+internal/reconciler/scale_reconciler.go
+  s_00d6d1a4b466b8::t_ea8c5f179fef7c 869-874
+internal/reconciler/scale_down_protection_test.go
+  s_00d6d1a4b466b8::t_5f50a078cfcbf9 1-9,12-54,56-67
+  s_00d6d1a4b466b8::t_7ce00d5ac5f907 10-11
+  s_00d6d1a4b466b8::t_7770b2f251c329 55
+AGENTS.md
+  s_00d6d1a4b466b8::t_c36435edd679d2 304
+  s_00d6d1a4b466b8::t_d763edd43919c1 305
+test/integration/scale_down_protection_test.go
+  s_00d6d1a4b466b8::t_1f756604c0a866 1-17,20-21,23-75
+  s_00d6d1a4b466b8::t_5055a27309d1b6 18-19,22
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "268d0cc76cf677e738e3dea0d6e94b557f0c97d7",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
