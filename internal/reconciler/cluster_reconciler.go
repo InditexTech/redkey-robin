@@ -470,13 +470,25 @@ func (cr *ClusterReconciler) formCluster(ctx context.Context, config *redisv1.Re
 		if strings.Contains(err.Error(), "already busy") {
 			cr.logger.Warn("Slot busy during cluster formation (stale ghost owner), healing membership and retrying",
 				"error", err)
-			if _, healErr := cr.healTopology(ctx, config, false); healErr != nil {
+			changed, healErr := cr.healTopology(ctx, config, false)
+			if healErr != nil {
 				cr.logger.Warn("Failed to heal membership after slot-busy during formation", "error", healErr)
 			}
+			// When the healing forgot nothing no ghost owns the slots: a live node does. A fault in the middle of
+			// the formation can leave one pod with every slot (its peer was lost, and cluster fix gave the slots
+			// to the only owner) and the other as an empty primary, and ADDSLOTS would be refused for ever
+			// (redkey-robin#225). Without replicas, go on to verify the cluster: if every slot is served by a live
+			// pod it is formed, and the health reconciler rebalances the slots once it is Ready, as it does for a
+			// cluster restored from persisted state.
+			if changed || healErr != nil || config.Spec.ReplicasPerPrimary > 0 {
+				return false
+			}
+			cr.logger.Info("The busy slots belong to live nodes, not to a ghost: not assigning them, " +
+				"the health reconciler rebalances them once the cluster is Ready")
+		} else {
+			cr.retryLater(ctx, "Failed to assign slots, will retry", err)
 			return false
 		}
-		cr.retryLater(ctx, "Failed to assign slots, will retry", err)
-		return false
 	}
 
 	// Step 3: Verify gossip convergence before replication, then attach replicas.
