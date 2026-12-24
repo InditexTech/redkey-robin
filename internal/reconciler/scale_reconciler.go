@@ -866,6 +866,12 @@ func (cr *ClusterReconciler) handleScalingDown(
 		return reconcileAfterWaitInterval, nil
 	}
 
+	// Phase 1b: the pods that the shrink deletes may hold the only copy of a kept shard. Attach the kept replicas and wait
+	// for them to sync first (redkey-robin#224).
+	if !cr.protectKeptShards(ctx, config, nodes, plan, remove) {
+		return reconcileAfterWaitInterval, nil
+	}
+
 	// Phase 2: remove the surplus nodes — replicas first to avoid spurious failovers,
 	// then the now-empty primaries — propagating CLUSTER FORGET across the survivors.
 	cr.updateSubstatus(ctx, config, redisv1.SubstatusRemovingNodes)
