@@ -227,23 +227,26 @@ func (hr *HealthReconciler) logReport(report *health.Report) {
 
 // --- Remediation: Replica links ---
 
-// releaseFailover turns the automatic failover back on in the replicas that ClusterReplicateGuarded pointed at a
-// primary and that have synced since, which is the end of the window in which they could win an election with the data
-// of another shard (redkey-robin#228). It runs on every cycle of a cluster with replicas, not only when something is
-// wrong: the setting is not persistent, but a Robin that stopped between pointing the replica and releasing it, or a
-// scale-down that ended before the replica synced, leaves it on. It only asks the replicas that the report lists as
-// alive, so a pod that is gone does not hold the cycle back.
+// releaseFailover turns the automatic failover back on in the nodes that ClusterReplicateGuarded pointed at a primary
+// and that have synced since, which is the end of the window in which they could win an election with the data of
+// another shard (redkey-robin#228). A node that was pointed and then promoted by a coordinated failover (the
+// attach of a scale-down hands a shard to a surplus replica and fails it over) is a primary that still carries the
+// setting, and Redis publishes it to every node as the `nofailover` flag: it asks the primaries as well
+// (redkey-robin#231). It runs on every cycle of a cluster with replicas, not only when something is wrong: the setting
+// is not persistent, but a Robin that stopped between pointing the replica and releasing it, or a scale-down that
+// ended before the replica synced, leaves it on. It only asks the nodes that the report lists as alive, so a pod that
+// is gone does not hold the cycle back.
 func (hr *HealthReconciler) releaseFailover(ctx context.Context, nodes []health.Node, password string, report *health.Report) {
-	replicaIPs := make(map[string]bool)
+	aliveIPs := make(map[string]bool)
 	for _, n := range report.ClusterNodes {
-		if strings.Contains(n.Flags, "slave") && !hasFailFlag(n.Flags) && !strings.Contains(n.Flags, "noaddr") {
-			replicaIPs[n.IP] = true
+		if !hasFailFlag(n.Flags) && !strings.Contains(n.Flags, "noaddr") {
+			aliveIPs[n.IP] = true
 		}
 	}
 	var wg sync.WaitGroup
 	for _, node := range nodes {
 		host, _, err := net.SplitHostPort(node.Addr)
-		if err != nil || !replicaIPs[host] {
+		if err != nil || !aliveIPs[host] {
 			continue
 		}
 		wg.Add(1)
@@ -257,9 +260,9 @@ func (hr *HealthReconciler) releaseFailover(ctx context.Context, nodes []health.
 			released, err := client.ReleaseFailover(opCtx)
 			switch {
 			case err != nil:
-				hr.logger.Debug("Could not read the failover setting of a replica", "node", node.Name, "error", err)
+				hr.logger.Debug("Could not read the failover setting of a node", "node", node.Name, "error", err)
 			case released:
-				hr.logger.Info("Automatic failover back on in a replica that has synced", "node", node.Name)
+				hr.logger.Info("Automatic failover back on in a node that has synced", "node", node.Name)
 			}
 		}(node)
 	}

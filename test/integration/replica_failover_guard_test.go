@@ -135,4 +135,50 @@ var _ = Describe("A replica pointed at another shard's primary (real Redis)", La
 			Expect(err).NotTo(HaveOccurred())
 			Expect(released).To(BeFalse(), "nothing left to release")
 		})
+
+	It("turns the failover back on in a node that was pointed with it off and then promoted by a failover",
+		func(ctx SpecContext) {
+			requireRedisBinaries()
+			a, b := startUpgradeServer("a", true), startUpgradeServer("b", true)
+			surplus := startUpgradeServer("surplus", true)
+			formRedisCluster(ctx, a, b)
+			meetRedis(ctx, a, surplus)
+			waitRedisConverged(ctx, a, b, surplus)
+			Expect(surplus.client().ClusterReplicate(ctx, b.id(ctx))).To(Succeed())
+			writeRedisKeys(ctx, a, testKeys)
+			eventuallyRedis(func(g Gomega) { g.Expect(linkUp(ctx, surplus)).To(BeTrue()) })
+
+			// The attach of a scale-down hands the shard of a primary that is going away to a surplus replica, which
+			// is failed over once it has synced: it is a primary that carries the setting.
+			Expect(surplus.client().ClusterReplicateGuarded(ctx, a.id(ctx))).To(Succeed())
+			eventuallyRedis(func(g Gomega) { g.Expect(linkUp(ctx, surplus)).To(BeTrue()) })
+			Expect(surplus.client().ClusterFailover(ctx)).To(Succeed())
+			eventuallyRedis(func(g Gomega) {
+				g.Expect(surplus.state(ctx).IsReplica).To(BeFalse(), "the failover did not promote the node")
+			})
+			Expect(failoverSetting(ctx, surplus)).To(Equal("yes"), "a failover does not turn the setting off by itself")
+			eventuallyRedis(func(g Gomega) {
+				cns, err := b.client().GetClusterNodes(ctx)
+				g.Expect(err).NotTo(HaveOccurred())
+				for _, cn := range cns {
+					if cn.ID == surplus.id(ctx) {
+						g.Expect(cn.Flags).To(ContainSubstring("nofailover"), "Redis publishes the setting to the other nodes")
+					}
+				}
+			})
+
+			released, err := surplus.client().ReleaseFailover(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(released).To(BeTrue(), "a primary carries nothing to protect")
+			Expect(failoverSetting(ctx, surplus)).To(Equal("no"))
+			eventuallyRedis(func(g Gomega) {
+				cns, err := b.client().GetClusterNodes(ctx)
+				g.Expect(err).NotTo(HaveOccurred())
+				for _, cn := range cns {
+					if cn.ID == surplus.id(ctx) {
+						g.Expect(cn.Flags).NotTo(ContainSubstring("nofailover"))
+					}
+				}
+			})
+		})
 })
