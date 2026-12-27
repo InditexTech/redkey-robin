@@ -7,12 +7,15 @@ package integration_test
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	goredis "github.com/redis/go-redis/v9"
 
+	"github.com/inditextech/redkey-robin/internal/health"
+	"github.com/inditextech/redkey-robin/internal/reconciler"
 	"github.com/inditextech/redkey-robin/internal/redis"
 )
 
@@ -179,6 +182,56 @@ var _ = Describe("A replica pointed at another shard's primary (real Redis)", La
 						g.Expect(cn.Flags).NotTo(ContainSubstring("nofailover"))
 					}
 				}
+			})
+		})
+
+	// The nodes that carry the setting are the ones that the sweep has to ask, and their flag, `nofailover`, contains
+	// "fail": taken for a failing node they were skipped for good and the topology check of the chaos framework failed
+	// in four jobs of run 52144523785 (redkey-robin#233). Every node of the specs has the address 127.0.0.1, so the
+	// report lists only the nodes that carry the flag, as it does with the IP of each pod.
+	It("is asked by the sweep of the health cycle for the nodes whose nofailover flag the seed sees",
+		func(ctx SpecContext) {
+			requireRedisBinaries()
+			a, b := startUpgradeServer("a", true), startUpgradeServer("b", true)
+			replicaOfB, surplus := startUpgradeServer("replica-of-b", true), startUpgradeServer("surplus", true)
+			formRedisCluster(ctx, a, b)
+			meetRedis(ctx, a, replicaOfB)
+			meetRedis(ctx, a, surplus)
+			waitRedisConverged(ctx, a, b, replicaOfB, surplus)
+			Expect(replicaOfB.client().ClusterReplicate(ctx, b.id(ctx))).To(Succeed())
+			Expect(surplus.client().ClusterReplicate(ctx, b.id(ctx))).To(Succeed())
+			writeRedisKeys(ctx, a, testKeys)
+			eventuallyRedis(func(g Gomega) {
+				g.Expect(linkUp(ctx, replicaOfB)).To(BeTrue())
+				g.Expect(linkUp(ctx, surplus)).To(BeTrue())
+			})
+
+			// One replica is pointed at a, and the other is pointed there and promoted by a failover once it has synced.
+			Expect(replicaOfB.client().ClusterReplicateGuarded(ctx, a.id(ctx))).To(Succeed())
+			Expect(surplus.client().ClusterReplicateGuarded(ctx, a.id(ctx))).To(Succeed())
+			eventuallyRedis(func(g Gomega) { g.Expect(linkUp(ctx, surplus)).To(BeTrue()) })
+			Expect(surplus.client().ClusterFailover(ctx)).To(Succeed())
+			eventuallyRedis(func(g Gomega) {
+				g.Expect(surplus.state(ctx).IsReplica).To(BeFalse(), "the failover did not promote the node")
+			})
+
+			nodes := []health.Node{{Name: "replica-of-b", Addr: replicaOfB.addr()}, {Name: "surplus", Addr: surplus.addr()}}
+			carriers := func(g Gomega) *health.Report {
+				cns, err := a.client().GetClusterNodes(ctx)
+				g.Expect(err).NotTo(HaveOccurred())
+				var flagged []redis.ClusterNode
+				for _, cn := range cns {
+					if strings.Contains(cn.Flags, "nofailover") {
+						flagged = append(flagged, cn)
+					}
+				}
+				g.Expect(flagged).NotTo(BeEmpty(), "the seed does not see the flag yet")
+				return &health.Report{ClusterNodes: flagged}
+			}
+			eventuallyRedis(func(g Gomega) {
+				reconciler.ReleaseFailoverForTest(ctx, nodes, carriers(g))
+				g.Expect(failoverSetting(ctx, surplus)).To(Equal("no"), "the primary that the failover promoted")
+				g.Expect(failoverSetting(ctx, replicaOfB)).To(Equal("no"), "the replica, once it has synced")
 			})
 		})
 })

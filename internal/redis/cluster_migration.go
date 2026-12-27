@@ -127,7 +127,7 @@ func (c *Client) clusterMigrationTasks(ctx context.Context) ([]MigrationTask, er
 	byID := map[string]MigrationTask{}
 	answered := 0
 	for _, n := range nodes {
-		if !strings.Contains(n.Flags, "master") || strings.Contains(n.Flags, "fail") || strings.Contains(n.Flags, "noaddr") {
+		if !strings.Contains(n.Flags, "master") || hasAnyFlag(n.Flags, "fail", "fail?", "noaddr") {
 			continue
 		}
 		addr, _, _ := strings.Cut(n.Addr, "@")
@@ -314,6 +314,12 @@ func (c *Client) migrationsBeforeRebalance(ctx context.Context) (tasks, running 
 		return tasks, nil, true
 	}
 	return tasks, inProgress(tasks, view), true
+}
+
+// hasAnyFlag reports whether the comma separated flags of a CLUSTER NODES entry include any of want. The flags are
+// compared whole: `nofailover` contains "fail" and is not a failure (redkey-robin#233).
+func hasAnyFlag(flags string, want ...string) bool {
+	return slices.ContainsFunc(strings.Split(flags, ","), func(f string) bool { return slices.Contains(want, f) })
 }
 
 // inProgress keeps the tasks that are not over and whose source and destination are nodes of the view that are not

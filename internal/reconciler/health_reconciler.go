@@ -227,22 +227,30 @@ func (hr *HealthReconciler) logReport(report *health.Report) {
 
 // --- Remediation: Replica links ---
 
+// liveNodeIPs returns the IPs of the nodes of a view that are not failing, without an address or in the handshake, and
+// that are therefore worth asking something. The flags are whole: a node that carries `nofailover` is alive.
+func liveNodeIPs(view []redis.ClusterNode) map[string]bool {
+	live := make(map[string]bool)
+	for _, n := range view {
+		if !hasAnyFlag(n.Flags, "fail", "fail?", "noaddr", "handshake") {
+			live[n.IP] = true
+		}
+	}
+	return live
+}
+
 // releaseFailover turns the automatic failover back on in the nodes that ClusterReplicateGuarded pointed at a primary
 // and that have synced since, which is the end of the window in which they could win an election with the data of
 // another shard (redkey-robin#228). A node that was pointed and then promoted by a coordinated failover (the
 // attach of a scale-down hands a shard to a surplus replica and fails it over) is a primary that still carries the
 // setting, and Redis publishes it to every node as the `nofailover` flag: it asks the primaries as well
-// (redkey-robin#231). It runs on every cycle of a cluster with replicas, not only when something is wrong: the setting
-// is not persistent, but a Robin that stopped between pointing the replica and releasing it, or a scale-down that
-// ended before the replica synced, leaves it on. It only asks the nodes that the report lists as alive, so a pod that
-// is gone does not hold the cycle back.
+// (redkey-robin#231). It runs on every cycle of a Ready cluster, with replicas or without them (the healing moves a
+// replica of a forgotten node in both), not only when something is wrong: the setting is not persistent, but a Robin
+// that stopped between pointing the replica and releasing it, or a scale-down that ended before the replica synced,
+// leaves it on. It only asks the nodes that the report lists as alive, so a pod that is gone does not hold the cycle
+// back.
 func (hr *HealthReconciler) releaseFailover(ctx context.Context, nodes []health.Node, password string, report *health.Report) {
-	aliveIPs := make(map[string]bool)
-	for _, n := range report.ClusterNodes {
-		if !hasFailFlag(n.Flags) && !strings.Contains(n.Flags, "noaddr") {
-			aliveIPs[n.IP] = true
-		}
-	}
+	aliveIPs := liveNodeIPs(report.ClusterNodes)
 	var wg sync.WaitGroup
 	for _, node := range nodes {
 		host, _, err := net.SplitHostPort(node.Addr)
@@ -390,9 +398,11 @@ func (hr *HealthReconciler) moveReplicaAndForget(ctx context.Context, addr, pass
 	}
 }
 
-// hasFailFlag reports whether a node is flagged fail or fail? (suspected).
+// hasFailFlag reports whether a node is flagged fail or fail? (suspected). The flags are compared whole: `nofailover`,
+// which a node carries while it is kept from taking a shard over (ClusterReplicateGuarded), contains "fail" and is not
+// a failure (redkey-robin#233).
 func hasFailFlag(flags string) bool {
-	return strings.Contains(flags, "fail")
+	return hasAnyFlag(flags, "fail", "fail?")
 }
 
 // pickPrimaryForReplica chooses the live primary a replica of the forgotten node goes to: the one that
@@ -1332,8 +1342,8 @@ func emptyPrimaries(view []redis.ClusterNode, expectedIPs map[string]struct{}) [
 	var out []redis.ClusterNode
 	for _, cn := range view {
 		if _, live := expectedIPs[cn.IP]; !live || cn.IP == "" || !strings.Contains(cn.Flags, "master") ||
-			strings.Contains(cn.Flags, "fail") || strings.Contains(cn.Flags, "noaddr") ||
-			strings.Contains(cn.Flags, "handshake") || cn.State != "connected" || strings.TrimSpace(cn.Slots) != "" {
+			hasAnyFlag(cn.Flags, "fail", "fail?", "noaddr", "handshake") ||
+			cn.State != "connected" || strings.TrimSpace(cn.Slots) != "" {
 			continue
 		}
 		out = append(out, cn)
