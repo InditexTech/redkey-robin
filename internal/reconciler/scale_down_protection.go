@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
 	"github.com/inditextech/redkey-robin/internal/redis"
@@ -55,13 +56,14 @@ func replicasOfUnknownPrimaries(nodes, remove []*redis.Node) []*redis.Node {
 	return out
 }
 
-// releaseSyncedReplicas turns the automatic failover back on in the replicas that were pointed at a primary with it
-// off (ClusterReplicateGuarded) and have synced. A failure is not an error: the health reconciler does the same on
-// every cycle.
-func (cr *ClusterReconciler) releaseSyncedReplicas(ctx context.Context, replicas []*redis.Node) {
-	for _, r := range replicas {
-		if _, err := r.Client().ReleaseFailover(ctx); err != nil {
-			cr.logger.Debug("Could not turn the automatic failover back on", "node", r.Name, "error", err)
+// releaseSyncedNodes turns the automatic failover back on in the nodes that were pointed at a primary with it off
+// (ClusterReplicateGuarded) and have synced, or that are primaries now (a surplus replica that the attach handed a
+// shard and the failover promoted, redkey-robin#231). A failure is not an error: the health reconciler does the same
+// on every cycle.
+func (cr *ClusterReconciler) releaseSyncedNodes(ctx context.Context, nodes []*redis.Node) {
+	for _, n := range nodes {
+		if _, err := n.Client().ReleaseFailover(ctx); err != nil {
+			cr.logger.Debug("Could not turn the automatic failover back on", "node", n.Name, "error", err)
 		}
 	}
 }
@@ -110,7 +112,7 @@ func (cr *ClusterReconciler) protectKeptShards(
 			"error", err)
 		return false
 	}
-	cr.releaseSyncedReplicas(ctx, plan.keepReplicas)
+	cr.releaseSyncedNodes(ctx, append(slices.Clone(plan.keepPrimaries), plan.keepReplicas...))
 	short, err := PrimariesWithoutSyncedReplicas(ctx, plan.keepPrimaries, plan.keepReplicas, replicasPerPrimary)
 	if err != nil {
 		cr.waitFor(ctx, slog.LevelWarn, "Scale down: cannot check the kept replicas before removing nodes, will retry",

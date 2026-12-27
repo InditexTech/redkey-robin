@@ -188,10 +188,12 @@ func TestReadNodeViewsContainsAPanicInOnePeer(t *testing.T) {
 	}
 }
 
-// A node that panics while the failover of the replicas is turned back on does not keep the others from being asked,
-// and only the replicas that the report lists as alive are asked.
+// A node that panics while the failover is turned back on does not keep the others from being asked, and every node
+// that the report lists as alive is asked, primaries included (a replica that the attach of a scale-down pointed with
+// the failover off and a failover promoted is one, redkey-robin#231), but not a failing one.
 func TestReleaseFailoverContainsAPanicInOnePeer(t *testing.T) {
 	healthy := startStubNode(t, seedNodeID)
+	primary := startStubNode(t, otherNodeID)
 	var (
 		mu    sync.Mutex
 		asked []string
@@ -210,21 +212,23 @@ func TestReleaseFailoverContainsAPanicInOnePeer(t *testing.T) {
 	report := &health.Report{ClusterNodes: []redis.ClusterNode{
 		{ID: "broken", IP: "10.255.255.1", Flags: "slave"},
 		{ID: "healthy", IP: "127.0.0.1", Flags: "slave"},
+		{ID: "primary", IP: "127.0.0.1", Flags: "master,nofailover"},
 		{ID: "failing", IP: "10.255.255.2", Flags: "slave,fail"},
-		{ID: "primary", IP: "10.255.255.3", Flags: "master"},
 	}}
 
 	hr.releaseFailover(context.Background(), []health.Node{
 		{Name: "broken", Addr: brokenPeer}, {Name: "healthy", Addr: healthy.addr()},
-		{Name: "failing", Addr: "10.255.255.2:6379"}, {Name: "primary", Addr: "10.255.255.3:6379"},
+		{Name: "primary", Addr: primary.addr()}, {Name: "failing", Addr: "10.255.255.2:6379"},
 	}, "", report)
 
+	want := []string{brokenPeer, healthy.addr(), primary.addr()}
+	slices.Sort(want)
 	slices.Sort(asked)
-	if want := []string{brokenPeer, healthy.addr()}; !slices.Equal(asked, want) {
-		t.Errorf("asked %v, want only the replicas that are alive: %v", asked, want)
+	if !slices.Equal(asked, want) {
+		t.Errorf("asked %v, want the nodes that are alive, primaries included: %v", asked, want)
 	}
-	if !healthy.received("CONFIG GET") {
-		t.Error("the healthy replica was not asked for its failover setting")
+	if !healthy.received("CONFIG GET") || !primary.received("CONFIG GET") {
+		t.Error("a live node was not asked for its failover setting")
 	}
 	if got := panics.Count(panics.ReplicaFailoverRelease) - before; got != 1 {
 		t.Errorf("the panics counter grew by %v, want 1", got)
