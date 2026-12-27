@@ -566,6 +566,9 @@ func (cr *ClusterReconciler) handleReady(ctx context.Context, config *redisv1.Re
 	// health-reconciler heals or rebalances.
 	if report := cr.healthReconciler.LastReport(); report != nil {
 		cr.applyHealthStatus(ctx, config, report)
+		if config.Spec.ReplicasPerPrimary > 0 {
+			cr.healthReconciler.releaseFailover(ctx, nodes, password, report)
+		}
 	}
 	if err != nil {
 		return schedule, err
@@ -777,7 +780,7 @@ func (cr *ClusterReconciler) setReplicas(ctx context.Context, primaries, replica
 			continue
 		}
 
-		if err := a.replica.Client().ClusterReplicate(ctx, a.primary.ID); err != nil {
+		if err := a.replica.Client().ClusterReplicateGuarded(ctx, a.primary.ID); err != nil {
 			return fmt.Errorf("setting %s as replica of %s: %w", a.replica.Name, a.primary.Name, err)
 		}
 		cr.logger.Info("Set replica",

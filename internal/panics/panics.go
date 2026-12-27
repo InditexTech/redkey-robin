@@ -49,11 +49,14 @@ const (
 	SlotProbe   = "slot-probe"
 	MasterProbe = "master-probe"
 	FixWatchdog = "cluster-fix-watchdog"
+	// ReplicaFailoverRelease is the per-node fan-out that turns the automatic failover back on in the replicas that
+	// have synced.
+	ReplicaFailoverRelease = "replica-failover-release"
 )
 
 var components = []string{
 	Reconciler, ReconcileCycle, MetricsCollector, MetricsCycle, MetricsServer, MetricsHandler,
-	MembershipForget, MembershipMeet, MembershipViews, SlotProbe, MasterProbe, FixWatchdog,
+	MembershipForget, MembershipMeet, MembershipViews, SlotProbe, MasterProbe, FixWatchdog, ReplicaFailoverRelease,
 }
 
 var total = prometheus.NewCounterVec(prometheus.CounterOpts{

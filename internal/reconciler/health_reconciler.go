@@ -227,6 +227,45 @@ func (hr *HealthReconciler) logReport(report *health.Report) {
 
 // --- Remediation: Replica links ---
 
+// releaseFailover turns the automatic failover back on in the replicas that ClusterReplicateGuarded pointed at a
+// primary and that have synced since, which is the end of the window in which they could win an election with the data
+// of another shard (redkey-robin#228). It runs on every cycle of a cluster with replicas, not only when something is
+// wrong: the setting is not persistent, but a Robin that stopped between pointing the replica and releasing it, or a
+// scale-down that ended before the replica synced, leaves it on. It only asks the replicas that the report lists as
+// alive, so a pod that is gone does not hold the cycle back.
+func (hr *HealthReconciler) releaseFailover(ctx context.Context, nodes []health.Node, password string, report *health.Report) {
+	replicaIPs := make(map[string]bool)
+	for _, n := range report.ClusterNodes {
+		if strings.Contains(n.Flags, "slave") && !hasFailFlag(n.Flags) && !strings.Contains(n.Flags, "noaddr") {
+			replicaIPs[n.IP] = true
+		}
+	}
+	var wg sync.WaitGroup
+	for _, node := range nodes {
+		host, _, err := net.SplitHostPort(node.Addr)
+		if err != nil || !replicaIPs[host] {
+			continue
+		}
+		wg.Add(1)
+		go func(node health.Node) {
+			defer wg.Done()
+			defer panics.Recover(hr.logger, panics.ReplicaFailoverRelease)
+			opCtx, cancel := context.WithTimeout(ctx, membershipPeerOpTimeout)
+			defer cancel()
+			client := hr.clientFactory(node.Addr, password)
+			defer func() { _ = client.Close() }()
+			released, err := client.ReleaseFailover(opCtx)
+			switch {
+			case err != nil:
+				hr.logger.Debug("Could not read the failover setting of a replica", "node", node.Name, "error", err)
+			case released:
+				hr.logger.Info("Automatic failover back on in a replica that has synced", "node", node.Name)
+			}
+		}(node)
+	}
+	wg.Wait()
+}
+
 // remediateReplicaLinks points the replicas whose link to their primary is down at that primary again
 // with CLUSTER REPLICATE, which makes Redis read the primary's current address. A replica whose
 // primary was recreated with the same node ID and another IP keeps replicating from the old address,
@@ -339,7 +378,7 @@ func (hr *HealthReconciler) moveReplicaAndForget(ctx context.Context, addr, pass
 	defer cancel()
 	client := hr.clientFactory(addr, password)
 	defer func() { _ = client.Close() }()
-	if err := client.ClusterReplicate(opCtx, primaryID); err != nil {
+	if err := client.ClusterReplicateGuarded(opCtx, primaryID); err != nil {
 		hr.logger.Warn("Failed to move a replica to a live primary", "replica", addr, "primaryID", primaryID, "error", err)
 		return
 	}
@@ -1668,7 +1707,7 @@ func (hr *HealthReconciler) remediateReplicaSpread(ctx context.Context, report *
 			"fromPrimary", replica.primaryID, "toPrimary", targetPrimaryID)
 
 		client := hr.clientFactory(replica.addr, password)
-		if err := client.ClusterReplicate(ctx, targetPrimaryID); err != nil {
+		if err := client.ClusterReplicateGuarded(ctx, targetPrimaryID); err != nil {
 			_ = client.Close()
 			return false, fmt.Errorf("replicating %s to primary %s: %w", replica.addr, targetPrimaryID, err)
 		}
@@ -1826,7 +1865,7 @@ func (hr *HealthReconciler) remediateExcessPrimaries(
 				"targetPrimary", targetPrimaryID)
 
 			client := hr.clientFactory(ep.addr, password)
-			if err := client.ClusterReplicate(ctx, targetPrimaryID); err != nil {
+			if err := client.ClusterReplicateGuarded(ctx, targetPrimaryID); err != nil {
 				_ = client.Close()
 				return false, fmt.Errorf("demoting %s to replica of %s: %w", ep.addr, targetPrimaryID, err)
 			}
