@@ -55,6 +55,17 @@ func replicasOfUnknownPrimaries(nodes, remove []*redis.Node) []*redis.Node {
 	return out
 }
 
+// releaseSyncedReplicas turns the automatic failover back on in the replicas that were pointed at a primary with it
+// off (ClusterReplicateGuarded) and have synced. A failure is not an error: the health reconciler does the same on
+// every cycle.
+func (cr *ClusterReconciler) releaseSyncedReplicas(ctx context.Context, replicas []*redis.Node) {
+	for _, r := range replicas {
+		if _, err := r.Client().ReleaseFailover(ctx); err != nil {
+			cr.logger.Debug("Could not turn the automatic failover back on", "node", r.Name, "error", err)
+		}
+	}
+}
+
 func nodeNames(nodes []*redis.Node) []string {
 	names := make([]string, 0, len(nodes))
 	for _, n := range nodes {
@@ -71,6 +82,10 @@ func nodeNames(nodes []*redis.Node) []string {
 // has synced, removing the old replica leaves the primary without a copy, and an ephemeral primary that is lost then
 // takes its slots with it. So the kept replicas are attached first and the removal waits for them to sync. A replica
 // whose primary does not answer is not removed either: it may be the only copy, and the next cycle's healing promotes it.
+//
+// A kept replica that is pointed at another primary keeps the data of its old shard until it has synced, so it is
+// pointed with the automatic failover off: if the new primary dies meanwhile, Redis must not elect it over the real
+// replicas of the shard, which would flush their copy (redkey-robin#228). It is turned back on once the replica has synced.
 func (cr *ClusterReconciler) protectKeptShards(
 	ctx context.Context, config *redisv1.RedkeyConfig, nodes []*redis.Node, plan scaleDownPlan, remove []*redis.Node,
 ) bool {
@@ -95,6 +110,7 @@ func (cr *ClusterReconciler) protectKeptShards(
 			"error", err)
 		return false
 	}
+	cr.releaseSyncedReplicas(ctx, plan.keepReplicas)
 	short, err := PrimariesWithoutSyncedReplicas(ctx, plan.keepPrimaries, plan.keepReplicas, replicasPerPrimary)
 	if err != nil {
 		cr.waitFor(ctx, slog.LevelWarn, "Scale down: cannot check the kept replicas before removing nodes, will retry",

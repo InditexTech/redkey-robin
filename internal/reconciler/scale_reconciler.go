@@ -828,7 +828,7 @@ func (cr *ClusterReconciler) handleScalingDown(
 		for _, a := range plan.attaches {
 			cr.logger.Info("Scale down: handing a shard with no surviving pod to a surviving primary without slots",
 				"node", a.node.Name, "primary", a.owner.Name, "slots", a.owner.Slots)
-			if err := a.node.Client().ClusterReplicate(ctx, a.owner.ID); err != nil {
+			if err := a.node.Client().ClusterReplicateGuarded(ctx, a.owner.ID); err != nil {
 				cr.waitFor(ctx, slog.LevelWarn, "Scale down: failed to attach a surviving primary without slots, will retry",
 					"node", a.node.Name, "primary", a.owner.Name, "error", err)
 				return reconcileAfterWaitInterval, nil

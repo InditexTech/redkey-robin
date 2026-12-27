@@ -12,7 +12,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -182,6 +184,49 @@ func TestReadNodeViewsContainsAPanicInOnePeer(t *testing.T) {
 		t.Errorf("the view of the healthy node was not read: %v, %v", views[2], errs[2])
 	}
 	if got := panics.Count(panics.MembershipViews) - before; got != 1 {
+		t.Errorf("the panics counter grew by %v, want 1", got)
+	}
+}
+
+// A node that panics while the failover of the replicas is turned back on does not keep the others from being asked,
+// and only the replicas that the report lists as alive are asked.
+func TestReleaseFailoverContainsAPanicInOnePeer(t *testing.T) {
+	healthy := startStubNode(t, seedNodeID)
+	var (
+		mu    sync.Mutex
+		asked []string
+	)
+	factory := func(addr, password string) *redis.Client {
+		mu.Lock()
+		asked = append(asked, addr)
+		mu.Unlock()
+		if addr == brokenPeer {
+			panic("peer broke")
+		}
+		return redis.NewClient(addr, password)
+	}
+	hr := newHealthReconcilerWith(factory, io.Discard)
+	before := panics.Count(panics.ReplicaFailoverRelease)
+	report := &health.Report{ClusterNodes: []redis.ClusterNode{
+		{ID: "broken", IP: "10.255.255.1", Flags: "slave"},
+		{ID: "healthy", IP: "127.0.0.1", Flags: "slave"},
+		{ID: "failing", IP: "10.255.255.2", Flags: "slave,fail"},
+		{ID: "primary", IP: "10.255.255.3", Flags: "master"},
+	}}
+
+	hr.releaseFailover(context.Background(), []health.Node{
+		{Name: "broken", Addr: brokenPeer}, {Name: "healthy", Addr: healthy.addr()},
+		{Name: "failing", Addr: "10.255.255.2:6379"}, {Name: "primary", Addr: "10.255.255.3:6379"},
+	}, "", report)
+
+	slices.Sort(asked)
+	if want := []string{brokenPeer, healthy.addr()}; !slices.Equal(asked, want) {
+		t.Errorf("asked %v, want only the replicas that are alive: %v", asked, want)
+	}
+	if !healthy.received("CONFIG GET") {
+		t.Error("the healthy replica was not asked for its failover setting")
+	}
+	if got := panics.Count(panics.ReplicaFailoverRelease) - before; got != 1 {
 		t.Errorf("the panics counter grew by %v, want 1", got)
 	}
 }
