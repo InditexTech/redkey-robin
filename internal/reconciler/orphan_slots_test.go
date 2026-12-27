@@ -57,13 +57,16 @@ func TestEmptyPrimaries(t *testing.T) {
 		{ID: "importing", IP: "10.0.0.6", Flags: "master", State: "connected", Slots: "[9-<-x]"},
 		{ID: "gone", IP: "10.0.0.9", Flags: "master", State: "connected"},
 		{ID: "noaddr", Flags: "master,noaddr", State: "connected"},
+		{ID: "kept-from-failover", IP: "10.0.0.7", Flags: "master,nofailover", State: "connected"},
 	}
+	live["10.0.0.7"] = struct{}{}
 	got := emptyPrimaries(view, live)
 	ids := make([]string, 0, len(got))
 	for _, cn := range got {
 		ids = append(ids, cn.ID)
 	}
-	if want := []string{"empty"}; !reflect.DeepEqual(ids, want) {
-		t.Fatalf("emptyPrimaries = %v, want %v: only a live connected primary with no slots and no open slot qualifies", ids, want)
+	if want := []string{"empty", "kept-from-failover"}; !reflect.DeepEqual(ids, want) {
+		t.Fatalf("emptyPrimaries = %v, want %v: only a live connected primary with no slots and no open slot qualifies, "+
+			"and `nofailover` is not a failure (redkey-robin#233)", ids, want)
 	}
 }

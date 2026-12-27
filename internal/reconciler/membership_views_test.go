@@ -334,3 +334,50 @@ func TestPickPrimaryForReplica(t *testing.T) {
 		t.Errorf("got %q, want none when no live primary exists", got)
 	}
 }
+
+// `nofailover` is the flag of a node that is kept from taking a shard over (ClusterReplicateGuarded, and the upgrade
+// engine for the reserve pods of a persistent cluster without replicas), and it contains "fail": a substring match
+// took such a node for a failing one, so the sweep that turns the setting off skipped it for good and the topology check
+// of the chaos framework failed in four jobs of run 52144523785 (redkey-robin#233).
+func TestFlagsAreComparedWhole(t *testing.T) {
+	for flags, failing := range map[string]bool{
+		"master":                   false,
+		"myself,master,nofailover": false,
+		"slave,nofailover":         false,
+		"slave,nofailover,noaddr":  false,
+		"master,fail":              true,
+		"master,fail?":             true,
+		"slave,nofailover,fail":    true,
+		"slave,nofailover,fail?":   true,
+		"myself,slave,handshake":   false,
+		"master,noaddr":            false,
+		"":                         false,
+	} {
+		if got := hasFailFlag(flags); got != failing {
+			t.Errorf("hasFailFlag(%q) = %v, want %v", flags, got, failing)
+		}
+	}
+}
+
+func TestLiveNodeIPsKeepsTheNodesThatCarryNoFailover(t *testing.T) {
+	view := []redis.ClusterNode{
+		entry("primary", "10.0.0.1:6379@16379", "myself,master,nofailover", "-", "0-100"),
+		entry("replica", "10.0.0.2:6379@16379", "slave,nofailover", "primary", ""),
+		entry("plain", "10.0.0.3:6379@16379", "slave", "primary", ""),
+		entry("failing", "10.0.0.4:6379@16379", "slave,nofailover,fail", "primary", ""),
+		entry("suspected", "10.0.0.5:6379@16379", "master,fail?", "-", ""),
+		entry("ghost", ":0@0", "master,noaddr", "-", ""),
+		entry("joining", "10.0.0.6:6379@16379", "master,handshake", "-", ""),
+	}
+	live := liveNodeIPs(view)
+	for _, ip := range []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"} {
+		if !live[ip] {
+			t.Errorf("%s is alive and was left out: %v", ip, live)
+		}
+	}
+	for _, ip := range []string{"10.0.0.4", "10.0.0.5", "10.0.0.6"} {
+		if live[ip] {
+			t.Errorf("%s is not alive and was kept: %v", ip, live)
+		}
+	}
+}

@@ -524,6 +524,15 @@ func (cr *ClusterReconciler) formCluster(ctx context.Context, config *redisv1.Re
 	return true
 }
 
+// upgradeEngineOwnsFailoverSetting reports whether cluster-replica-no-failover is the upgrade engine's to set: a
+// persistent cluster without replicas has no failover outside an upgrade, and the engine keeps its reserve pods from
+// taking a shard over by themselves while one is applied (keepsPrimaryOnItsOwn), setting it again on every step.
+// The release of the health cycle leaves it alone then.
+func upgradeEngineOwnsFailoverSetting(config *redisv1.RedkeyConfig) bool {
+	return !config.Spec.Ephemeral && config.Spec.ReplicasPerPrimary == 0 &&
+		config.Status.ConfigPhase == redisv1.ConfigPhaseInProgress
+}
+
 // handleReady performs a health check on the ready cluster.
 func (cr *ClusterReconciler) handleReady(ctx context.Context, config *redisv1.RedkeyConfig, previousConfig *redisv1.RedkeyConfig) (reconcileSchedule, error) {
 	// A cluster scaled to zero has no pods: there is nothing to check, and looking for them logged an ERROR in every
@@ -566,7 +575,7 @@ func (cr *ClusterReconciler) handleReady(ctx context.Context, config *redisv1.Re
 	// health-reconciler heals or rebalances.
 	if report := cr.healthReconciler.LastReport(); report != nil {
 		cr.applyHealthStatus(ctx, config, report)
-		if config.Spec.ReplicasPerPrimary > 0 {
+		if !upgradeEngineOwnsFailoverSetting(config) {
 			cr.healthReconciler.releaseFailover(ctx, nodes, password, report)
 		}
 	}

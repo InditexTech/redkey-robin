@@ -230,3 +230,21 @@ func TestMigrationsInProgressErrorNamesTheTasks(t *testing.T) {
 		t.Fatalf("error = %q, want %q", err, want)
 	}
 }
+
+// `nofailover` is the flag of a node that is kept from taking a shard over, and it contains "fail": the tasks of a
+// primary that carries it are read like the ones of any other (redkey-robin#233).
+func TestHasAnyFlagComparesWholeFlags(t *testing.T) {
+	for flags, want := range map[string]bool{
+		"master":                   false,
+		"myself,master,nofailover": false,
+		"master,fail":              true,
+		"master,fail?":             true,
+		"master,noaddr":            true,
+		"master,nofailover,fail":   true,
+		"":                         false,
+	} {
+		if got := hasAnyFlag(flags, "fail", "fail?", "noaddr"); got != want {
+			t.Errorf("hasAnyFlag(%q, fail, fail?, noaddr) = %v, want %v", flags, got, want)
+		}
+	}
+}

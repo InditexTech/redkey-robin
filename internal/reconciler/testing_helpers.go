@@ -8,6 +8,8 @@ import (
 	"context"
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
+	runtimeconfig "github.com/inditextech/redkey-robin/internal/config"
+	"github.com/inditextech/redkey-robin/internal/health"
 	"github.com/inditextech/redkey-robin/internal/redis"
 )
 
@@ -16,4 +18,12 @@ func (cr *ClusterReconciler) FormClusterForTest(
 	ctx context.Context, config *redisv1.RedkeyConfig, nodes []*redis.Node,
 ) bool {
 	return cr.formCluster(ctx, config, nodes)
+}
+
+// ReleaseFailoverForTest runs the sweep that turns the automatic failover back on with the nodes and the report that
+// the health cycle gives it, for the integration tests that run it against real Redis.
+func ReleaseFailoverForTest(ctx context.Context, nodes []health.Node, report *health.Report) {
+	hr := NewHealthReconciler(nil, func(addr, password string) *redis.Client { return redis.NewClient(addr, password) },
+		runtimeconfig.NewRuntimeConfig(), nil)
+	hr.releaseFailover(ctx, nodes, "", report)
 }

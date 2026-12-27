@@ -655,3 +655,27 @@ func TestApplyHealthConditions_SlotsCoveredMessage(t *testing.T) {
 		})
 	}
 }
+
+// The upgrade engine sets cluster-replica-no-failover on the reserve pods of a persistent cluster without replicas while
+// an upgrade is applied, and the release of the health cycle must not undo it; everywhere else it runs.
+func TestUpgradeEngineOwnsFailoverSetting(t *testing.T) {
+	configOf := func(ephemeral bool, replicas int32, phase string) *redisv1.RedkeyConfig {
+		return &redisv1.RedkeyConfig{
+			Spec:   redisv1.RedkeyConfigSpec{Ephemeral: ephemeral, ReplicasPerPrimary: replicas},
+			Status: redisv1.RedkeyConfigStatus{ConfigPhase: phase},
+		}
+	}
+	for name, tc := range map[string]struct {
+		config *redisv1.RedkeyConfig
+		owns   bool
+	}{
+		"persistent without replicas, upgrading": {configOf(false, 0, redisv1.ConfigPhaseInProgress), true},
+		"persistent without replicas, applied":   {configOf(false, 0, redisv1.ConfigPhaseApplied), false},
+		"persistent with replicas, upgrading":    {configOf(false, 1, redisv1.ConfigPhaseInProgress), false},
+		"ephemeral without replicas, upgrading":  {configOf(true, 0, redisv1.ConfigPhaseInProgress), false},
+	} {
+		if got := upgradeEngineOwnsFailoverSetting(tc.config); got != tc.owns {
+			t.Errorf("%s: upgradeEngineOwnsFailoverSetting = %v, want %v", name, got, tc.owns)
+		}
+	}
+}
