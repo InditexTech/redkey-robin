@@ -57,6 +57,9 @@ type HealthReconciler struct {
 	// restarts, and the slots then go to the lowest empty ordinal.
 	ordinalsMu sync.Mutex
 	ordinals   map[string]int
+
+	// deferrals are the dead primaries that are kept while a replica that may hold their data does not answer.
+	deferrals takeoverDeferrals
 }
 
 // NewHealthReconciler creates a new HealthReconciler.
@@ -637,13 +640,18 @@ func (hr *HealthReconciler) meetFromAllPeers(ctx context.Context, nodes []health
 // comparable with the others (redkey-robin#211). That includes the data of a drained primary that has no slots
 // left but is still a primary (redkey-robin#235). Only one replica is promoted; any others re-replicate the
 // new primary via gossip.
-func (hr *HealthReconciler) promoteReplicaOfDeadMaster(ctx context.Context, clusterNodes []redis.ClusterNode, expectedIPs map[string]struct{}, password, masterID string) bool {
+//
+// The outcome tells a shard that no replica holds from one whose replica did not say (it does not answer in time, it is
+// flagged as failing and answers, or its takeover failed): that replica may hold the only copy, and the caller must not
+// give the primary up for lost because of it (redkey-robin#237). A replica flagged as failing is asked for that reason
+// only, never promoted: a node that its peers do not reach could not tell them that it took the slots.
+func (hr *HealthReconciler) promoteReplicaOfDeadMaster(ctx context.Context, clusterNodes []redis.ClusterNode, expectedIPs map[string]struct{}, password, masterID string) takeoverOutcome {
 	var candidates []redis.ClusterNode
 	for _, rn := range clusterNodes {
 		if rn.Primary != masterID || rn.IP == "" {
 			continue
 		}
-		if !strings.Contains(rn.Flags, "slave") || isConfirmedFail(rn.Flags) {
+		if !strings.Contains(rn.Flags, "slave") {
 			continue
 		}
 		if _, live := expectedIPs[rn.IP]; !live {
@@ -652,16 +660,21 @@ func (hr *HealthReconciler) promoteReplicaOfDeadMaster(ctx context.Context, clus
 		candidates = append(candidates, rn)
 	}
 	if len(candidates) == 0 {
-		return false
+		return takeoverNone
 	}
 	otherShards := hr.otherShardsReplicationIDs(ctx, clusterNodes, expectedIPs, password, masterID)
 
 	var best redis.ClusterNode
 	bestOffset := int64(-1)
+	unverified := false
 	for _, rn := range candidates {
-		client := hr.clientFactory(clientAddress(rn), password)
-		state, err := client.ReplicaState(ctx)
-		_ = client.Close()
+		state, err := hr.replicaStateOf(ctx, rn, password)
+		if err != nil && !processGone(err) {
+			hr.logger.Info("Not promoting a replica of a dead master that does not say what it holds",
+				"replicaID", rn.ID, "replicaIP", rn.IP, "masterID", masterID, "error", err)
+			unverified = true
+			continue
+		}
 		if err != nil || !state.Synced {
 			hr.logger.Info("Not promoting a replica of a dead master that holds no complete copy",
 				"replicaID", rn.ID, "replicaIP", rn.IP, "masterID", masterID, "error", err)
@@ -672,12 +685,21 @@ func (hr *HealthReconciler) promoteReplicaOfDeadMaster(ctx context.Context, clus
 				"replicaID", rn.ID, "replicaIP", rn.IP, "masterID", masterID, "replicationID", id)
 			continue
 		}
+		if isConfirmedFail(rn.Flags) {
+			hr.logger.Info("Not promoting a replica of a dead master that is flagged as failing",
+				"replicaID", rn.ID, "replicaIP", rn.IP, "masterID", masterID)
+			unverified = true
+			continue
+		}
 		if state.Offset > bestOffset {
 			best, bestOffset = rn, state.Offset
 		}
 	}
 	if bestOffset < 0 {
-		return false
+		if unverified {
+			return takeoverUnverified
+		}
+		return takeoverNone
 	}
 	client := hr.clientFactory(clientAddress(best), password)
 	err := client.ClusterFailoverTakeover(ctx)
@@ -685,11 +707,11 @@ func (hr *HealthReconciler) promoteReplicaOfDeadMaster(ctx context.Context, clus
 	if err != nil {
 		hr.logger.Warn("Failed to promote replica of dead master via takeover",
 			"replicaID", best.ID, "replicaIP", best.IP, "masterID", masterID, "error", err)
-		return false
+		return takeoverUnverified
 	}
 	hr.logger.Info("Promoted replica of dead master to primary via failover takeover",
 		"replicaID", best.ID, "replicaIP", best.IP, "masterID", masterID, "offset", bestOffset)
-	return true
+	return takeoverPromoted
 }
 
 // otherShardsReplicationIDs returns the replication IDs that the live primaries of the other shards hold: the
@@ -793,7 +815,7 @@ func (hr *HealthReconciler) PromoteReplicasOfDeadPrimaries(
 		if _, expected := expectedIPs[cn.IP]; expected && hr.answersAsEntry(ctx, cn, password) {
 			continue
 		}
-		if hr.promoteReplicaOfDeadMaster(ctx, topology, expectedIPs, password, cn.ID) {
+		if hr.promoteReplicaOfDeadMaster(ctx, topology, expectedIPs, password, cn.ID) == takeoverPromoted {
 			promoted = true
 		}
 	}
@@ -804,12 +826,8 @@ func (hr *HealthReconciler) PromoteReplicasOfDeadPrimaries(
 // entry, that is, whether that node is alive and is the one the entry stands for. A recreated pod answers
 // with another ID or does not answer at all.
 func (hr *HealthReconciler) answersAsEntry(ctx context.Context, cn redis.ClusterNode, password string) bool {
-	opCtx, cancel := context.WithTimeout(ctx, membershipPeerOpTimeout)
-	defer cancel()
-	client := hr.clientFactory(clientAddress(cn), password)
-	defer func() { _ = client.Close() }()
-	id, err := client.ClusterMyID(opCtx)
-	return err == nil && id == cn.ID
+	same, _ := hr.askEntry(ctx, cn, password)
+	return same
 }
 
 // isForgettableNoaddrGhost reports whether a cluster node is a Redis `noaddr` phantom that can be
@@ -1053,14 +1071,7 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 		if expected && !staleGhost {
 			continue
 		}
-		if staleGhost && hr.answersAsEntry(ctx, cn, password) {
-			// The pod was not recreated: the node answers at its address with the ID of the entry. It is
-			// cut off from the other nodes (a network partition), not gone, and it keeps its data. Forgetting
-			// it would take it out of the cluster view of its peers, and if its primary were lost before it is
-			// met again nothing would say it is the replica of that primary; a failing slot owner would have
-			// its slots re-covered and its data discarded. Redis clears the flag when the partition ends.
-			hr.logger.Info("Not forgetting a failing node that still answers with its own ID",
-				"nodeID", cn.ID, "nodeIP", cn.IP, "nodeFlags", cn.Flags)
+		if staleGhost && hr.keepFailingNode(ctx, cn, topology, expectedIPs, password, ephemeral) {
 			continue
 		}
 		ownsSlots := redis.OwnsSlots(cn.Slots)
@@ -1070,18 +1081,14 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 			// dead node is no longer anyone's master, lets the FORGET below succeed instead of being
 			// rejected with "Can't forget my master". This is the failover Robin performs when Redis'
 			// own auto-failover is stuck (e.g. the replica exceeded cluster-replica-validity-factor).
-			if hr.promoteReplicaOfDeadMaster(ctx, topology, expectedIPs, password, cn.ID) {
+			outcome := hr.promoteReplicaOfDeadMaster(ctx, topology, expectedIPs, password, cn.ID)
+			if outcome == takeoverPromoted {
 				hr.logger.Info("Promoted a replica of a slot-owning stale node; deferring forget to next cycle",
 					"nodeID", cn.ID, "nodeIP", cn.IP)
 				forgot = true // topology changed — requeue and re-evaluate from the promoted state
 				continue
 			}
-			if !ephemeral {
-				// Persistent cluster with no replica to promote: this node keeps its identity and
-				// will reclaim its slots on rejoin. Forgetting and reassigning now would strand its
-				// on-disk data, so leave it in place and wait for it to come back.
-				hr.logger.Info("Skipping forget of slot-owning stale node on persistent cluster (no replica to promote)",
-					"nodeID", cn.ID, "nodeIP", cn.IP, "nodeFlags", cn.Flags, "slots", cn.Slots)
+			if hr.keepDeadOwner(cn, outcome, ephemeral) {
 				continue
 			}
 			// Ephemeral with no replica: the recreated pod lost its data, so the slot-owning entry is
@@ -1689,6 +1696,12 @@ func (hr *HealthReconciler) remediateReplicaSpread(ctx context.Context, report *
 		}
 	}
 
+	// A primary with too many replicas gives up the first ones of the list, whose data the new primary replaces: the ones
+	// that hold a complete copy go last (redkey-robin#237).
+	if slices.ContainsFunc(replicas, func(r replicaInfo) bool { return replicaCount[r.primaryID] > desiredReplicasPerPrimary }) {
+		replicas = hr.syncedReplicasLast(ctx, replicas, password)
+	}
+
 	// Find primaries with too many replicas (collect excess)
 	for _, r := range replicas {
 		if _, exists := primaryIDs[r.primaryID]; !exists {
@@ -2011,10 +2024,15 @@ func (hr *HealthReconciler) remediatePrimaryDeficit(
 		"actual", len(primaryIDs), "desired", desiredPrimaries,
 		"surplusReplicas", surplus, "promoting", promoteCount)
 
+	// With as many replicas as are needed there is nothing to choose, and nobody is asked.
+	if promoteCount < len(replicas) {
+		replicas = hr.syncedReplicasLast(ctx, replicas, password)
+	}
+	chosen := pickSurplusReplicas(replicas, primaryIDs, desiredReplicasPerPrimary, promoteCount)
+
 	// Detach each selected replica into a standalone empty master via CLUSTER RESET SOFT.
 	promoted := make([]replicaInfo, 0, promoteCount)
-	for i := 0; i < promoteCount && i < len(replicas); i++ {
-		r := replicas[i]
+	for _, r := range chosen {
 		hr.logger.Info("Promoting replica to empty primary",
 			"replica", r.addr, "replicaID", r.id, "fromPrimary", r.primaryID)
 
