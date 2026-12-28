@@ -1,0 +1,25 @@
+AGENTS.md
+  s_00d6d1a4b466b8::t_433aa7beb8c7de 364
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_05d6f71eaded08 22
+internal/kubernetes/overrides.go
+  s_00d6d1a4b466b8::t_731d87ab231578 43,60-65,117
+internal/kubernetes/restart_guard_test.go
+  s_00d6d1a4b466b8::t_2022d6e3ec02c4 9,51-93
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "35ff63fec281f9637a422153a25bf6a35a00c231",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
