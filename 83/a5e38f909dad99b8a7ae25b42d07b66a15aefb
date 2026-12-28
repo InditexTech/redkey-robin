@@ -1,0 +1,48 @@
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_062076f1316c52 22
+test/integration/takeover_drained_primary_test.go
+  s_00d6d1a4b466b8::t_aeb9f8f365351b 8
+  s_00d6d1a4b466b8::t_4a07bbc292c08a 26-27
+  s_00d6d1a4b466b8::t_b5d70215a4d041 1-7,9-25,28,30-32,34-37,39-40,42,45-56,58-94,96,98,100-113,115-117,119-120,123,126-128
+  s_00d6d1a4b466b8::t_e89922dc3466c8 29
+  s_00d6d1a4b466b8::t_55d4056daa5013 38
+  s_00d6d1a4b466b8::t_23f1390f43da31 114
+  s_00d6d1a4b466b8::t_2e69c987a95cb0 95
+  s_00d6d1a4b466b8::t_5661753c0baafb 121-122,124-125,129-145
+  s_00d6d1a4b466b8::t_ed245ac6b4d4eb 33
+  s_00d6d1a4b466b8::t_059ab1903bf12e 99
+  s_00d6d1a4b466b8::t_53aa7cc3918366 118
+  s_00d6d1a4b466b8::t_1e07dd7a218f51 41
+  s_00d6d1a4b466b8::t_b4bc508ae9eabc 43-44
+  s_00d6d1a4b466b8::t_b6b21db5f3711a 57
+  s_00d6d1a4b466b8::t_dc8fe36a59acd4 97
+internal/redis/self_state.go
+  s_00d6d1a4b466b8::t_fadc65e8c2cf0b 158
+test/integration/replica_link_test.go
+  s_00d6d1a4b466b8::t_2c4c7f69e86796 247
+internal/reconciler/takeover_lineage_test.go
+  s_00d6d1a4b466b8::t_7529565284d558 18,24-28
+  s_00d6d1a4b466b8::t_23cbdc41cc8b67 59-71,79,83,85-91
+  s_00d6d1a4b466b8::t_667d0acf259064 171-204
+  s_00d6d1a4b466b8::t_7af7779fa09c96 58
+AGENTS.md
+  s_00d6d1a4b466b8::t_244309ba5d74a5 288
+internal/reconciler/health_reconciler.go
+  s_00d6d1a4b466b8::t_5357bc736cd708 637-638,696-703,707,709,713,716,718,725,729,732-734
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "83a5e38f909dad99b8a7ae25b42d07b66a15aefb",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
