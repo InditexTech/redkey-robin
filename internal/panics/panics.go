@@ -52,11 +52,15 @@ const (
 	// ReplicaFailoverRelease is the per-node fan-out that turns the automatic failover back on in the replicas that
 	// have synced.
 	ReplicaFailoverRelease = "replica-failover-release"
+	// ReplicaSyncProbe is the per-node fan-out that asks which replicas hold a complete copy of their primary, to
+	// choose the ones to move.
+	ReplicaSyncProbe = "replica-sync-probe"
 )
 
 var components = []string{
 	Reconciler, ReconcileCycle, MetricsCollector, MetricsCycle, MetricsServer, MetricsHandler,
 	MembershipForget, MembershipMeet, MembershipViews, SlotProbe, MasterProbe, FixWatchdog, ReplicaFailoverRelease,
+	ReplicaSyncProbe,
 }
 
 var total = prometheus.NewCounterVec(prometheus.CounterOpts{

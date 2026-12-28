@@ -30,6 +30,8 @@ type stubNode struct {
 	nodes string
 	// forgetReply is the reply to CLUSTER FORGET ("-ERR Unknown node ..."), "+OK" when empty.
 	forgetReply string
+	// failoverReply is the reply to CLUSTER FAILOVER, "+OK" when empty.
+	failoverReply string
 	// info is the reply to INFO replication; without it the node answers "-ERR unknown command".
 	info string
 
@@ -115,7 +117,11 @@ func (s *stubNode) serve(conn net.Conn) {
 			}
 			writeBulk(conn, s.info)
 		case "CLUSTER FAILOVER":
-			_, _ = io.WriteString(conn, "+OK\r\n")
+			reply := s.failoverReply
+			if reply == "" {
+				reply = "+OK"
+			}
+			_, _ = io.WriteString(conn, reply+"\r\n")
 		case "CLUSTER FORGET":
 			s.mu.Lock()
 			s.forgot = append(s.forgot, args[2])

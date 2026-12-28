@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
+	"github.com/inditextech/redkey-robin/internal/panics"
 	"github.com/inditextech/redkey-robin/internal/redis"
 )
 
@@ -59,13 +60,16 @@ func replicasOfUnknownPrimaries(nodes, remove []*redis.Node) []*redis.Node {
 // releaseSyncedNodes turns the automatic failover back on in the nodes that were pointed at a primary with it off
 // (ClusterReplicateGuarded) and have synced, or that are primaries now (a surplus replica that the attach handed a
 // shard and the failover promoted, redkey-robin#231). A failure is not an error: the health reconciler does the same
-// on every cycle.
+// on every cycle. The nodes are asked in parallel and each call is bounded, so that one that does not answer does not
+// hold the removal of the nodes back (redkey-robin#237).
 func (cr *ClusterReconciler) releaseSyncedNodes(ctx context.Context, nodes []*redis.Node) {
-	for _, n := range nodes {
-		if _, err := n.Client().ReleaseFailover(ctx); err != nil {
+	probeEach(ctx, cr.logger, panics.ReplicaFailoverRelease, nodes, func(ctx context.Context, n *redis.Node) bool {
+		released, err := n.Client().ReleaseFailover(ctx)
+		if err != nil {
 			cr.logger.Debug("Could not turn the automatic failover back on", "node", n.Name, "error", err)
 		}
-	}
+		return released
+	})
 }
 
 func nodeNames(nodes []*redis.Node) []string {

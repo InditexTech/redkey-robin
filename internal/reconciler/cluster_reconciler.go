@@ -781,6 +781,7 @@ func (cr *ClusterReconciler) setReplicas(ctx context.Context, primaries, replica
 			return fmt.Errorf("refreshing %s info: %w", replica.Name, err)
 		}
 	}
+	replicas = cr.syncedFollowersFirst(ctx, primaries, replicas, int(replicasPerPrimary))
 
 	for _, a := range planReplicaAssignments(primaries, replicas, int(replicasPerPrimary)) {
 		if a.replica.IsReplica() && a.replica.PrimaryID == a.primary.ID {
