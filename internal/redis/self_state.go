@@ -155,7 +155,7 @@ func (c *Client) ReplicaState(ctx context.Context) (ReplicaState, error) {
 // stream it is on (the one of the primary it copied, or a new one after a promotion), and master_replid2, the
 // previous one, which it still accepts for a partial synchronization. Two nodes that hold the data of the same
 // shard share one of them, and the nodes of different shards share none. A node that copied a primary only
-// moments ago keeps the IDs of the primary it had before.
+// moments ago keeps the IDs of the primary it had before. The current ID is the first of the list.
 func (c *Client) ReplicationIDs(ctx context.Context) ([]string, error) {
 	fields, err := c.infoReplication(ctx)
 	if err != nil {

@@ -11,8 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
-	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -246,17 +244,7 @@ var _ = Describe("Replica link health (real Redis)", Label("redis"), func() {
 		b.stop()
 		Expect(foreign.client().ClusterReplicate(ctx, primaryID)).To(Succeed())
 		eventuallyRedis(func(g Gomega) {
-			cns, err := a.client().GetClusterNodes(ctx)
-			g.Expect(err).NotTo(HaveOccurred())
-			failed, followers := false, 0
-			for _, cn := range cns {
-				failed = failed || (cn.ID == primaryID && slices.Contains(strings.Split(cn.Flags, ","), "fail"))
-				if cn.Primary == primaryID {
-					followers++
-				}
-			}
-			g.Expect(failed).To(BeTrue(), "b is not flagged as failed yet")
-			g.Expect(followers).To(Equal(2), "the cluster must list both replicas as replicas of b")
+			expectFailedWithFollowers(ctx, g, a, primaryID, 2)
 
 			own, err := replica.client().ReplicaState(ctx)
 			g.Expect(err).NotTo(HaveOccurred())

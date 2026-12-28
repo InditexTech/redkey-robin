@@ -634,7 +634,8 @@ func (hr *HealthReconciler) meetFromAllPeers(ctx context.Context, nodes []health
 // TAKEOVER ignores the validity checks that keep Redis from electing it. A replica that holds the data of
 // another shard is not a candidate either: it can be a replica that was pointed at the dead primary a
 // moment ago and has not copied anything from it, and its offset, from another stream, is not
-// comparable with the others (redkey-robin#211). Only one replica is promoted; any others re-replicate the
+// comparable with the others (redkey-robin#211). That includes the data of a drained primary that has no slots
+// left but is still a primary (redkey-robin#235). Only one replica is promoted; any others re-replicate the
 // new primary via gossip.
 func (hr *HealthReconciler) promoteReplicaOfDeadMaster(ctx context.Context, clusterNodes []redis.ClusterNode, expectedIPs map[string]struct{}, password, masterID string) bool {
 	var candidates []redis.ClusterNode
@@ -692,37 +693,44 @@ func (hr *HealthReconciler) promoteReplicaOfDeadMaster(ctx context.Context, clus
 }
 
 // otherShardsReplicationIDs returns the replication IDs that the live primaries of the other shards hold: the
-// primaries that own slots, are not failing and are not the dead one. A replica that holds one of them has the
-// data of that shard. It reads the primaries in parallel and skips the ones it cannot read, so it can only miss
-// a shard, never block the takeover.
+// primaries that are not failing and are not the dead one. A replica that holds one of them has the data of that
+// shard. A primary that owns no slots is one too, if it is a drained primary that has not been removed yet: its
+// slots, and its keys, were migrated away, but a replica that follows it still holds them, and a replica of a
+// kept shard that a scale-down pointed at the dead primary holds them until its synchronization has loaded, with an
+// offset from a stream that is not comparable with the others (redkey-robin#235). From such a primary only the
+// current ID counts: a node that was reset or recycled keeps the ID of the shard it left as the previous one, and
+// the real replicas of that shard would be kept from taking it over. It reads the primaries in parallel and skips
+// the ones it cannot read, so it can only miss a shard, never block the takeover.
 func (hr *HealthReconciler) otherShardsReplicationIDs(
 	ctx context.Context, clusterNodes []redis.ClusterNode, expectedIPs map[string]struct{}, password, deadMasterID string,
 ) map[string]struct{} {
-	var owners []redis.ClusterNode
+	var holders []redis.ClusterNode
 	for _, cn := range clusterNodes {
-		if cn.ID == deadMasterID || cn.IP == "" || !strings.Contains(cn.Flags, "master") ||
-			isConfirmedFail(cn.Flags) || !redis.OwnsSlots(cn.Slots) {
+		if cn.ID == deadMasterID || cn.IP == "" || !strings.Contains(cn.Flags, "master") || isConfirmedFail(cn.Flags) {
 			continue
 		}
 		if _, live := expectedIPs[cn.IP]; live {
-			owners = append(owners, cn)
+			holders = append(holders, cn)
 		}
 	}
-	ids := make([][]string, len(owners))
+	ids := make([][]string, len(holders))
 	var wg sync.WaitGroup
-	for i := range owners {
+	for i := range holders {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
 			defer panics.Recover(hr.logger, panics.MembershipViews)
 			queryCtx, cancel := context.WithTimeout(ctx, membershipPeerOpTimeout)
 			defer cancel()
-			client := hr.clientFactory(clientAddress(owners[i]), password)
+			client := hr.clientFactory(clientAddress(holders[i]), password)
 			defer func() { _ = client.Close() }()
 			got, err := client.ReplicationIDs(queryCtx)
 			if err != nil {
-				hr.logger.Debug("Cannot read the replication IDs of a primary", "node", owners[i].ID, "error", err)
+				hr.logger.Debug("Cannot read the replication IDs of a primary", "node", holders[i].ID, "error", err)
 				return
+			}
+			if !redis.OwnsSlots(holders[i].Slots) && len(got) > 1 {
+				got = got[:1] // ReplicationIDs lists the current ID first
 			}
 			ids[i] = got
 		}(i)
