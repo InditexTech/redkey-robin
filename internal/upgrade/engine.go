@@ -19,9 +19,11 @@ import (
 
 // PodInput is the Kubernetes view of one pod of the cluster.
 type PodInput struct {
-	Ordinal     int
-	Exists      bool
-	Ready       bool
+	Ordinal int
+	Exists  bool
+	// Up is whether the Redis container of the pod runs and has an address. It is not the Ready condition, which can
+	// depend on the state of the whole cluster (redkey-robin#213).
+	Up          bool
 	Terminating bool
 	// Current reports whether the pod runs the StatefulSet's desired pod template revision.
 	Current bool
@@ -42,7 +44,7 @@ type Env interface {
 	HealMembership(ctx context.Context) (bool, error)
 	// PromoteReplicasOfDeadPrimaries promotes the synced replica of every primary that the cluster flags as failed
 	// and whose pod is gone, and reports whether it promoted one. Unlike HealMembership it runs while a pod is not
-	// Ready.
+	// up.
 	PromoteReplicasOfDeadPrimaries(ctx context.Context) (bool, error)
 	// LoadRecord returns the persisted record, nil when none exists.
 	LoadRecord(ctx context.Context) (*Record, error)
@@ -126,7 +128,7 @@ func (e *Engine) Step(ctx context.Context) (Result, error) {
 		return Result{Done: true}, nil
 	}
 
-	if allPodsReady(inputs, e.total()) {
+	if allPodsUp(inputs, e.total()) {
 		changed, err := e.env.HealMembership(ctx)
 		if err != nil {
 			e.cfg.Logger.Warn("Rolling upgrade: failed to heal cluster membership, continuing", "error", err)
@@ -137,7 +139,7 @@ func (e *Engine) Step(ctx context.Context) (Result, error) {
 		e.cfg.Logger.Warn("Rolling upgrade: failed to promote the replicas of dead primaries, continuing", "error", err)
 	} else if promoted {
 		// A shard whose primary is gone has no node that serves it, and the pod that the step waits for may be the
-		// one that replaces that primary: its replica takes over now instead of when every pod is Ready (#164).
+		// one that replaces that primary: its replica takes over now instead of when every pod is up (#164).
 		return Result{Progress: true}, nil
 	}
 
@@ -220,14 +222,14 @@ func (e *Engine) syncNoFailover(ctx context.Context, snap Snapshot) {
 	}
 }
 
-func allPodsReady(inputs []PodInput, total int) bool {
-	ready := 0
+func allPodsUp(inputs []PodInput, total int) bool {
+	up := 0
 	for _, in := range inputs {
-		if in.Ordinal < total && in.Exists && in.Ready && !in.Terminating && in.Addr != "" {
-			ready++
+		if in.Ordinal < total && in.Exists && in.Up && !in.Terminating && in.Addr != "" {
+			up++
 		}
 	}
-	return ready == total
+	return up == total
 }
 
 // inspectTimeout bounds how long Inspect waits for the state of a pod. A pod whose Redis does not answer is not
@@ -247,9 +249,9 @@ func Inspect(ctx context.Context, primaries, replicasPerPrimary int, inputs []Po
 			continue
 		}
 		p := &s.Pods[in.Ordinal]
-		p.Exists, p.Ready, p.Terminating = in.Exists, in.Ready, in.Terminating
+		p.Exists, p.Up, p.Terminating = in.Exists, in.Up, in.Terminating
 		p.Current, p.OOMKilled, p.Addr = in.Current, in.OOMKilled, in.Addr
-		if !in.Exists || !in.Ready || in.Terminating || in.Addr == "" {
+		if !in.Exists || !in.Up || in.Terminating || in.Addr == "" {
 			continue
 		}
 		c := redis.NewClient(in.Addr, password)

@@ -173,7 +173,7 @@ func (cr *ClusterReconciler) handleScalingUp(
 }
 
 // growStatefulSetForScaleUp scales the StatefulSet to the target size and waits for every
-// pod to be ready. When done is true the caller must return schedule and err as is.
+// pod to be up. When done is true the caller must return schedule and err as is.
 func (cr *ClusterReconciler) growStatefulSetForScaleUp(
 	ctx context.Context, config *redisv1.RedkeyConfig, targetTotal int,
 ) (schedule reconcileSchedule, done bool, err error) {
@@ -181,12 +181,12 @@ func (cr *ClusterReconciler) growStatefulSetForScaleUp(
 	if err := kubernetes.ScaleStatefulSet(ctx, cr.client, cr.clusterName, cr.namespace, int32(targetTotal)); err != nil {
 		return reconcileAfterInterval, true, fmt.Errorf("scaling StatefulSet up: %w", err)
 	}
-	ready, err := kubernetes.AllPodsReady(ctx, cr.client, cr.clusterName, cr.namespace, int32(targetTotal))
+	up, err := kubernetes.AllPodsUp(ctx, cr.client, cr.clusterName, cr.namespace, int32(targetTotal))
 	if err != nil {
-		return reconcileAfterInterval, true, fmt.Errorf("checking pod readiness during scale up: %w", err)
+		return reconcileAfterInterval, true, fmt.Errorf("checking pods during scale up: %w", err)
 	}
-	if !ready {
-		cr.logger.Info("Waiting for new pods to be ready before scaling up", "expected", targetTotal)
+	if !up {
+		cr.logger.Info("Waiting for new pods to be up before scaling up", "expected", targetTotal)
 		return reconcileAfterWaitInterval, true, nil
 	}
 	return 0, false, nil
@@ -1082,12 +1082,12 @@ func (cr *ClusterReconciler) handleFastScaling(ctx context.Context, config *redi
 
 	// StatefulSet is at the new size: wait for pods, then form the cluster from scratch.
 	cr.updateSubstatus(ctx, config, redisv1.SubstatusWaitingForPods)
-	ready, err := kubernetes.AllPodsReady(ctx, cr.client, cr.clusterName, cr.namespace, int32(targetTotal))
+	up, err := kubernetes.AllPodsUp(ctx, cr.client, cr.clusterName, cr.namespace, int32(targetTotal))
 	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("checking pod readiness during fast scaling: %w", err)
+		return reconcileAfterInterval, fmt.Errorf("checking pods during fast scaling: %w", err)
 	}
-	if !ready {
-		cr.logger.Info("Fast scaling: waiting for recreated pods to be ready", "expected", targetTotal)
+	if !up {
+		cr.logger.Info("Fast scaling: waiting for recreated pods to be up", "expected", targetTotal)
 		return reconcileAfterWaitInterval, nil
 	}
 

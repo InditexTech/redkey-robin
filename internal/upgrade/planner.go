@@ -36,7 +36,7 @@ func Plan(in Input) Decision {
 		d.Done = true
 		return d
 	}
-	if wait := p.notReady(rec); wait != "" {
+	if wait := p.notUp(rec); wait != "" {
 		d.Wait = wait
 		return d
 	}
@@ -181,9 +181,9 @@ func (p planner) mirror(rec *Record) (string, int) {
 	return SubstatusSyncingReplicas, rec.Step
 }
 
-// notReady explains why some pod cannot take part in the upgrade yet. A source of the step in progress that
+// notUp explains why some pod cannot take part in the upgrade yet. A source of the step in progress that
 // recycledWithoutAnswer lets go is not waited for: the step deletes it next.
-func (p planner) notReady(rec *Record) string {
+func (p planner) notUp(rec *Record) string {
 	var reasons []string
 	for _, pod := range p.t.snap.Pods {
 		if p.recycledWithoutAnswer(rec, pod.Ordinal) {
@@ -194,14 +194,14 @@ func (p planner) notReady(rec *Record) string {
 			reasons = append(reasons, fmt.Sprintf("pod %d does not exist", pod.Ordinal))
 		case pod.Terminating:
 			reasons = append(reasons, fmt.Sprintf("pod %d is terminating", pod.Ordinal))
-		case !pod.Ready && pod.OOMKilled:
+		case !pod.Up && pod.OOMKilled:
 			// A pod that is killed again and again never gets past here: the template may not have the
 			// memory the shard needs.
-			reasons = append(reasons, fmt.Sprintf("pod %d is not ready after an OOM kill (if the new pod template "+
+			reasons = append(reasons, fmt.Sprintf("pod %d is not up after an OOM kill (if the new pod template "+
 				"does not have enough memory for the shard, raise the memory limit or delete the pod to retry)",
 				pod.Ordinal))
-		case !pod.Ready:
-			reasons = append(reasons, fmt.Sprintf("pod %d is not ready", pod.Ordinal))
+		case !pod.Up:
+			reasons = append(reasons, fmt.Sprintf("pod %d is not up", pod.Ordinal))
 		case !pod.Reachable:
 			reasons = append(reasons, fmt.Sprintf("pod %d is not reachable", pod.Ordinal))
 		}
@@ -226,7 +226,7 @@ func (p planner) recycledWithoutAnswer(rec *Record, ordinal int) bool {
 	if !t.snap.Ephemeral || rec == nil || rec.Final || (rec.Phase != PhaseTransfer && rec.Phase != PhaseRecycle) {
 		return false
 	}
-	if !pod.Exists || pod.Terminating || (pod.Ready && pod.Reachable) || pod.Current || t.snap.IsExtra(ordinal) {
+	if !pod.Exists || pod.Terminating || (pod.Up && pod.Reachable) || pod.Current || t.snap.IsExtra(ordinal) {
 		return false
 	}
 	if !slices.Contains(rec.Source, ordinal) || slices.Contains(rec.Destination, ordinal) {

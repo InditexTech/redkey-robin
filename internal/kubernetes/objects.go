@@ -148,15 +148,6 @@ func parseRequirePass(redisConf string) string {
 	return ""
 }
 
-// AllPodsReady checks whether the StatefulSet has all pods in Ready state.
-func AllPodsReady(ctx context.Context, c client.Client, clusterName, namespace string, expectedReplicas int32) (bool, error) {
-	sts := &appsv1.StatefulSet{}
-	if err := c.Get(ctx, types.NamespacedName{Name: clusterName, Namespace: namespace}, sts); err != nil {
-		return false, err
-	}
-	return sts.Status.ReadyReplicas >= expectedReplicas, nil
-}
-
 // GetStatefulSetReplicas returns the desired replica count currently configured on the
 // cluster's StatefulSet. It returns 0 if the StatefulSet has no explicit replica count.
 func GetStatefulSetReplicas(ctx context.Context, c client.Client, clusterName, namespace string) (int32, error) {
@@ -1089,25 +1080,6 @@ func SetStatefulSetPartition(ctx context.Context, c client.Client, clusterName, 
 		}
 		return nil
 	})
-}
-
-// IsPodOrdinalReady checks if a specific pod (by ordinal index) in the StatefulSet is Ready.
-func IsPodOrdinalReady(ctx context.Context, c client.Client, clusterName, namespace string, ordinal int32) (bool, error) {
-	podName := fmt.Sprintf("%s-%d", clusterName, ordinal)
-	pod := &corev1.Pod{}
-	if err := c.Get(ctx, types.NamespacedName{Name: podName, Namespace: namespace}, pod); err != nil {
-		if errors.IsNotFound(err) {
-			return false, nil
-		}
-		return false, fmt.Errorf("getting pod %s: %w", podName, err)
-	}
-
-	for _, cond := range pod.Status.Conditions {
-		if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 // GetPodImage returns the image of the first container of a specific pod (by ordinal).

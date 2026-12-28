@@ -119,7 +119,7 @@ func (cr *ClusterReconciler) ReconcileCluster(ctx context.Context, targetConfig 
 		// Existing cluster with a new config: detect changes and determine status transition.
 		return cr.handleConfigChange(ctx, targetConfig, previousConfig)
 	case redisv1.ClusterStatusInitializing:
-		// Waiting for pods to be ready, then init nodes.
+		// Waiting for pods to be up, then init nodes.
 		return cr.handleInitializing(ctx, targetConfig)
 	case redisv1.ClusterStatusConfiguring:
 		// Cluster formation: meet, assign slots, set replicas.
@@ -338,22 +338,22 @@ func (cr *ClusterReconciler) handleNew(ctx context.Context, config *redisv1.Redk
 	return reconcileImmediately, nil
 }
 
-// handleInitializing waits for all pods to be ready, then inits nodes.
+// handleInitializing waits for all pods to be up, then inits nodes.
 func (cr *ClusterReconciler) handleInitializing(ctx context.Context, config *redisv1.RedkeyConfig) (reconcileSchedule, error) {
 	expectedReplicas := config.Spec.Primaries + (config.Spec.Primaries * config.Spec.ReplicasPerPrimary)
 
-	ready, err := kubernetes.AllPodsReady(ctx, cr.client, cr.clusterName, cr.namespace, expectedReplicas)
+	up, err := kubernetes.AllPodsUp(ctx, cr.client, cr.clusterName, cr.namespace, expectedReplicas)
 	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("checking pod readiness: %w", err)
+		return reconcileAfterInterval, fmt.Errorf("checking that the pods are up: %w", err)
 	}
 
-	if !ready {
-		cr.logger.Info("Waiting for all pods to be ready",
+	if !up {
+		cr.logger.Info("Waiting for all pods to be up",
 			"expected", expectedReplicas)
 		return reconcileAfterWaitInterval, nil
 	}
 
-	cr.logger.Info("All pods ready, initializing nodes")
+	cr.logger.Info("All pods up, initializing nodes")
 
 	// Init nodes: connect, get IDs
 	password := cr.getPassword(ctx, config)

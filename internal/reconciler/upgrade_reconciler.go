@@ -113,16 +113,16 @@ func (cr *ClusterReconciler) handleFastUpgradeStart(ctx context.Context, config 
 
 func (cr *ClusterReconciler) handleFastUpgradeWaitReady(ctx context.Context, config *redisv1.RedkeyConfig) (reconcileSchedule, error) {
 	totalNodes := config.Spec.Primaries + (config.Spec.Primaries * config.Spec.ReplicasPerPrimary)
-	ready, err := kubernetes.AllPodsReady(ctx, cr.client, cr.clusterName, cr.namespace, totalNodes)
+	up, err := kubernetes.AllPodsUp(ctx, cr.client, cr.clusterName, cr.namespace, totalNodes)
 	if err != nil {
 		return reconcileAfterInterval, fmt.Errorf("checking pods during fast upgrade: %w", err)
 	}
-	if !ready {
-		cr.logger.Info("Fast upgrade: waiting for pods to be ready", "expected", totalNodes)
+	if !up {
+		cr.logger.Info("Fast upgrade: waiting for pods to be up", "expected", totalNodes)
 		return reconcileAfterWaitInterval, nil
 	}
 
-	cr.logger.Info("Fast upgrade: all pods ready, proceeding to cluster formation")
+	cr.logger.Info("Fast upgrade: all pods up, proceeding to cluster formation")
 	cr.updateSubstatus(ctx, config, redisv1.SubstatusEndingFastUpgrade)
 	return reconcileImmediately, nil
 }
@@ -360,23 +360,23 @@ func (cr *ClusterReconciler) handleUpgradeStart(ctx context.Context, config *red
 	return reconcileAfterWaitInterval, nil
 }
 
-// handleUpgradeScalingUp waits for the extra pods to be ready, then meets them into the cluster as
+// handleUpgradeScalingUp waits for the extra pods to be up, then meets them into the cluster as
 // empty primaries: they are the reserve that receives the first shard.
 func (cr *ClusterReconciler) handleUpgradeScalingUp(ctx context.Context, config *redisv1.RedkeyConfig) (reconcileSchedule, error) {
 	currentTotal := config.Spec.Primaries + (config.Spec.Primaries * config.Spec.ReplicasPerPrimary)
 	extra := upgradeExtraNodes(config)
 	targetTotal := currentTotal + extra
 
-	ready, err := kubernetes.AllPodsReady(ctx, cr.client, cr.clusterName, cr.namespace, targetTotal)
+	up, err := kubernetes.AllPodsUp(ctx, cr.client, cr.clusterName, cr.namespace, targetTotal)
 	if err != nil {
 		return reconcileAfterInterval, fmt.Errorf("checking pods during upgrade scale up: %w", err)
 	}
-	if !ready {
-		cr.waitFor(ctx, slog.LevelInfo, "Rolling upgrade: waiting for extra pods to be ready", "expected", targetTotal)
+	if !up {
+		cr.waitFor(ctx, slog.LevelInfo, "Rolling upgrade: waiting for extra pods to be up", "expected", targetTotal)
 		return reconcileAfterWaitInterval, nil
 	}
 
-	cr.logger.Info("Rolling upgrade: extra pods ready, meeting into cluster")
+	cr.logger.Info("Rolling upgrade: extra pods up, meeting into cluster")
 
 	password := cr.getPassword(ctx, config)
 
@@ -539,7 +539,7 @@ func (e *upgradeEnv) Pods(ctx context.Context) ([]upgrade.PodInput, error) {
 		st, ok := pods[o]
 		in := upgrade.PodInput{Ordinal: o, Exists: ok}
 		if ok {
-			in.Ready, in.Terminating, in.OOMKilled, in.Addr = st.Ready, st.Terminating, st.OOMKilled, st.Addr
+			in.Up, in.Terminating, in.OOMKilled, in.Addr = st.Up, st.Terminating, st.OOMKilled, st.Addr
 			in.Current = st.Revision == revision
 		}
 		out = append(out, in)
@@ -628,11 +628,11 @@ func (cr *ClusterReconciler) handleUpgradeScalingDown(ctx context.Context, confi
 		return reconcileAfterInterval, fmt.Errorf("scaling down after upgrade: %w", err)
 	}
 
-	ready, err := kubernetes.AllPodsReady(ctx, cr.client, cr.clusterName, cr.namespace, originalTotal)
+	up, err := kubernetes.AllPodsUp(ctx, cr.client, cr.clusterName, cr.namespace, originalTotal)
 	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("checking readiness after upgrade scale down: %w", err)
+		return reconcileAfterInterval, fmt.Errorf("checking pods after upgrade scale down: %w", err)
 	}
-	if !ready {
+	if !up {
 		cr.waitFor(ctx, slog.LevelInfo, "Rolling upgrade: waiting for pods after scale down", "expected", originalTotal)
 		return reconcileAfterWaitInterval, nil
 	}
@@ -724,7 +724,7 @@ func (cr *ClusterReconciler) extraPodOwningSlots(ctx context.Context, config *re
 		return -1, err
 	}
 	for o, st := range pods {
-		if o < originalTotal || st.Addr == "" || !st.Ready || st.Terminating {
+		if o < originalTotal || !st.Up {
 			continue
 		}
 		c := redis.NewClient(st.Addr, password)

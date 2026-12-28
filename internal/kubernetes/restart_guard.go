@@ -22,18 +22,26 @@ import (
 func restartedGuardedPods(pods []corev1.Pod) []*corev1.Pod {
 	var out []*corev1.Pod
 	for i := range pods {
-		pod := &pods[i]
-		if pod.DeletionTimestamp != nil || pod.Annotations[RestartGuardAnnotation] != "true" {
-			continue
-		}
-		for _, cs := range pod.Status.ContainerStatuses {
-			if cs.Name == redisContainerName && cs.RestartCount > 0 {
-				out = append(out, pod)
-				break
-			}
+		if pod := &pods[i]; pod.DeletionTimestamp == nil && stoppedByRestartGuard(pod) {
+			out = append(out, pod)
 		}
 	}
 	return out
+}
+
+// stoppedByRestartGuard reports whether the pod starts Redis through the restart guard and its Redis container was
+// restarted: Redis stays stopped in it.
+func stoppedByRestartGuard(pod *corev1.Pod) bool {
+	if pod.Annotations[RestartGuardAnnotation] != "true" {
+		return false
+	}
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.Name == redisContainerName && cs.RestartCount > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // RecreateRestartedPods deletes the pods of the cluster whose Redis container was restarted in place
