@@ -153,15 +153,15 @@ func (cr *ClusterReconciler) ensureStandaloneObjects(ctx context.Context, config
 	return reconcileImmediately, nil
 }
 
-// handleStandaloneInitializing waits for the single Redis pod to be ready and
+// handleStandaloneInitializing waits for the single Redis pod to be up and
 // reachable, then transitions to Ready.
 func (cr *ClusterReconciler) handleStandaloneInitializing(ctx context.Context, config *redisv1.RedkeyConfig) (reconcileSchedule, error) {
-	ready, err := kubernetes.AllPodsReady(ctx, cr.client, cr.clusterName, cr.namespace, 1)
+	up, err := kubernetes.AllPodsUp(ctx, cr.client, cr.clusterName, cr.namespace, 1)
 	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("checking standalone pod readiness: %w", err)
+		return reconcileAfterInterval, fmt.Errorf("checking that the standalone pod is up: %w", err)
 	}
-	if !ready {
-		cr.logger.Info("Waiting for standalone pod to be ready")
+	if !up {
+		cr.logger.Info("Waiting for standalone pod to be up")
 		return reconcileAfterWaitInterval, nil
 	}
 
@@ -258,13 +258,13 @@ func (cr *ClusterReconciler) handleStandaloneUpgrading(ctx context.Context, conf
 		return reconcileAfterWaitInterval, nil
 	}
 
-	// Pod runs the new template — wait for it to be Ready and reachable.
-	ready, err := kubernetes.AllPodsReady(ctx, cr.client, cr.clusterName, cr.namespace, 1)
+	// Pod runs the new template — wait for it to be up and reachable.
+	up, err := kubernetes.AllPodsUp(ctx, cr.client, cr.clusterName, cr.namespace, 1)
 	if err != nil {
-		return reconcileAfterInterval, fmt.Errorf("checking standalone pod readiness during upgrade: %w", err)
+		return reconcileAfterInterval, fmt.Errorf("checking that the standalone pod is up during upgrade: %w", err)
 	}
-	if !ready {
-		cr.logger.Info("Waiting for standalone pod to be ready during upgrade")
+	if !up {
+		cr.logger.Info("Waiting for standalone pod to be up during upgrade")
 		return reconcileAfterWaitInterval, nil
 	}
 

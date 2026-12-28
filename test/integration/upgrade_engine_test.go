@@ -42,8 +42,8 @@ type upgradePod struct {
 	// hung reports that the process is stopped (SIGSTOP): the kernel still accepts connections, and nothing answers,
 	// like a Redis whose event loop is blocked.
 	hung bool
-	// notReady makes the pod report not Ready, as a pod that is starting or whose Redis is gone.
-	notReady bool
+	// notUp makes the pod report that it is not up, as a pod that is starting or whose Redis is gone.
+	notUp bool
 }
 
 type upgradeSim struct {
@@ -206,7 +206,7 @@ func (s *upgradeSim) Pods(context.Context) ([]upgrade.PodInput, error) {
 			continue
 		}
 		out = append(out, upgrade.PodInput{
-			Ordinal: o, Exists: true, Ready: !p.notReady, Current: p.current, Addr: p.server.addr(),
+			Ordinal: o, Exists: true, Up: !p.notUp, Current: p.current, Addr: p.server.addr(),
 		})
 	}
 	return out, nil
@@ -723,16 +723,16 @@ var _ = Describe("Shard-by-shard Rolling N+1 upgrade engine (real Redis)", Label
 
 	// redkey-robin#164: Redis does not let a replica start another election until 2 × 2 × cluster-node-timeout after
 	// its last one, so when a shard loses its primary twice in a short while its replica only takes over if Robin
-	// promotes it. During an upgrade the membership healing that does it waited for every pod to be Ready, and the pod
+	// promotes it. During an upgrade the membership healing that does it waited for every pod to be up, and the pod
 	// it waited for was the one that replaced the lost primary.
-	It("promotes the replica of a dead primary while a pod is not Ready", func() {
+	It("promotes the replica of a dead primary while a pod is not up", func() {
 		s := newUpgradeSim(ctx, 3, 1, true)
 		// Pod 4 replicates pod 1; it must not take the shard over by itself, as after a recent election.
 		Expect(s.pods[4].server.client().ConfigSet(ctx, "cluster-replica-no-failover", "yes")).To(Succeed())
-		s.pods[7].notReady = true
-		By("losing the primary of pod 4 while pod 7 is not Ready")
+		s.pods[7].notUp = true
+		By("losing the primary of pod 4 while pod 7 is not up")
 		s.pods[1].server.stop()
-		s.pods[1].notReady = true
+		s.pods[1].notUp = true
 		lostID := ""
 		eventuallyRedis(func(g Gomega) {
 			nodes, err := s.pods[0].server.client().GetClusterNodes(ctx)

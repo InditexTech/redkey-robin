@@ -96,8 +96,9 @@ func (r *Reconciler) clearProgressing(ctx context.Context, config *redisv1.Redke
 
 // progressFingerprint is everything that changes while the configuration moves forward, as a string: the status, the
 // substatus and the partition, and the pods of the cluster with their UID (a pod that is replaced is a different one),
-// whether they are Ready and whether they are being deleted. A pod that restarts in place keeps its UID and is not
-// Ready for the fingerprint, so a crash loop does not look like progress.
+// whether they are up and whether they are being deleted. A pod that restarts in place keeps its UID and is not
+// up for the fingerprint, so a crash loop does not look like progress, and neither does a pod whose readiness comes and
+// goes (redkey-robin#213).
 func progressFingerprint(config *redisv1.RedkeyConfig, pods []kubernetes.PodSnapshot) string {
 	var b strings.Builder
 	b.WriteString(config.Status.Status)
@@ -113,14 +114,14 @@ func progressFingerprint(config *redisv1.RedkeyConfig, pods []kubernetes.PodSnap
 		switch {
 		case pod.Terminating:
 			b.WriteString(":T")
-		case pod.Ready:
-			b.WriteString(":R")
+		case pod.Up:
+			b.WriteString(":U")
 		}
 	}
 	return b.String()
 }
 
-// noProgressMessage says what the stalled configuration is doing, what the pods that are not Ready report and what
+// noProgressMessage says what the stalled configuration is doing, what the pods that are not up report and what
 // Robin waited for, or was blocked by, in its last cycle (redkey-robin#149), which is what the owner of the cluster
 // needs to know to decide (for instance, an image that cannot be pulled, or a pod that does not answer). When a forced
 // configuration waits behind it, it says why it cannot replace it. It does not carry the time that has passed, so that
@@ -139,13 +140,13 @@ func noProgressMessage(
 
 	var problems []string
 	for _, pod := range pods {
-		if !pod.Ready && !pod.Terminating && pod.Problem != "" {
+		if !pod.Up && !pod.Terminating && pod.Problem != "" {
 			problems = append(problems, fmt.Sprintf("%s (%s)", pod.Name, pod.Problem))
 		}
 	}
 	switch {
 	case len(problems) == 0 && wait.empty():
-		message += "; every pod is Ready, so look at the logs of Robin"
+		message += "; every pod is up, so look at the logs of Robin"
 	case len(problems) > 0:
 		more := ""
 		if len(problems) > maxProblemPods {

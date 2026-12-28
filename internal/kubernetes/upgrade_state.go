@@ -7,8 +7,6 @@ package kubernetes
 import (
 	"context"
 	"fmt"
-	"strconv"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -28,8 +26,9 @@ const upgradeStateKey = "state"
 
 // RedisPodStatus is the Kubernetes view of one Redis pod of the cluster.
 type RedisPodStatus struct {
-	Ordinal     int
-	Ready       bool
+	Ordinal int
+	// Up is whether the Redis container runs and has an address (see podUp). It is not the Ready condition.
+	Up          bool
 	Terminating bool
 	// Revision is the pod's controller-revision-hash label.
 	Revision string
@@ -51,24 +50,16 @@ func ListRedisPods(ctx context.Context, c client.Client, clusterName, namespace 
 	out := make(map[int]RedisPodStatus, len(podList.Items))
 	for i := range podList.Items {
 		pod := &podList.Items[i]
-		suffix, ok := strings.CutPrefix(pod.Name, clusterName+"-")
+		ordinal, ok := podOrdinal(clusterName, pod.Name)
 		if !ok {
-			continue
-		}
-		ordinal, err := strconv.Atoi(suffix)
-		if err != nil {
 			continue
 		}
 		st := RedisPodStatus{
 			Ordinal:        ordinal,
+			Up:             podUp(pod),
 			Terminating:    pod.DeletionTimestamp != nil,
 			Revision:       pod.Labels[PodTemplateHashLabel],
 			ConfigChecksum: pod.Annotations[ConfigChecksumAnnotation],
-		}
-		for _, cond := range pod.Status.Conditions {
-			if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
-				st.Ready = true
-			}
 		}
 		for _, cs := range pod.Status.ContainerStatuses {
 			if cs.Name == redisContainerName && cs.LastTerminationState.Terminated != nil &&

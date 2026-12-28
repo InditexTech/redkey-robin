@@ -110,8 +110,9 @@ func (r *Reconciler) replaceWithForcedConfig(
 
 // canAbandonUpgrade reports whether the configuration that is InProgress can be replaced, and if it cannot, why. It
 // can only when it is a Rolling N+1 upgrade that has not moved any data: it is adding its extra pods, which Robin
-// meets into the cluster only when every one of them is Ready, so while one is not, nothing has changed in the
-// cluster itself, only the StatefulSet, the ConfigMap and the Service.
+// meets into the cluster only when every one of them is up, so while one is not, nothing has changed in the
+// cluster itself, only the StatefulSet, the ConfigMap and the Service. The Ready condition does not say it: extra pods
+// that are part of the cluster can be not Ready because a shard is degraded (redkey-robin#213).
 func (cr *ClusterReconciler) canAbandonUpgrade(ctx context.Context, stuck, previous *redisv1.RedkeyConfig) (bool, string, error) {
 	switch {
 	case stuck.Status.Status != redisv1.ClusterStatusUpgrading:
@@ -149,14 +150,14 @@ func (cr *ClusterReconciler) canAbandonUpgrade(ctx context.Context, stuck, previ
 	if err != nil {
 		return false, "", err
 	}
-	ready := int32(0)
+	up := int32(0)
 	for ordinal := total; ordinal < total+extra; ordinal++ {
-		if pod, ok := pods[int(ordinal)]; ok && pod.Ready && !pod.Terminating {
-			ready++
+		if pod, ok := pods[int(ordinal)]; ok && pod.Up {
+			up++
 		}
 	}
-	if ready == extra {
-		return false, "its extra pods are Ready, so they may already be part of the cluster", nil
+	if up == extra {
+		return false, "its extra pods are up, so they may already be part of the cluster", nil
 	}
 	return true, "", nil
 }

@@ -18,12 +18,13 @@ import (
 type PodSnapshot struct {
 	Name string
 	UID  string
-	// Ready is true when the pod is Ready and none of its containers has restarted. A container that restarts
-	// (CrashLoopBackOff) is Ready for a few seconds each time it starts, and that is not progress.
-	Ready       bool
+	// Up is true when the Redis container of the pod runs and has an address (see podUp) and none of its containers has
+	// restarted. A container that restarts (CrashLoopBackOff) runs for a few seconds each time it starts, and that is
+	// not progress. It is not the Ready condition, which can come and go with the state of the cluster.
+	Up          bool
 	Terminating bool
-	// Problem is why the pod is not Ready, as Kubernetes says it: the waiting reason of a container (ImagePullBackOff,
-	// CrashLoopBackOff, CreateContainerConfigError...), Unschedulable, or the phase. Empty when it is Ready or being
+	// Problem is why the pod is not up, as Kubernetes says it: the waiting reason of a container (ImagePullBackOff,
+	// CrashLoopBackOff, CreateContainerConfigError...), Unschedulable, or the phase. Empty when it is up or being
 	// deleted.
 	Problem string
 }
@@ -50,30 +51,21 @@ func ListPodSnapshots(ctx context.Context, c client.Client, clusterName, namespa
 
 func snapshotPod(pod *corev1.Pod) PodSnapshot {
 	snapshot := PodSnapshot{Name: pod.Name, UID: string(pod.UID), Terminating: pod.DeletionTimestamp != nil}
-	ready := isPodReady(pod)
+	up := podUp(pod)
 	restarted := false
 	for i := range pod.Status.ContainerStatuses {
 		if pod.Status.ContainerStatuses[i].RestartCount > 0 {
 			restarted = true
 		}
 	}
-	snapshot.Ready = ready && !restarted
-	if !ready && !snapshot.Terminating {
+	snapshot.Up = up && !restarted
+	if !up && !snapshot.Terminating {
 		snapshot.Problem = podProblem(pod)
 	}
 	return snapshot
 }
 
-func isPodReady(pod *corev1.Pod) bool {
-	for _, cond := range pod.Status.Conditions {
-		if cond.Type == corev1.PodReady {
-			return cond.Status == corev1.ConditionTrue
-		}
-	}
-	return false
-}
-
-// podProblem says why a pod that is not Ready is not, with what Kubernetes reports, most specific first.
+// podProblem says why a pod that is not up is not, with what Kubernetes reports, most specific first.
 func podProblem(pod *corev1.Pod) string {
 	statuses := append(append([]corev1.ContainerStatus{}, pod.Status.InitContainerStatuses...), pod.Status.ContainerStatuses...)
 	for i := range statuses {

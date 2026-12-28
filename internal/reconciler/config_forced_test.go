@@ -41,8 +41,8 @@ func appliedConfig() *redisv1.RedkeyConfig {
 }
 
 // upgradeCluster is what the upgrade left: the StatefulSet with the template of the bad image and the extra pods, the
-// ConfigMap, and the pods, of which the extra ones (ordinals 6 and 7) are Ready or not.
-func upgradeCluster(replicas int32, extraReady bool) []client.Object {
+// ConfigMap, and the pods, of which the extra ones (ordinals 6 and 7) are up or not.
+func upgradeCluster(replicas int32, extraUp bool) []client.Object {
 	sts := &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
 		Spec: appsv1.StatefulSetSpec{
@@ -63,7 +63,7 @@ func upgradeCluster(replicas int32, extraReady bool) []client.Object {
 		objs = append(objs, progressPod(name, true, ""))
 	}
 	for _, name := range []string{"test-cluster-6", "test-cluster-7"} {
-		objs = append(objs, progressPod(name, extraReady, "ImagePullBackOff"))
+		objs = append(objs, progressPod(name, extraUp, "ImagePullBackOff"))
 	}
 	return objs
 }
@@ -127,21 +127,21 @@ func TestForcedConfigAhead(t *testing.T) {
 
 func TestCanAbandonUpgrade(t *testing.T) {
 	for name, tc := range map[string]struct {
-		stuck      func(*redisv1.RedkeyConfig)
-		previous   bool
-		replicas   int32
-		extraReady bool
-		record     bool
-		want       bool
-		reason     string
+		stuck    func(*redisv1.RedkeyConfig)
+		previous bool
+		replicas int32
+		extraUp  bool
+		record   bool
+		want     bool
+		reason   string
 	}{
 		"adding the extra pods, which cannot start": {previous: true, replicas: 8, want: true},
 		"the upgrade has not scaled the StatefulSet yet": {
 			previous: true, replicas: 6, want: true,
 			stuck: func(c *redisv1.RedkeyConfig) { c.Status.Substatus.Status = "" },
 		},
-		"the extra pods are Ready": {
-			previous: true, replicas: 8, extraReady: true, want: false, reason: "extra pods are Ready",
+		"the extra pods are up, although not Ready": {
+			previous: true, replicas: 8, extraUp: true, want: false, reason: "extra pods are up",
 		},
 		"shards are being moved": {
 			previous: true, replicas: 8, want: false, reason: "already started to move shards (SyncingReplicas)",
@@ -171,7 +171,7 @@ func TestCanAbandonUpgrade(t *testing.T) {
 			if tc.stuck != nil {
 				tc.stuck(stuck)
 			}
-			objs := append(upgradeCluster(tc.replicas, tc.extraReady), testRedkey())
+			objs := append(upgradeCluster(tc.replicas, tc.extraUp), testRedkey())
 			if tc.record {
 				objs = append(objs, &corev1.ConfigMap{
 					ObjectMeta: metav1.ObjectMeta{Name: kubernetes.UpgradeStateName("test-cluster"), Namespace: "default"},

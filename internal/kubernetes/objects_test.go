@@ -604,47 +604,6 @@ func TestClusterLabels(t *testing.T) {
 	}
 }
 
-func TestAllPodsReady_StatefulSetNotFound(t *testing.T) {
-	fakeClient := fake.NewClientBuilder().WithScheme(testScheme).Build()
-
-	_, err := AllPodsReady(context.Background(), fakeClient, "missing", "default", 3)
-	if err == nil {
-		t.Fatal("expected error for missing StatefulSet")
-	}
-}
-
-func TestAllPodsReady_NotEnoughReplicas(t *testing.T) {
-	sts := &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
-		Status:     appsv1.StatefulSetStatus{ReadyReplicas: 1},
-	}
-	fakeClient := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(sts).Build()
-
-	ready, err := AllPodsReady(context.Background(), fakeClient, "test-cluster", "default", 3)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if ready {
-		t.Fatal("expected not ready with 1/3 replicas")
-	}
-}
-
-func TestAllPodsReady_AllReady(t *testing.T) {
-	sts := &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
-		Status:     appsv1.StatefulSetStatus{ReadyReplicas: 3},
-	}
-	fakeClient := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(sts).Build()
-
-	ready, err := AllPodsReady(context.Background(), fakeClient, "test-cluster", "default", 3)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !ready {
-		t.Fatal("expected ready with 3/3 replicas")
-	}
-}
-
 func TestGetPodAddresses_NoPods(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().WithScheme(testScheme).Build()
 

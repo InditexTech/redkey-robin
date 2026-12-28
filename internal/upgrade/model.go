@@ -101,9 +101,10 @@ func (r *Record) clone() *Record {
 // Pod is the state of one StatefulSet pod: its Kubernetes status and, when reachable, its own
 // Redis view (see redis.SelfState).
 type Pod struct {
-	Ordinal     int
-	Exists      bool
-	Ready       bool
+	Ordinal int
+	Exists  bool
+	// Up is whether the Redis container runs and has an address (see PodInput).
+	Up          bool
 	Terminating bool
 	// Current reports whether the pod runs the StatefulSet's desired pod template revision.
 	Current bool

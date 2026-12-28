@@ -443,10 +443,10 @@ func TestClusterReconciler_UpdateNodeStatus(t *testing.T) {
 	}
 }
 
-func TestClusterReconciler_HandleInitializing_PodsReady_ButNoPodsFound(t *testing.T) {
+func TestClusterReconciler_HandleInitializing_CountsPodsAndNotTheReadyReplicas(t *testing.T) {
 	cfg := testClusterConfig(redisv1.ClusterStatusInitializing)
 	owner := testOwnerCluster()
-	// Create StatefulSet with ReadyReplicas=3 but no pods exist
+	// The StatefulSet reports 3 Ready replicas, but no pod exists.
 	sts := &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
 		Status:     appsv1.StatefulSetStatus{ReadyReplicas: 3},
@@ -460,14 +460,13 @@ func TestClusterReconciler_HandleInitializing_PodsReady_ButNoPodsFound(t *testin
 
 	cr := NewClusterReconciler(fakeClient, "test-cluster", "default", config.NewRuntimeConfig())
 
-	// Pods are "ready" per STS status, but initNodes will fail because no pods exist
-	_, err := cr.ReconcileCluster(context.Background(), cfg, nil)
-	if err == nil {
-		t.Fatal("expected error when no pods have IPs")
+	schedule, err := cr.ReconcileCluster(context.Background(), cfg, nil)
+	if err != nil || schedule != reconcileAfterWaitInterval {
+		t.Fatalf("got schedule %v and error %v, want a wait for the pods", schedule, err)
 	}
 }
 
-func TestClusterReconciler_HandleInitializing_NotReady(t *testing.T) {
+func TestClusterReconciler_HandleInitializing_NotUp(t *testing.T) {
 	cfg := testClusterConfig(redisv1.ClusterStatusInitializing)
 	owner := testOwnerCluster()
 	sts := &appsv1.StatefulSet{
