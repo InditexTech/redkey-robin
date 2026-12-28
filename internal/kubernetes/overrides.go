@@ -40,6 +40,7 @@ var requiredServicePortNames = map[string]struct{}{
 //   - spec.selector       — must keep matching the managed pods
 //   - the "redis" container, kept at index 0
 //   - the "config" and "data" volumes
+//   - the restart-guard annotation of the pod template (see applyRestartGuard)
 //   - spec.volumeClaimTemplates, unless the override sets its own
 //
 // A nil override returns the base unchanged.
@@ -56,6 +57,12 @@ func applyStatefulSetOverride(base *appsv1.StatefulSet, override *redisv1.Partia
 	baseVolumes := base.Spec.Template.Spec.Volumes
 	baseVCT := base.Spec.VolumeClaimTemplates
 	baseRetention := base.Spec.PersistentVolumeClaimRetentionPolicy
+	// The annotation goes with the entrypoint of the Redis container, which the merge keeps: without it the container
+	// does not start Redis again after a restart, and Robin does not find the pod to recreate it.
+	var baseGuard map[string]string
+	if guard, ok := base.Spec.Template.Annotations[RestartGuardAnnotation]; ok {
+		baseGuard = map[string]string{RestartGuardAnnotation: guard}
+	}
 
 	var overrideSpec *redisv1.PartialStatefulSetSpec
 	if override.Spec != nil {
@@ -107,7 +114,7 @@ func applyStatefulSetOverride(base *appsv1.StatefulSet, override *redisv1.Partia
 		tplAnnotations = overrideSpec.Template.Metadata.Annotations
 	}
 	result.Spec.Template.Labels = mergeMeta(specLabels, tplLabels, clusterBase)
-	result.Spec.Template.Annotations = mergeMeta(specAnnotations, tplAnnotations, nil)
+	result.Spec.Template.Annotations = mergeMeta(specAnnotations, tplAnnotations, baseGuard)
 
 	return result, nil
 }
