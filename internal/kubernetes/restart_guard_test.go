@@ -6,6 +6,7 @@ package kubernetes
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"testing"
 
@@ -44,6 +45,49 @@ func TestBuildStatefulSet_EphemeralClusterStartsRedisThroughTheRestartGuard(t *t
 	if !mounted || volume == nil || volume.EmptyDir == nil || volume.EmptyDir.Medium != "" {
 		t.Errorf("the guard needs an emptyDir on disk (a memory one would not survive a node reboot): mounted=%v volume=%+v",
 			mounted, volume)
+	}
+}
+
+// The entrypoint and the annotation go together: with the first one alone the container does not start Redis again and
+// Robin does not find the pod to recreate it, so an override must not take the annotation away (redkey-robin#242).
+func TestRestartGuard_AnOverrideKeepsTheAnnotation(t *testing.T) {
+	persistent := testConfig()
+	persistent.Spec.Ephemeral, persistent.Spec.Storage = false, "1Gi"
+	for name, tc := range map[string]struct {
+		config   *redisv1.RedkeyConfig
+		metadata metav1.ObjectMeta
+		want     map[string]string
+	}{
+		"only labels": {testConfig(), metav1.ObjectMeta{Labels: map[string]string{"team": "a"}},
+			map[string]string{RestartGuardAnnotation: "true", "from": "spec"}},
+		"other annotations, which replace the ones of the spec": {testConfig(),
+			metav1.ObjectMeta{Annotations: map[string]string{"scrape": "yes"}},
+			map[string]string{RestartGuardAnnotation: "true", "scrape": "yes"}},
+		"another value": {testConfig(), metav1.ObjectMeta{Annotations: map[string]string{RestartGuardAnnotation: "false"}},
+			map[string]string{RestartGuardAnnotation: "true"}},
+		"nothing in the pod metadata": {testConfig(), metav1.ObjectMeta{},
+			map[string]string{RestartGuardAnnotation: "true", "from": "spec"}},
+		"a persistent cluster": {persistent, metav1.ObjectMeta{Labels: map[string]string{"team": "a"}},
+			map[string]string{"from": "spec"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.config.Spec.Annotations = &map[string]string{"from": "spec"}
+			tc.config.Spec.Override = &redisv1.RedkeyOverrideSpec{StatefulSet: &redisv1.PartialStatefulSet{
+				Spec: &redisv1.PartialStatefulSetSpec{Template: &redisv1.PartialPodTemplateSpec{Metadata: tc.metadata}},
+			}}
+			c := createClusterStatefulSet(t, tc.config, testOwner())
+			if got := getStatefulSet(t, c).Spec.Template.Annotations; !maps.Equal(got, tc.want) {
+				t.Errorf("created with %v, want %v", got, tc.want)
+			}
+
+			err := UpdateStatefulSetTemplate(context.Background(), c, "test-cluster", "default", tc.config, testOwner(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := getStatefulSet(t, c).Spec.Template.Annotations; !maps.Equal(got, tc.want) {
+				t.Errorf("an upgrade left %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
