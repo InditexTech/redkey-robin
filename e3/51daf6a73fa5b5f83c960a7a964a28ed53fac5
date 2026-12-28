@@ -1,0 +1,127 @@
+internal/reconciler/progress.go
+  s_00d6d1a4b466b8::t_93ebd982e6bc27 149
+  s_00d6d1a4b466b8::t_cef3b9d104957b 124
+  s_00d6d1a4b466b8::t_d76454cb364b63 117-118
+  s_00d6d1a4b466b8::t_5166a571db433e 143
+  s_00d6d1a4b466b8::t_a2cedd0baa6b87 99-101
+internal/reconciler/cluster_reconciler.go
+  s_00d6d1a4b466b8::t_7be14a69381feb 341
+  s_00d6d1a4b466b8::t_0dfcdd106712c0 345,347,350-351,356
+  s_00d6d1a4b466b8::t_fd4439221ef6b8 122
+internal/reconciler/upgrade_reconciler.go
+  s_00d6d1a4b466b8::t_2f6dbcc104e515 631,633,635
+  s_00d6d1a4b466b8::t_02668ebb4940f9 370,374-375,379
+  s_00d6d1a4b466b8::t_db84df38c70043 542
+  s_00d6d1a4b466b8::t_77a986a6d54b37 727
+  s_00d6d1a4b466b8::t_0a444385b61496 363
+  s_00d6d1a4b466b8::t_150e809dfe4983 116,120-121,125
+internal/kubernetes/pod_progress_test.go
+  s_00d6d1a4b466b8::t_0bf079555784b5 18,26-27,29,37-38
+  s_00d6d1a4b466b8::t_4e6516baebb2c2 72,74
+  s_00d6d1a4b466b8::t_82ee24ccbf3821 46
+  s_00d6d1a4b466b8::t_c786bbc6de9fd1 93
+  s_00d6d1a4b466b8::t_8982ba3a205990 58
+  s_00d6d1a4b466b8::t_b677392a6b890c 98
+internal/reconciler/upgrade_reconciler_test.go
+  s_00d6d1a4b466b8::t_74c2ed2b17bd1d 492,494,505
+  s_00d6d1a4b466b8::t_5951388b2e0c31 260,274,279
+internal/upgrade/model.go
+  s_00d6d1a4b466b8::t_dc0cadc05f7cc7 104-107
+internal/reconciler/cluster_reconciler_test.go
+  s_00d6d1a4b466b8::t_1fa76978c7e222 446,449,463-465,469
+AGENTS.md
+  s_00d6d1a4b466b8::t_e3a60234de59ff 407
+  s_00d6d1a4b466b8::t_1cc4a7aa6f9f03 289
+  s_00d6d1a4b466b8::t_519be92c575a0a 225-226
+  s_00d6d1a4b466b8::t_73d4a03a012ee0 398
+  s_00d6d1a4b466b8::t_8dfb4c3b5b256f 410
+internal/kubernetes/pod_up_test.go
+  s_00d6d1a4b466b8::t_6eff264ddc6557 1-48,50-78
+  s_00d6d1a4b466b8::t_f5f137ff423f86 49
+internal/kubernetes/restart_guard.go
+  s_00d6d1a4b466b8::t_8455ecebef3978 25-26,32-44
+  s_00d6d1a4b466b8::t_2986dfea810271 45-46
+internal/upgrade/planner_test.go
+  s_00d6d1a4b466b8::t_95858128617cb3 1251
+  s_00d6d1a4b466b8::t_e649f8160e59ff 754
+  s_00d6d1a4b466b8::t_7881a04b3b3cb9 38
+  s_00d6d1a4b466b8::t_f7a2a9bf8a703d 108
+  s_00d6d1a4b466b8::t_44e4561b7c9433 1256
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_52a94bb295b92a 90
+internal/upgrade/engine.go
+  s_00d6d1a4b466b8::t_67fc27965a73ae 22-26
+  s_00d6d1a4b466b8::t_4ce9986fe1273a 142
+  s_00d6d1a4b466b8::t_30264a80991122 131
+  s_00d6d1a4b466b8::t_6783a5c5edbf5a 47
+  s_00d6d1a4b466b8::t_a16845ba4dddd3 252,254
+  s_00d6d1a4b466b8::t_35a7e91835bf12 225-226,228-229,232
+test/integration/upgrade_engine_test.go
+  s_00d6d1a4b466b8::t_c74185989db63b 209
+  s_00d6d1a4b466b8::t_aa8056fd18821c 45-46
+  s_00d6d1a4b466b8::t_f2a2e5c216c51a 726,728
+  s_00d6d1a4b466b8::t_e9520113d1d491 732-733,735
+internal/reconciler/pod_up_test.go
+  s_00d6d1a4b466b8::t_608738e6467f31 68-74
+  s_00d6d1a4b466b8::t_d81d9fa805969a 8-12
+  s_00d6d1a4b466b8::t_2a0a04dc492991 81-92
+  s_00d6d1a4b466b8::t_34e1b049369199 5-7
+  s_00d6d1a4b466b8::t_a1157b99df737f 13-15,65-67
+  s_00d6d1a4b466b8::t_0cac4bedd66e77 75-80
+  s_00d6d1a4b466b8::t_c1816fc2eb9f93 93-95
+  s_00d6d1a4b466b8::t_74600864f1c325 1-4,16-64,96-98
+internal/upgrade/planner.go
+  s_00d6d1a4b466b8::t_3074cfbb3c797d 229
+  s_00d6d1a4b466b8::t_9041f6284594f4 197,200,203-204
+  s_00d6d1a4b466b8::t_28fe39d2d66b3b 184,186
+  s_00d6d1a4b466b8::t_8ea4128548950d 39
+internal/reconciler/standalone_reconciler.go
+  s_00d6d1a4b466b8::t_6a3a0a6138d136 156,159,161,163-164
+  s_00d6d1a4b466b8::t_7c38defca31475 261-262,264,266-267
+internal/reconciler/config_forced_test.go
+  s_00d6d1a4b466b8::t_e40e3a2c53bf9f 66
+  s_00d6d1a4b466b8::t_bc2cf3150a2ffc 143-144
+  s_00d6d1a4b466b8::t_2863812fb09803 174
+  s_00d6d1a4b466b8::t_1da9f1e7975bae 130-136
+  s_00d6d1a4b466b8::t_3f0c16f6112381 44-45
+internal/reconciler/standalone_reconciler_test.go
+  s_00d6d1a4b466b8::t_e873eca048c644 282,284,297
+internal/reconciler/config_forced.go
+  s_00d6d1a4b466b8::t_62471b4b4eaf20 153,155-156,159-160
+  s_00d6d1a4b466b8::t_a3cc0950e1900f 113-115
+internal/kubernetes/upgrade_state.go
+  s_00d6d1a4b466b8::t_f5d6c6341db82d 29-31
+  s_00d6d1a4b466b8::t_ccb4892da4695e 53,59
+internal/kubernetes/pod_progress.go
+  s_00d6d1a4b466b8::t_10901d04e73fd0 21-24,26-27
+  s_00d6d1a4b466b8::t_1b8c879644a1c1 54,61-62,68
+internal/reconciler/progress_test.go
+  s_00d6d1a4b466b8::t_302df038b26178 280,284,287,293-311
+  s_00d6d1a4b466b8::t_9f807508808f16 317
+  s_00d6d1a4b466b8::t_405ddd91c4ec8b 28-29,37-39
+  s_00d6d1a4b466b8::t_9e268740e77290 154
+  s_00d6d1a4b466b8::t_26c76a4f13fb95 312-313
+internal/kubernetes/pod_up.go
+  s_00d6d1a4b466b8::t_5b9717f9dfdbcc 1-33,35-71
+  s_00d6d1a4b466b8::t_a4f796f01c5140 34
+internal/reconciler/scale_reconciler.go
+  s_00d6d1a4b466b8::t_0d2c075b4117e0 184,186,188-189
+  s_00d6d1a4b466b8::t_14ae493189b60a 1085,1087,1089-1090
+  s_00d6d1a4b466b8::t_5dbe1ae6e73ea2 176
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "e351daf6a73fa5b5f83c960a7a964a28ed53fac5",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
