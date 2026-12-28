@@ -279,9 +279,9 @@ func TestStandalone_ScalingToZero_DeletesObjects(t *testing.T) {
 }
 
 // standalonePod builds the single standalone pod (ordinal 0) carrying the given
-// controller-revision-hash label, marked Ready.
+// controller-revision-hash label. It is up, at an address where nothing answers.
 func standalonePod(revision string) *corev1.Pod {
-	return &corev1.Pod{
+	return markUp(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-cluster-0",
 			Namespace: "default",
@@ -294,10 +294,7 @@ func standalonePod(revision string) *corev1.Pod {
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{{Name: "redis", Image: "redis:7"}},
 		},
-		Status: corev1.PodStatus{
-			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
-		},
-	}
+	}, "127.0.0.1")
 }
 
 func newStandaloneReconciler(objs ...client.Object) *ClusterReconciler {

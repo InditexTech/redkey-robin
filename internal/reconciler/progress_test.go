@@ -25,11 +25,8 @@ import (
 
 var progressT0 = time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
 
-func progressPod(name string, ready bool, waiting string) *corev1.Pod {
-	status := corev1.ConditionFalse
-	if ready {
-		status = corev1.ConditionTrue
-	}
+// progressPod is a pod of the cluster that is up or not. It is never Ready: the progress does not look at it.
+func progressPod(name string, up bool, waiting string) *corev1.Pod {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: "default", UID: types.UID("uid-" + name),
@@ -37,8 +34,9 @@ func progressPod(name string, ready bool, waiting string) *corev1.Pod {
 		},
 		Status: corev1.PodStatus{
 			Phase:             corev1.PodRunning,
-			Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: status}},
-			ContainerStatuses: []corev1.ContainerStatus{{Name: "redis"}},
+			PodIP:             "10.0.0.1",
+			Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+			ContainerStatuses: []corev1.ContainerStatus{{Name: "redis", Started: &up}},
 		},
 	}
 	if waiting != "" {
@@ -153,7 +151,7 @@ func TestReportProgress_ProgressStartsTheCountAgain(t *testing.T) {
 	if err := r.client.Get(context.Background(), types.NamespacedName{Name: "test-cluster-3", Namespace: "default"}, pod); err != nil {
 		t.Fatal(err)
 	}
-	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	pod.Status.ContainerStatuses[0].Started = new(true)
 	pod.Status.ContainerStatuses[0].State = corev1.ContainerState{}
 	if err := r.client.Status().Update(context.Background(), pod); err != nil {
 		t.Fatal(err)
@@ -279,23 +277,44 @@ func TestNoProgressMessageNamesAtMostFivePods(t *testing.T) {
 	}
 }
 
-func TestNoProgressMessageWhenEveryPodIsReady(t *testing.T) {
+func TestNoProgressMessageWhenEveryPodIsUp(t *testing.T) {
 	config := makeConfigWithLabels("test-cluster-2", 2, redisv1.ConfigPhaseInProgress, 3, 0)
 	config.Status.Status = redisv1.ClusterStatusScalingDown
 
-	message := noProgressMessage(config, progressT0, []kubernetes.PodSnapshot{{Name: "c-0", Ready: true}}, forcedBlock{},
+	message := noProgressMessage(config, progressT0, []kubernetes.PodSnapshot{{Name: "c-0", Up: true}}, forcedBlock{},
 		waitReason{})
 
-	want := "ScalingDown has made no progress since 2026-12-17T10:00:00Z; every pod is Ready, so look at the logs of Robin"
+	want := "ScalingDown has made no progress since 2026-12-17T10:00:00Z; every pod is up, so look at the logs of Robin"
 	if message != want {
 		t.Errorf("message %q, want %q", message, want)
+	}
+}
+
+// A readiness probe that depends on the state of the cluster makes the pods come and go: that is not progress, and it
+// must not hide that the configuration has stalled (redkey-robin#213).
+func TestReportProgress_AReadinessThatComesAndGoesIsNotProgress(t *testing.T) {
+	r, now := progressReconciler(t, time.Minute, upgradeInProgress(), progressPod("test-cluster-0", true, ""))
+	report(t, r, "test-cluster-2")
+
+	pod := &corev1.Pod{}
+	if err := r.client.Get(context.Background(), types.NamespacedName{Name: "test-cluster-0", Namespace: "default"}, pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Status.Conditions[0].Status = corev1.ConditionTrue
+	if err := r.client.Status().Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	*now = progressT0.Add(time.Minute)
+
+	if got := progressingOf(report(t, r, "test-cluster-2")); got.Status != metav1.ConditionFalse || got.Reason != redisv1.ReasonNoProgress {
+		t.Errorf("got %+v, want NoProgress", got)
 	}
 }
 
 func TestNoProgressMessageSaysWhatRobinWaitsForOrIsBlockedBy(t *testing.T) {
 	config := upgradeInProgress()
 	config.Status.Substatus.Status = "FailingOver"
-	ready := []kubernetes.PodSnapshot{{Name: "test-cluster-1", Ready: true}}
+	ready := []kubernetes.PodSnapshot{{Name: "test-cluster-1", Up: true}}
 	for _, tt := range []struct {
 		name string
 		pods []kubernetes.PodSnapshot

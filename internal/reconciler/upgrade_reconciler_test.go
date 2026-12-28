@@ -257,7 +257,7 @@ func TestHandleFastUpgrade_WaitReady_NotReady(t *testing.T) {
 	}
 }
 
-func TestHandleFastUpgrade_WaitReady_AllReady(t *testing.T) {
+func TestHandleFastUpgrade_WaitReady_AllUp(t *testing.T) {
 	cfg := testClusterConfig(redisv1.ClusterStatusUpgrading)
 	cfg.Spec.PurgeKeysOnRebalance = boolPtr(true)
 	cfg.Spec.Primaries = 3
@@ -265,20 +265,18 @@ func TestHandleFastUpgrade_WaitReady_AllReady(t *testing.T) {
 	cfg.Status.Substatus.Status = redisv1.SubstatusFastUpgrading
 	owner := testOwnerCluster()
 
-	// StatefulSet with 3 ready replicas
 	replicas := int32(3)
 	sts := &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-cluster",
 			Namespace: "default",
 		},
-		Spec:   appsv1.StatefulSetSpec{Replicas: &replicas},
-		Status: appsv1.StatefulSetStatus{ReadyReplicas: 3},
+		Spec: appsv1.StatefulSetSpec{Replicas: &replicas},
 	}
 
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(clusterTestScheme).
-		WithObjects(owner, cfg, sts).
+		WithObjects(owner, cfg, sts, upgradePod(0, "rev"), upgradePod(1, "rev"), upgradePod(2, "rev")).
 		WithStatusSubresource(&redisv1.RedkeyConfig{}).
 		Build()
 
@@ -491,9 +489,9 @@ func TestRollingUpgradeSubstatusRouting(t *testing.T) {
 	}
 }
 
-// upgradePod builds a Ready pod at the given ordinal carrying the given controller-revision-hash.
+// upgradePod builds a pod that is up at the given ordinal carrying the given controller-revision-hash.
 func upgradePod(ordinal int, revision string) *corev1.Pod {
-	return &corev1.Pod{
+	return markUp(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      fmt.Sprintf("test-cluster-%d", ordinal),
 			Namespace: "default",
@@ -504,11 +502,7 @@ func upgradePod(ordinal int, revision string) *corev1.Pod {
 			},
 		},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "redis", Image: "redis:8"}}},
-		Status: corev1.PodStatus{
-			PodIP:      fmt.Sprintf("10.0.0.%d", ordinal+1),
-			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
-		},
-	}
+	}, fmt.Sprintf("10.0.0.%d", ordinal+1))
 }
 
 // TestRollingUpgradeLegacySubstatusStops verifies that an upgrade left by an older Robin, which

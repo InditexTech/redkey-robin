@@ -35,7 +35,7 @@ type simPod struct {
 	persisting  bool
 	persistLeft int
 	oom         bool
-	hung        bool // Ready, but Redis does not answer
+	hung        bool // up, but Redis does not answer
 }
 
 type sim struct {
@@ -105,7 +105,7 @@ func (s *sim) byID(id string) *simPod {
 func (s *sim) snapshot() Snapshot {
 	snap := Snapshot{Primaries: s.p, ReplicasPerPrimary: s.r, Ephemeral: s.ephemeral}
 	for _, p := range s.pods {
-		pod := Pod{Ordinal: p.ordinal, Exists: p.exists, Ready: p.exists, Current: p.current, OOMKilled: p.oom,
+		pod := Pod{Ordinal: p.ordinal, Exists: p.exists, Up: p.exists, Current: p.current, OOMKilled: p.oom,
 			Addr: fmt.Sprintf("pod-%d:6379", p.ordinal), Reachable: p.exists && !p.hung}
 		if pod.Reachable {
 			pod.ID, pod.Master, pod.MasterID = p.id, p.master, p.masterID
@@ -751,7 +751,7 @@ func TestPlanResumesWhenRecordLostBetweenSteps(t *testing.T) {
 	s.run(nil)
 }
 
-func TestPlanWaitsForNotReadyPods(t *testing.T) {
+func TestPlanWaitsForPodsThatAreNotUp(t *testing.T) {
 	s := newSim(t, 3, 1, true, canonical(3, 1))
 	s.pods[4].exists = false
 	d := Plan(Input{Snapshot: s.snapshot(), Config: simConfig, ConfigUID: simUID})
@@ -1248,12 +1248,12 @@ func TestPlanReplacesADestinationThatFollowsAnotherShardAfterTheFailover(t *test
 	}
 }
 
-func TestPlanWaitsForANotReadyPodAfterAnOOMKill(t *testing.T) {
+func TestPlanWaitsForAPodThatIsNotUpAfterAnOOMKill(t *testing.T) {
 	s := newSim(t, 3, 1, true, canonical(3, 1))
 	s.step() // record the first step
 	snap := s.snapshot()
 	snap.Pods[6].OOMKilled = true
-	snap.Pods[6].Ready = false
+	snap.Pods[6].Up = false
 	d := Plan(Input{Snapshot: snap, Record: s.rec, Config: simConfig, ConfigUID: simUID})
 	if !strings.Contains(d.Wait, "OOM kill") || !strings.Contains(d.Wait, "raise the memory limit") || len(d.Actions) > 0 {
 		t.Fatalf("expected a wait that names the OOM kill and what to do, got %+v", d)
