@@ -1,0 +1,51 @@
+internal/kubernetes/failover_on_shutdown_test.go
+  s_00d6d1a4b466b8::t_38dd0117cb8f58 1-81
+internal/reconciler/reconciler.go
+  s_00d6d1a4b466b8::t_12b51edcb34526 250
+  s_00d6d1a4b466b8::t_ab2c38f5f12092 394-396,398
+  s_00d6d1a4b466b8::t_fe8e46070ea3ad 393,397,399-401
+internal/reconciler/config_changes_test.go
+  s_00d6d1a4b466b8::t_0f139809a8b6ba 433-460
+internal/reconciler/config_changes.go
+  s_00d6d1a4b466b8::t_5e359b23fa780f 39-40
+  s_00d6d1a4b466b8::t_c920e0b6cc991d 13
+  s_00d6d1a4b466b8::t_5e2097031e0a15 184-190
+test/integration/failover_on_shutdown_test.go
+  s_00d6d1a4b466b8::t_7f644729b632e5 1-22,44-62,64-65,67-79,81-90,92-101,103-116,118-143,146-155
+  s_00d6d1a4b466b8::t_7d074a94ba7bb9 80
+  s_00d6d1a4b466b8::t_6fb0e245fe9219 42-43
+  s_00d6d1a4b466b8::t_558e0e42e8c133 23-41
+  s_00d6d1a4b466b8::t_d900758d884cea 91
+  s_00d6d1a4b466b8::t_09c41a85fda6b6 117
+  s_00d6d1a4b466b8::t_ff0dbaf10876e1 145
+  s_00d6d1a4b466b8::t_a67785359f29c3 102
+  s_00d6d1a4b466b8::t_3f3646e9ae4fbe 63,66
+  s_00d6d1a4b466b8::t_aa952d999b015f 144
+AGENTS.md
+  s_00d6d1a4b466b8::t_f256964ecefa99 377-380
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_8222b56b560268 15
+internal/kubernetes/failover_on_shutdown.go
+  s_00d6d1a4b466b8::t_2b49dd5ae5c2c6 1-105
+internal/kubernetes/objects.go
+  s_00d6d1a4b466b8::t_fbdc6f695984ad 621-624
+internal/kubernetes/overrides.go
+  s_00d6d1a4b466b8::t_88ae72b32bcd1b 232,237-243
+  s_00d6d1a4b466b8::t_90cd085349f7d6 244-245
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "c3289c001086dec9b5e60409176e4bad2d55cc83",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
