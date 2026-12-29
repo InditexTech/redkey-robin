@@ -777,10 +777,12 @@ func ensurePDB(ctx context.Context, c client.Client, clusterName, namespace stri
 	// desired state. Setting the full desired maps also prunes removed keys.
 	if !reflect.DeepEqual(existing.Spec.MinAvailable, desired.Spec.MinAvailable) ||
 		!reflect.DeepEqual(existing.Spec.MaxUnavailable, desired.Spec.MaxUnavailable) ||
+		!reflect.DeepEqual(existing.Spec.UnhealthyPodEvictionPolicy, desired.Spec.UnhealthyPodEvictionPolicy) ||
 		!reflect.DeepEqual(existing.Labels, desired.Labels) ||
 		!reflect.DeepEqual(existing.Annotations, desired.Annotations) {
 		existing.Spec.MinAvailable = desired.Spec.MinAvailable
 		existing.Spec.MaxUnavailable = desired.Spec.MaxUnavailable
+		existing.Spec.UnhealthyPodEvictionPolicy = desired.Spec.UnhealthyPodEvictionPolicy
 		existing.Labels = desired.Labels
 		existing.Annotations = desired.Annotations
 		return c.Update(ctx, existing)
@@ -803,13 +805,20 @@ func buildPDB(pdbName, clusterName, namespace string, config *redisv1.RedkeyConf
 			Selector: &metav1.LabelSelector{
 				MatchLabels: clusterLabels(clusterName),
 			},
+			// A running pod that is not Ready can be evicted when the budget allows it. It is the default of the API
+			// server, set so that it does not depend on it (Kubernetes 1.27 or later honors it).
+			UnhealthyPodEvictionPolicy: new(policyv1.IfHealthyBudget),
 		},
 	}
 
-	if config.Spec.Pdb.PdbSizeAvailable.String() != "0" && config.Spec.Pdb.PdbSizeAvailable.String() != "" {
+	switch {
+	case config.Spec.Pdb.PdbSizeAvailable.String() != "0" && config.Spec.Pdb.PdbSizeAvailable.String() != "":
 		pdb.Spec.MinAvailable = &config.Spec.Pdb.PdbSizeAvailable
-	} else if config.Spec.Pdb.PdbSizeUnavailable.String() != "0" && config.Spec.Pdb.PdbSizeUnavailable.String() != "" {
+	case config.Spec.Pdb.PdbSizeUnavailable.String() != "0" && config.Spec.Pdb.PdbSizeUnavailable.String() != "":
 		pdb.Spec.MaxUnavailable = &config.Spec.Pdb.PdbSizeUnavailable
+	case config.Spec.ReplicasPerPrimary > 0:
+		// A PDB with neither size allows no eviction at all, so no node with a pod of the cluster can be drained.
+		pdb.Spec.MaxUnavailable = new(intstr.FromInt32(1))
 	}
 
 	return pdb

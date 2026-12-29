@@ -759,6 +759,38 @@ func TestBuildPDB_MinAvailable(t *testing.T) {
 	}
 }
 
+// redkey-robin#214: a PDB with neither size allows no eviction at all, so a cluster with replicas gets one pod at a
+// time when no size is set.
+func TestBuildPDB_DefaultSizeAndEvictionPolicy(t *testing.T) {
+	cases := []struct {
+		name                string
+		replicas            int32
+		available           intstr.IntOrString
+		wantMin, wantMaxOne bool
+	}{
+		{"replicas and no sizes", 1, intstr.IntOrString{}, false, true},
+		{"replicas and a size", 1, intstr.FromString("50%"), true, false},
+		{"no replicas and no sizes", 0, intstr.IntOrString{}, false, false},
+	}
+	for _, tc := range cases {
+		cfg := testConfig()
+		cfg.Spec.ReplicasPerPrimary = tc.replicas
+		cfg.Spec.Pdb.PdbSizeAvailable = tc.available
+
+		spec := buildPDB("test-cluster", "test-cluster", "default", cfg).Spec
+
+		if got := spec.MinAvailable != nil; got != tc.wantMin {
+			t.Errorf("%s: minAvailable = %v", tc.name, spec.MinAvailable)
+		}
+		if got := spec.MaxUnavailable != nil && spec.MaxUnavailable.String() == "1"; got != tc.wantMaxOne {
+			t.Errorf("%s: maxUnavailable = %v", tc.name, spec.MaxUnavailable)
+		}
+		if p := spec.UnhealthyPodEvictionPolicy; p == nil || *p != policyv1.IfHealthyBudget {
+			t.Errorf("%s: unhealthyPodEvictionPolicy = %v", tc.name, p)
+		}
+	}
+}
+
 // --- Scaling helpers ---
 
 func TestScaleStatefulSet_UpdatesReplicas(t *testing.T) {
