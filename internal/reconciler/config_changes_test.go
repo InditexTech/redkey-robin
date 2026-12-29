@@ -430,6 +430,34 @@ func TestDetectChanges_InPlaceOnly_ServiceOverride(t *testing.T) {
 	}
 }
 
+// redkey-robin#215: failoverOnShutdown changes the pod template only in a cluster with replicas. Going to 0 replicas
+// with it on must not ask for an upgrade, which would be a Fast Upgrade that deletes every key.
+func TestDetectChanges_FailoverOnShutdown(t *testing.T) {
+	on := &redisv1.Availability{FailoverOnShutdown: true}
+	cases := []struct {
+		name                             string
+		previousReplicas, targetReplicas int32
+		previousOption, targetOption     *redisv1.Availability
+		wantKubernetesChanges            bool
+	}{
+		{"turned on", 1, 1, nil, on, true},
+		{"turned off", 1, 1, on, nil, true},
+		{"turned on without replicas", 0, 0, nil, on, false},
+		{"replicas added with it on", 0, 1, on, on, true},
+		{"replicas removed with it on", 1, 0, on, on, false},
+		{"more replicas with it on", 1, 2, on, on, false},
+	}
+	for _, tc := range cases {
+		previous, target := baseSpec(), baseSpec()
+		previous.ReplicasPerPrimary, target.ReplicasPerPrimary = tc.previousReplicas, tc.targetReplicas
+		previous.Availability, target.Availability = tc.previousOption, tc.targetOption
+
+		if got := DetectChanges(previous, target).HasKubernetesChanges; got != tc.wantKubernetesChanges {
+			t.Errorf("%s: HasKubernetesChanges = %v", tc.name, got)
+		}
+	}
+}
+
 func TestDetectChanges_StatefulSetOverrideStaysAKubernetesChange(t *testing.T) {
 	previous, target := baseSpec(), baseSpec()
 	target.Sequence = 2

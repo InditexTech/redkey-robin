@@ -618,6 +618,10 @@ func buildStatefulSet(clusterName, namespace string, config *redisv1.RedkeyConfi
 		applyRestartGuard(sts)
 	}
 
+	if FailsOverOnShutdown(config.Spec) {
+		applyFailoverOnShutdown(sts)
+	}
+
 	// Add storage for non-ephemeral clusters
 	if !config.Spec.Ephemeral {
 		addStorage(sts, config, owner)

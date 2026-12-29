@@ -229,8 +229,18 @@ func replaceOverriddenProbeHandlers(result *appsv1.StatefulSet, overrideContaine
 			replaceProbeHandler(rc.LivenessProbe, oc.LivenessProbe)
 			replaceProbeHandler(rc.ReadinessProbe, oc.ReadinessProbe)
 			replaceProbeHandler(rc.StartupProbe, oc.StartupProbe)
+			replacePreStopHandler(rc.Lifecycle, oc.Lifecycle)
 		}
 	}
+}
+
+// replacePreStopHandler gives the preStop hook of an override its handler only, as replaceProbeHandler does with a
+// probe: merged with the hook of FailoverOnShutdown it would have two.
+func replacePreStopHandler(merged, override *corev1.Lifecycle) {
+	if merged == nil || override == nil || override.PreStop == nil {
+		return
+	}
+	merged.PreStop = override.PreStop.DeepCopy()
 }
 
 func replaceProbeHandler(merged, override *corev1.Probe) {

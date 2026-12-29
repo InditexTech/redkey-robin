@@ -10,6 +10,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 
 	redisv1 "github.com/inditextech/redkey-operator/api/v1beta1"
+	"github.com/inditextech/redkey-robin/internal/kubernetes"
 )
 
 // ScaleDirection represents the direction of a topology change.
@@ -35,7 +36,8 @@ type ChangeReport struct {
 	HasTopologyChanges bool
 
 	// HasKubernetesChanges is true when fields affecting K8s objects differ
-	// (Labels, Annotations, Resources, Image, Override.StatefulSet, Storage, StorageClassName, Ephemeral, DeletePVC).
+	// (Labels, Annotations, Resources, Image, Override.StatefulSet, Availability.FailoverOnShutdown, Storage,
+	// StorageClassName, Ephemeral, DeletePVC).
 	HasKubernetesChanges bool
 
 	// HasInPlaceChanges is true when fields that are applied to the Service or the PodDisruptionBudget differ
@@ -177,6 +179,13 @@ func detectKubernetesChanges(previous, target redisv1.RedkeyConfigSpec) bool {
 		return true
 	}
 	if !resourcesEqual(previous.Resources, target.Resources) {
+		return true
+	}
+	// Only the changes of the pod template count, and only in a cluster with replicas: a cluster that goes to 0
+	// replicas keeps the hook, which does nothing there, instead of being upgraded to remove it, which would be a Fast
+	// Upgrade that deletes every key of an ephemeral cluster.
+	if target.ReplicasPerPrimary > 0 &&
+		kubernetes.FailsOverOnShutdown(previous) != kubernetes.FailsOverOnShutdown(target) {
 		return true
 	}
 	if !statefulSetOverrideEqual(previous.Override, target.Override) {
