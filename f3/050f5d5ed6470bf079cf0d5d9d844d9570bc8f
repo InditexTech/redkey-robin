@@ -1,0 +1,55 @@
+internal/reconciler/reconciler.go
+  s_00d6d1a4b466b8::t_0485186a457173 396-399,403-405
+internal/reconciler/config_changes_test.go
+  s_00d6d1a4b466b8::t_ab66b034779e44 461-488
+internal/reconciler/upgrade_reconciler.go
+  s_00d6d1a4b466b8::t_f46c8ce59d280c 357-359
+  s_00d6d1a4b466b8::t_4be29ea843d06a 96-98
+internal/reconciler/scale_zero_reconciler.go
+  s_00d6d1a4b466b8::t_857d158d0bf314 45,49-50
+  s_00d6d1a4b466b8::t_672d5cf3e0ba98 51-52
+internal/reconciler/config_forced.go
+  s_00d6d1a4b466b8::t_d6afa718f4665a 199-201
+internal/kubernetes/readiness_test.go
+  s_00d6d1a4b466b8::t_caac76ce1d95cb 1-89
+internal/kubernetes/objects.go
+  s_00d6d1a4b466b8::t_2f0ea4f08e3cec 630-633
+  s_00d6d1a4b466b8::t_b1462d754014e2 69-74,79
+internal/kubernetes/readiness.go
+  s_00d6d1a4b466b8::t_4bb08b0fda30ae 1-201
+test/integration/readiness_test.go
+  s_00d6d1a4b466b8::t_942e3f9281b6e5 1-76,79,81-126
+  s_00d6d1a4b466b8::t_a74d93fe67d330 77-78,80
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_f54d6e15ed54bd 15
+internal/kubernetes/failover_on_shutdown.go
+  s_00d6d1a4b466b8::t_2152abab921467 91
+  s_00d6d1a4b466b8::t_5a1986fe94ef7e 80
+  s_00d6d1a4b466b8::t_956cdb1ba9a7c6 73
+  s_00d6d1a4b466b8::t_49beb0563581b0 50-51
+internal/reconciler/config_changes.go
+  s_00d6d1a4b466b8::t_8e730b8b6e0e75 185-186,188-189
+  s_00d6d1a4b466b8::t_075f62f23da196 198-200,202-205
+AGENTS.md
+  s_00d6d1a4b466b8::t_4dfbd6654ff32b 375
+  s_00d6d1a4b466b8::t_c1a0d00ee28a91 383
+  s_00d6d1a4b466b8::t_17ad83dbb04189 381-382,384
+internal/reconciler/cluster_reconciler.go
+  s_00d6d1a4b466b8::t_d79078d466a37f 275-277
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "f3050f5d5ed6470bf079cf0d5d9d844d9570bc8f",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
