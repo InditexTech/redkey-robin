@@ -182,10 +182,11 @@ func detectKubernetesChanges(previous, target redisv1.RedkeyConfigSpec) bool {
 		return true
 	}
 	// Only the changes of the pod template count, and only in a cluster with replicas: a cluster that goes to 0
-	// replicas keeps the hook, which does nothing there, instead of being upgraded to remove it, which would be a Fast
-	// Upgrade that deletes every key of an ephemeral cluster.
+	// replicas keeps the hook and the probe, which only check that Redis answers there, instead of being upgraded to
+	// remove them, which would be a Fast Upgrade that deletes every key of an ephemeral cluster.
 	if target.ReplicasPerPrimary > 0 &&
-		kubernetes.FailsOverOnShutdown(previous) != kubernetes.FailsOverOnShutdown(target) {
+		(kubernetes.FailsOverOnShutdown(previous) != kubernetes.FailsOverOnShutdown(target) ||
+			kubernetes.ReadinessProbeEnabled(previous) != kubernetes.ReadinessProbeEnabled(target)) {
 		return true
 	}
 	if !statefulSetOverrideEqual(previous.Override, target.Override) {
@@ -194,10 +195,14 @@ func detectKubernetesChanges(previous, target redisv1.RedkeyConfigSpec) bool {
 	return false
 }
 
-// detectInPlaceChanges returns true if any field that is only applied to the Service or the PodDisruptionBudget
-// differs: the Service override and the PDB. Neither is part of the pod template.
+// detectInPlaceChanges returns true if any field that is only applied to the Service, the PodDisruptionBudget or the
+// availability ConfigMap differs: the Service override, the PDB and the mode of the readiness probe. None is part of
+// the pod template.
 func detectInPlaceChanges(previous, target redisv1.RedkeyConfigSpec) bool {
-	return !serviceOverrideEqual(previous.Override, target.Override) || !pdbEqual(previous.Pdb, target.Pdb)
+	modeChanged := kubernetes.ReadinessProbeEnabled(previous) && kubernetes.ReadinessProbeEnabled(target) &&
+		previous.Availability.Readiness != target.Availability.Readiness
+	return modeChanged || !serviceOverrideEqual(previous.Override, target.Override) ||
+		!pdbEqual(previous.Pdb, target.Pdb)
 }
 
 // detectRedisConfigChanges returns true if any Redis configuration field differs

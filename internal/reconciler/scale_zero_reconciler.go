@@ -42,8 +42,12 @@ func (cr *ClusterReconciler) handleScalingToZero(ctx context.Context, config *re
 		return reconcileAfterInterval, fmt.Errorf("scale-to-zero: %w", err)
 	}
 
-	// Delete ConfigMap
+	// Delete ConfigMaps
 	if err := kubernetes.DeleteConfigMap(ctx, cr.client, cr.clusterName, cr.namespace); err != nil {
+		return reconcileAfterInterval, fmt.Errorf("scale-to-zero: %w", err)
+	}
+	if err := kubernetes.DeleteConfigMap(ctx, cr.client, kubernetes.AvailabilityConfigMapName(cr.clusterName),
+		cr.namespace); err != nil {
 		return reconcileAfterInterval, fmt.Errorf("scale-to-zero: %w", err)
 	}
 

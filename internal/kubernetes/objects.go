@@ -66,12 +66,17 @@ func EnsureClusterObjects(
 		return fmt.Errorf("ensuring Service: %w", err)
 	}
 
-	// 3. StatefulSet
+	// 3. The availability ConfigMap, before the pods that mount it
+	if err := ReconcileAvailability(ctx, c, config, owner); err != nil {
+		return fmt.Errorf("ensuring the availability ConfigMap: %w", err)
+	}
+
+	// 4. StatefulSet
 	if err := ensureStatefulSet(ctx, c, clusterName, namespace, config, owner); err != nil {
 		return fmt.Errorf("ensuring StatefulSet: %w", err)
 	}
 
-	// 4. PodDisruptionBudget (optional)
+	// 5. PodDisruptionBudget (optional)
 	if err := ReconcilePDB(ctx, c, config, owner); err != nil {
 		return err
 	}
@@ -620,6 +625,10 @@ func buildStatefulSet(clusterName, namespace string, config *redisv1.RedkeyConfi
 
 	if FailsOverOnShutdown(config.Spec) {
 		applyFailoverOnShutdown(sts)
+	}
+
+	if ReadinessProbeEnabled(config.Spec) {
+		applyReadiness(sts, clusterName)
 	}
 
 	// Add storage for non-ephemeral clusters

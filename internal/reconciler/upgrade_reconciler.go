@@ -93,6 +93,9 @@ func (cr *ClusterReconciler) handleFastUpgradeStart(ctx context.Context, config 
 	if err := kubernetes.ReconcilePDB(ctx, cr.client, config, owner); err != nil {
 		return reconcileAfterInterval, fmt.Errorf("reconciling PDB for fast upgrade: %w", err)
 	}
+	if err := kubernetes.ReconcileAvailability(ctx, cr.client, config, owner); err != nil {
+		return reconcileAfterInterval, fmt.Errorf("reconciling the availability ConfigMap for fast upgrade: %w", err)
+	}
 
 	// Set partition to 0 so deleted pods are recreated with the NEW template.
 	// UpdateStatefulSetTemplate sets partition=replicas to prevent automatic rolling,
@@ -350,6 +353,9 @@ func (cr *ClusterReconciler) handleUpgradeStart(ctx context.Context, config *red
 	// Reconcile the PodDisruptionBudget so PDB-only changes are applied during upgrades.
 	if err := kubernetes.ReconcilePDB(ctx, cr.client, config, owner); err != nil {
 		return reconcileAfterInterval, fmt.Errorf("reconciling PDB for rolling upgrade: %w", err)
+	}
+	if err := kubernetes.ReconcileAvailability(ctx, cr.client, config, owner); err != nil {
+		return reconcileAfterInterval, fmt.Errorf("reconciling the availability ConfigMap for rolling upgrade: %w", err)
 	}
 
 	if err := kubernetes.ScaleStatefulSet(ctx, cr.client, cr.clusterName, cr.namespace, targetTotal); err != nil {
