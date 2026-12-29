@@ -196,6 +196,9 @@ func (cr *ClusterReconciler) abandonUpgrade(ctx context.Context, stuck, previous
 	if err := kubernetes.ReconcileService(ctx, cr.client, previous, owner); err != nil {
 		return fmt.Errorf("restoring the Service: %w", err)
 	}
+	if err := kubernetes.ReconcileAvailability(ctx, cr.client, previous, owner); err != nil {
+		return fmt.Errorf("restoring the availability ConfigMap: %w", err)
+	}
 	if err := kubernetes.ReconcilePDB(ctx, cr.client, previous, owner); err != nil {
 		return fmt.Errorf("restoring the PodDisruptionBudget: %w", err)
 	}

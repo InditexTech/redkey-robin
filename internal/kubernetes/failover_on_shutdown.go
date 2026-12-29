@@ -47,9 +47,8 @@ func FailoverOnShutdownScript(port int, conf string) string {
 }
 command -v redis-cli >/dev/null 2>&1 || { log "redis-cli is not in the image: not handing the shard over"; exit 0; }
 t=""
-command -v timeout >/dev/null 2>&1 && t="timeout %[3]d"
-pass=$(sed -n 's/^requirepass //p' %[2]s 2>/dev/null | tail -n 1)
-[ -z "$pass" ] || export REDISCLI_AUTH="$pass"
+command -v timeout >/dev/null 2>&1 && t="timeout %[2]d"
+%[5]s
 cli() { $t redis-cli "$@" </dev/null 2>/dev/null | tr -d '\r'; }
 set -f
 
@@ -71,14 +70,14 @@ while read -r offset ip rport; do
   reply=$(cli -h "$ip" -p "$rport" CLUSTER FAILOVER)
   [ "$reply" = OK ] || { log "the replica $ip:$rport did not accept: ${reply:-no reply}"; continue; }
   i=0
-  while [ $i -lt %[4]d ]; do
+  while [ $i -lt %[3]d ]; do
     sleep 1
     i=$((i + 1))
     role=$(cli -p %[1]d ROLE | head -n 1)
     [ -n "$role" ] || exit 0
     if [ "$role" = slave ]; then
       log "$ip:$rport took the shard over"
-      sleep %[5]d
+      sleep %[4]d
       exit 0
     fi
     # A replica that is stopping too, as when every pod of the cluster stops at once, is not waited for.
@@ -89,7 +88,7 @@ done <<EOF
 $replicas
 EOF
 exit 0
-`, port, conf, failoverCommandSeconds, failoverWaitSeconds, failoverLingerSeconds)
+`, port, failoverCommandSeconds, failoverWaitSeconds, failoverLingerSeconds, passwordFromConf(conf))
 }
 
 // applyFailoverOnShutdown adds the preStop hook to the Redis container and gives the pod time to run it. An override

@@ -458,6 +458,34 @@ func TestDetectChanges_FailoverOnShutdown(t *testing.T) {
 	}
 }
 
+// redkey-robin#216: turning the readiness probe on or off changes the pod template; changing its mode does not.
+func TestDetectChanges_Readiness(t *testing.T) {
+	aware := &redisv1.Availability{Readiness: redisv1.ReadinessClusterAware}
+	tcp := &redisv1.Availability{Readiness: redisv1.ReadinessTCP}
+	cases := []struct {
+		name                 string
+		previous, target     *redisv1.Availability
+		replicas             int32
+		wantK8s, wantInPlace bool
+	}{
+		{"turned on", nil, aware, 1, true, false},
+		{"turned off", tcp, nil, 1, true, false},
+		{"mode changed", aware, tcp, 1, false, true},
+		{"mode changed without replicas", aware, tcp, 0, false, false},
+	}
+	for _, tc := range cases {
+		previous, target := baseSpec(), baseSpec()
+		previous.ReplicasPerPrimary, target.ReplicasPerPrimary = tc.replicas, tc.replicas
+		previous.Availability, target.Availability = tc.previous, tc.target
+
+		report := DetectChanges(previous, target)
+
+		if report.HasKubernetesChanges != tc.wantK8s || report.HasInPlaceChanges != tc.wantInPlace {
+			t.Errorf("%s: %+v", tc.name, report)
+		}
+	}
+}
+
 func TestDetectChanges_StatefulSetOverrideStaysAKubernetesChange(t *testing.T) {
 	previous, target := baseSpec(), baseSpec()
 	target.Sequence = 2

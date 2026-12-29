@@ -272,6 +272,9 @@ func (cr *ClusterReconciler) applyInPlaceChanges(ctx context.Context, config *re
 	if err := kubernetes.ReconcileService(ctx, cr.client, config, owner); err != nil {
 		return fmt.Errorf("reconciling the Service: %w", err)
 	}
+	if err := kubernetes.ReconcileAvailability(ctx, cr.client, config, owner); err != nil {
+		return fmt.Errorf("reconciling the availability ConfigMap: %w", err)
+	}
 	if err := kubernetes.ReconcilePDB(ctx, cr.client, config, owner); err != nil {
 		return fmt.Errorf("reconciling the PodDisruptionBudget: %w", err)
 	}

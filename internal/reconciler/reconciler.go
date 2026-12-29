@@ -393,9 +393,15 @@ func (r *Reconciler) hasMoreActionableConfigs(ctx context.Context, applied *redi
 // logIgnoredAvailability says which part of spec.availability does not apply to the cluster of a configuration.
 func (r *Reconciler) logIgnoredAvailability(cfg *redisv1.RedkeyConfig) {
 	a := cfg.Spec.Availability
-	if a != nil && a.FailoverOnShutdown && !kubernetes.FailsOverOnShutdown(cfg.Spec) {
+	if a == nil {
+		return
+	}
+	if a.FailoverOnShutdown && !kubernetes.FailsOverOnShutdown(cfg.Spec) {
 		r.logger.Info("spec.availability.failoverOnShutdown is ignored: it needs a cluster with replicas",
 			"name", cfg.Name)
+	}
+	if a.Readiness != "" && !kubernetes.ReadinessProbeEnabled(cfg.Spec) {
+		r.logger.Info("spec.availability.readiness is ignored: it needs a cluster with replicas", "name", cfg.Name)
 	}
 }
 
