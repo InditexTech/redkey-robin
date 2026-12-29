@@ -247,6 +247,7 @@ func (r *Reconciler) reconcile(ctx context.Context) (schedule reconcileSchedule,
 			"name", targetConfig.Name,
 			"sequence", targetConfig.Spec.Sequence,
 		)
+		r.logIgnoredAvailability(targetConfig)
 
 		// Copy previousConfig cluster status to targetConfig so that we have the latest status available when applying Robin configuration.
 		if err := r.copyPreviousClusterStatus(ctx, targetConfig, previousConfig); err != nil {
@@ -387,6 +388,15 @@ func (r *Reconciler) hasMoreActionableConfigs(ctx context.Context, applied *redi
 		}
 	}
 	return false
+}
+
+// logIgnoredAvailability says which part of spec.availability does not apply to the cluster of a configuration.
+func (r *Reconciler) logIgnoredAvailability(cfg *redisv1.RedkeyConfig) {
+	a := cfg.Spec.Availability
+	if a != nil && a.FailoverOnShutdown && !kubernetes.FailsOverOnShutdown(cfg.Spec) {
+		r.logger.Info("spec.availability.failoverOnShutdown is ignored: it needs a cluster with replicas",
+			"name", cfg.Name)
+	}
 }
 
 // startScaleToZero starts a scale-to-zero config reached through the
