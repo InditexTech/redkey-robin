@@ -1,0 +1,28 @@
+AGENTS.md
+  s_00d6d1a4b466b8::t_a8e1890b85dfc6 461
+internal/kubernetes/objects_test.go
+  s_00d6d1a4b466b8::t_f5678580d8c335 762-793
+test/integration/pdb_test.go
+  s_00d6d1a4b466b8::t_7e757b11ee8dcf 1-47
+internal/kubernetes/objects.go
+  s_00d6d1a4b466b8::t_8dfe5be73aaee9 780,785
+  s_00d6d1a4b466b8::t_eb812ab38cde85 808-810,814-815,817,819-821
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_c7f5ec237a866a 92
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "35ffff5a69c9ad615e0e2342388729f45f177803",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
