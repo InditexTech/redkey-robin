@@ -55,12 +55,15 @@ const (
 	// ReplicaSyncProbe is the per-node fan-out that asks which replicas hold a complete copy of their primary, to
 	// choose the ones to move.
 	ReplicaSyncProbe = "replica-sync-probe"
+	// ScaleDownFailoverHold is the per-node fan-out that turns the automatic failover off in the nodes that a
+	// scale-down is about to remove.
+	ScaleDownFailoverHold = "scale-down-failover-hold"
 )
 
 var components = []string{
 	Reconciler, ReconcileCycle, MetricsCollector, MetricsCycle, MetricsServer, MetricsHandler,
 	MembershipForget, MembershipMeet, MembershipViews, SlotProbe, MasterProbe, FixWatchdog, ReplicaFailoverRelease,
-	ReplicaSyncProbe,
+	ReplicaSyncProbe, ScaleDownFailoverHold,
 }
 
 var total = prometheus.NewCounterVec(prometheus.CounterOpts{

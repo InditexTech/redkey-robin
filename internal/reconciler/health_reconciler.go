@@ -930,6 +930,18 @@ func mergeViews(
 		}
 	}
 
+	// What a node says about itself fills in the primary that it follows: the others show it as `slave -` once they
+	// have forgotten that primary, and no replica would be found to take its shard over (redkey-robin#246).
+	for _, view := range views {
+		for _, cn := range view {
+			i, known := index[cn.ID]
+			if known && strings.Contains(cn.Flags, "myself") && strings.Contains(topology[i].Flags, "slave") &&
+				(topology[i].Primary == "" || topology[i].Primary == "-") {
+				topology[i].Primary = cn.Primary
+			}
+		}
+	}
+
 	candidates = slices.Clone(topology[:seeded])
 	for _, cn := range topology[seeded:] {
 		if _, live := expectedIPs[cn.IP]; cn.IP == "" || !live {
@@ -1093,6 +1105,8 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 			}
 			// Ephemeral with no replica: the recreated pod lost its data, so the slot-owning entry is
 			// a true phantom. Fall through to forget it; its slots are re-covered by cluster fix.
+			hr.logger.Warn("Giving up the slots of a dead primary: no replica of it can take them over",
+				"nodeID", cn.ID, "nodeIP", cn.IP, "slots", cn.Slots)
 		}
 		hr.logger.Info("Forgetting stale node from cluster",
 			"nodeID", cn.ID, "nodeIP", cn.IP, "nodeFlags", cn.Flags, "ownsSlots", ownsSlots, "staleGhost", staleGhost)
