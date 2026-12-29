@@ -111,6 +111,29 @@ func TestMergeViewsKeepsTheSeedsOwnAssessment(t *testing.T) {
 	}
 }
 
+// redkey-robin#246: once the other nodes forgot a primary, only its replica says which primary it follows.
+func TestMergeViewsTakesTheForgottenPrimaryFromItsReplica(t *testing.T) {
+	live := map[string]struct{}{"10.0.0.1": {}, "10.0.0.2": {}}
+	seed := []redis.ClusterNode{
+		entry("a", "10.0.0.1:6379@16379", "myself,master", "-", "5461-16383"),
+		entry("replica", "10.0.0.2:6379@16379", "slave", "-", ""),
+	}
+	replica := []redis.ClusterNode{
+		entry("replica", "10.0.0.2:6379@16379", "myself,slave", "gone", ""),
+		entry("gone", "10.9.9.9:6379@16379", "master,fail?", "-", "0-5460"),
+		entry("a", "10.0.0.1:6379@16379", "master", "-", "5461-16383"),
+	}
+
+	topology, candidates := mergeViews(seed, [][]redis.ClusterNode{nil, replica}, live)
+
+	if topology[1].Primary != "gone" {
+		t.Errorf("the replica's primary = %q, want the one that the replica says it follows", topology[1].Primary)
+	}
+	if got := ids(candidates); len(got) != 3 || got[2] != "gone" {
+		t.Errorf("candidates = %v, want the dead primary among them", got)
+	}
+}
+
 // viewOf is the CLUSTER NODES of the node at self, which lists the nodes at others.
 func viewOf(self string, others ...string) []redis.ClusterNode {
 	view := make([]redis.ClusterNode, 0, 1+len(others))

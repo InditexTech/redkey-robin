@@ -88,7 +88,9 @@ func bestViewIndex(views [][]redis.ClusterNode) int {
 func UnservedSlotOwners(ctx context.Context, members []*redis.Node) ([]redis.ClusterNode, error) {
 	views := make([][]redis.ClusterNode, 0, len(members))
 	for _, n := range members {
-		view, err := n.Client().GetClusterNodes(ctx)
+		readCtx, cancel := context.WithTimeout(ctx, membershipPeerOpTimeout)
+		view, err := n.Client().GetClusterNodes(readCtx)
+		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("reading the cluster view of %s: %w", n.Name, err)
 		}

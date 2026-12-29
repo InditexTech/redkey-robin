@@ -1558,6 +1558,13 @@ func (cr *ClusterReconciler) slotsStable(ctx context.Context, seed *redis.Node) 
 // removeNodes removes the given nodes from the cluster. Replicas are removed before
 // primaries to avoid spurious failovers, each removal is propagated to every surviving
 // node via CLUSTER FORGET, and the removed node is shut down cleanly.
+//
+// The roles that the plan was made with may not be true by the time a node is removed: the
+// primary of a replica to be removed may die, and Redis then elects that replica. Forgetting
+// and shutting down a primary with slots takes them out of the cluster, so the automatic
+// failover is turned off in every node to be removed before removing any of them, and each
+// one is checked again right before its removal (redkey-robin#246). It stops at the first node
+// that cannot be removed, and the next cycle plans again from what the cluster is then.
 func (cr *ClusterReconciler) removeNodes(ctx context.Context, keep, remove []*redis.Node) error {
 	ordered := make([]*redis.Node, 0, len(remove))
 	for _, n := range remove {
@@ -1571,19 +1578,17 @@ func (cr *ClusterReconciler) removeNodes(ctx context.Context, keep, remove []*re
 		}
 	}
 
-	for _, n := range ordered {
-		for _, k := range keep {
-			if k.ID == n.ID {
-				continue
-			}
-			// A node that already forgot it is not a failure, and nor is a replica of the node, which refuses to forget
-			// its primary: setReplicas re-points it to a kept primary right after the removal, and the health check
-			// does the same with any that is left. Log the others and continue.
-			err := k.Client().ClusterForget(ctx, n.ID)
-			if err != nil && !redis.IsUnknownNode(err) && !redis.IsForgetMyMaster(err) {
-				cr.logger.Warn("Failed to forget node, continuing", "from", k.Name, "node", n.Name, "error", err)
-			}
+	if err := cr.holdElections(ctx, ordered); err != nil {
+		cr.releaseSyncedNodes(ctx, ordered)
+		return err
+	}
+
+	for i, n := range ordered {
+		if err := cr.checkRemovable(ctx, keep, n); err != nil {
+			cr.releaseSyncedNodes(ctx, ordered[i:])
+			return fmt.Errorf("not removing %s: %w", n.Name, err)
 		}
+		cr.forgetFromKept(ctx, keep, n)
 		if err := n.Client().ShutdownSave(ctx); err != nil {
 			cr.logger.Warn("Failed to shut down node cleanly, continuing", "node", n.Name, "error", err)
 		}
@@ -1599,4 +1604,72 @@ func (cr *ClusterReconciler) removeNodes(ctx context.Context, keep, remove []*re
 		}
 	}
 	return nil
+}
+
+// holdElections turns the automatic failover off in the nodes, so that none of them can take
+// a shard over by itself from then on.
+func (cr *ClusterReconciler) holdElections(ctx context.Context, nodes []*redis.Node) error {
+	held := probeEach(ctx, cr.logger, panics.ScaleDownFailoverHold, nodes,
+		func(ctx context.Context, n *redis.Node) bool {
+			err := n.Client().ConfigSet(ctx, redis.NoFailoverParam, "yes")
+			if err != nil {
+				cr.logger.Debug("Could not turn the automatic failover off", "node", n.Name, "error", err)
+			}
+			return err == nil
+		})
+	var failed []string
+	for i, ok := range held {
+		if !ok {
+			failed = append(failed, nodes[i].Name)
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("cannot turn the automatic failover off in %s", strings.Join(failed, ", "))
+	}
+	return nil
+}
+
+// checkRemovable says why node cannot be removed now: it does not answer or owns slots, or a
+// kept node does not answer or lists a slot owner that is not kept or is failing.
+func (cr *ClusterReconciler) checkRemovable(ctx context.Context, keep []*redis.Node, node *redis.Node) error {
+	readCtx, cancel := context.WithTimeout(ctx, membershipPeerOpTimeout)
+	defer cancel()
+	// The node is asked first: the kept nodes may not have heard yet that it won an election.
+	view, err := node.Client().GetClusterNodes(readCtx)
+	if err != nil {
+		return fmt.Errorf("reading its role: %w", err)
+	}
+	for _, cn := range view {
+		if hasAnyFlag(cn.Flags, "myself") && hasAnyFlag(cn.Flags, "master") && redis.OwnsSlots(cn.Slots) {
+			return errors.New("it is a primary that owns slots now")
+		}
+	}
+	owners, err := UnservedSlotOwners(ctx, keep)
+	if err != nil {
+		return err
+	}
+	if len(owners) > 0 {
+		cr.logUnservedSlotOwners("Scale down: a node that is not kept, or that is failing, owns slots", owners)
+		return errors.New("a slot owner is not kept or is failing")
+	}
+	return nil
+}
+
+// forgetFromKept makes every kept node forget node. They are asked in parallel and each call is
+// bounded, so that one that does not answer does not stretch the removal.
+func (cr *ClusterReconciler) forgetFromKept(ctx context.Context, keep []*redis.Node, node *redis.Node) {
+	probeEach(ctx, cr.logger, panics.MembershipForget, keep, func(ctx context.Context, k *redis.Node) bool {
+		if k.ID == node.ID {
+			return true
+		}
+		// A node that already forgot it is not a failure, and nor is a replica of the node, which refuses to forget
+		// its primary: setReplicas re-points it to a kept primary right after the removal, and the health check
+		// does the same with any that is left. Log the others and continue.
+		err := k.Client().ClusterForget(ctx, node.ID)
+		if err != nil && !redis.IsUnknownNode(err) && !redis.IsForgetMyMaster(err) {
+			cr.logger.Warn("Failed to forget node, continuing", "from", k.Name, "node", node.Name, "error", err)
+			return false
+		}
+		return true
+	})
 }

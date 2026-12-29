@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2/server"
@@ -348,31 +349,80 @@ func TestHasReplicaNodes(t *testing.T) {
 // "does not use fast scaling when transitioning from replicas>0 to replicas=0".
 // A full handler-level unit test is not feasible without mocking Redis connections.
 
-// fakeForgetNode is a node whose Redis answers CLUSTER FORGET with forgetReply (an error, or OK when empty) and
-// SHUTDOWN with OK.
-func fakeForgetNode(t *testing.T, name, id, forgetReply string) *redis.Node {
+// fakeNode is a node whose Redis answers what removeNodes asks: its own CLUSTER NODES entry, CLUSTER FORGET (with
+// forgetReply, an error, or OK when empty), CONFIG, INFO, DBSIZE and SHUTDOWN.
+type fakeNode struct {
+	flags, slots, forgetReply string
+
+	mu                 sync.Mutex
+	noFailover         string
+	forgotten          []string
+	shutdown, unheeded bool
+}
+
+func (f *fakeNode) node(t *testing.T, name, id string) *redis.Node {
 	t.Helper()
 	srv, err := server.NewServer("127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(srv.Close)
-	if err := srv.Register("CLUSTER", func(c *server.Peer, _ string, args []string) {
-		if len(args) > 0 && strings.EqualFold(args[0], "FORGET") && forgetReply != "" {
-			c.WriteError(forgetReply)
+	f.noFailover = "no"
+	register := func(cmd string, handle func(c *server.Peer, args []string)) {
+		if err := srv.Register(cmd, func(c *server.Peer, _ string, args []string) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.unheeded {
+				c.WriteError("ERR the node does not answer")
+				return
+			}
+			handle(c, args)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	register("CLUSTER", func(c *server.Peer, args []string) {
+		switch {
+		case strings.EqualFold(args[0], "NODES"):
+			c.WriteBulk(fmt.Sprintf("%s %s@16379 myself,%s - 0 0 1 connected %s\n",
+				id, srv.Addr(), f.flags, f.slots))
+		case f.forgetReply != "":
+			c.WriteError(f.forgetReply)
+		default:
+			f.forgotten = append(f.forgotten, args[1])
+			c.WriteOK()
+		}
+	})
+	register("CONFIG", func(c *server.Peer, args []string) {
+		if strings.EqualFold(args[0], "SET") {
+			f.noFailover = args[2]
+			c.WriteOK()
 			return
 		}
+		c.WriteStrings([]string{redis.NoFailoverParam, f.noFailover})
+	})
+	register("INFO", func(c *server.Peer, _ []string) {
+		c.WriteBulk("role:" + f.flags + "\r\nmaster_link_status:up\r\n")
+	})
+	register("DBSIZE", func(c *server.Peer, _ []string) { c.WriteInt(0) })
+	register("SHUTDOWN", func(c *server.Peer, _ []string) {
+		f.shutdown = true
 		c.WriteOK()
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := srv.Register("SHUTDOWN", func(c *server.Peer, _ string, _ []string) { c.WriteOK() }); err != nil {
-		t.Fatal(err)
-	}
+	})
 	n := redis.NewNode(name, srv.Addr().String(), "")
-	n.ID = id
+	n.ID, n.Flags = id, f.flags
 	t.Cleanup(func() { _ = n.Close() })
 	return n
+}
+
+func removalReconciler(logs *bytes.Buffer) *ClusterReconciler {
+	cr := NewClusterReconciler(fake.NewClientBuilder().WithScheme(clusterTestScheme).Build(),
+		"test-cluster", "default", config.NewRuntimeConfig())
+	cr.logger = slog.New(slog.NewTextHandler(logs, nil))
+	cr.runtimeConfig.SetFromRobinConfig(&redisv1.RobinConfig{
+		Cluster: &redisv1.RobinConfigCluster{ClusterMeetWaitSeconds: intPtr(0)},
+	})
+	return cr
 }
 
 // redkey-robin#198: the replica of a node that a scale-down removes refuses to forget it, since it is its master, and
@@ -390,19 +440,12 @@ func TestRemoveNodes_DoesNotWarnWhenAReplicaOfTheNodeRefusesToForgetIt(t *testin
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
-			cr := NewClusterReconciler(fake.NewClientBuilder().WithScheme(clusterTestScheme).Build(),
-				"test-cluster", "default", config.NewRuntimeConfig())
-			cr.logger = slog.New(slog.NewTextHandler(&logs, nil))
-			cr.runtimeConfig.SetFromRobinConfig(&redisv1.RobinConfig{
-				Cluster: &redisv1.RobinConfigCluster{ClusterMeetWaitSeconds: intPtr(0)},
-			})
-
+			cr := removalReconciler(&logs)
 			keep := []*redis.Node{
-				fakeForgetNode(t, "c-0", "id-0", ""),
-				fakeForgetNode(t, "c-3", "id-3", tc.reply),
+				(&fakeNode{flags: "master"}).node(t, "c-0", "id-0"),
+				(&fakeNode{flags: "master", forgetReply: tc.reply}).node(t, "c-3", "id-3"),
 			}
-			removed := fakeForgetNode(t, "c-7", "id-7", "")
-			removed.Flags = "master"
+			removed := (&fakeNode{flags: "master"}).node(t, "c-7", "id-7")
 
 			if err := cr.removeNodes(context.Background(), keep, []*redis.Node{removed}); err != nil {
 				t.Fatal(err)
@@ -415,5 +458,66 @@ func TestRemoveNodes_DoesNotWarnWhenAReplicaOfTheNodeRefusesToForgetIt(t *testin
 				t.Errorf("the node was not removed:\n%s", logs.String())
 			}
 		})
+	}
+}
+
+// redkey-robin#246: what the plan saw as a node to remove may not be so any more when it is removed.
+func TestRemoveNodes_StopsAtANodeThatCannotBeRemoved(t *testing.T) {
+	cases := []struct {
+		name              string
+		kept, toBeRemoved *fakeNode
+	}{
+		{
+			"a replica that won an election and owns slots",
+			&fakeNode{flags: "master"},
+			&fakeNode{flags: "master", slots: "0-5460"},
+		},
+		{
+			"a kept node does not answer",
+			&fakeNode{flags: "master", unheeded: true},
+			&fakeNode{flags: "slave"},
+		},
+		{
+			"a kept node that is failing owns slots",
+			&fakeNode{flags: "master,fail", slots: "0-5460"},
+			&fakeNode{flags: "slave"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			cr := removalReconciler(&logs)
+			keep := []*redis.Node{tc.kept.node(t, "c-0", "id-0")}
+			removed := tc.toBeRemoved.node(t, "c-7", "id-7")
+			removed.Flags = "slave"
+
+			if err := cr.removeNodes(context.Background(), keep, []*redis.Node{removed}); err == nil {
+				t.Fatalf("the node was removed:\n%s", logs.String())
+			}
+
+			if tc.toBeRemoved.shutdown || len(tc.kept.forgotten) > 0 {
+				t.Errorf("shutdown = %v, forgotten = %v, want neither", tc.toBeRemoved.shutdown, tc.kept.forgotten)
+			}
+			if tc.toBeRemoved.noFailover != "no" {
+				t.Errorf("the automatic failover of the node was left off")
+			}
+		})
+	}
+}
+
+func TestRemoveNodes_TurnsTheAutomaticFailoverOffBeforeRemovingAnyNode(t *testing.T) {
+	var logs bytes.Buffer
+	cr := removalReconciler(&logs)
+	kept := &fakeNode{flags: "master"}
+	first, second := &fakeNode{flags: "slave"}, &fakeNode{flags: "slave", unheeded: true}
+	remove := []*redis.Node{first.node(t, "c-6", "id-6"), second.node(t, "c-7", "id-7")}
+
+	err := cr.removeNodes(context.Background(), []*redis.Node{kept.node(t, "c-0", "id-0")}, remove)
+
+	if err == nil || !strings.Contains(err.Error(), "c-7") {
+		t.Fatalf("err = %v, want one about c-7", err)
+	}
+	if first.shutdown || len(kept.forgotten) > 0 {
+		t.Errorf("a node was removed while another could still win an election: %s", logs.String())
 	}
 }

@@ -20,6 +20,11 @@ func (cr *ClusterReconciler) FormClusterForTest(
 	return cr.formCluster(ctx, config, nodes)
 }
 
+// RemoveNodesForTest runs removeNodes, for the integration tests that run it against real Redis.
+func (cr *ClusterReconciler) RemoveNodesForTest(ctx context.Context, keep, remove []*redis.Node) error {
+	return cr.removeNodes(ctx, keep, remove)
+}
+
 // ReleaseFailoverForTest runs the sweep that turns the automatic failover back on with the nodes and the report that
 // the health cycle gives it, for the integration tests that run it against real Redis.
 func ReleaseFailoverForTest(ctx context.Context, nodes []health.Node, report *health.Report) {
