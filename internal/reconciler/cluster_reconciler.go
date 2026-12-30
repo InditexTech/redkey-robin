@@ -73,7 +73,7 @@ func NewClusterReconciler(c client.Client, clusterName, namespace string, runtim
 	}
 	healthReconciler := NewHealthReconciler(checker, redisClientFactory, runtimeConfig, logger)
 
-	return &ClusterReconciler{
+	cr := &ClusterReconciler{
 		client:           c,
 		clusterName:      clusterName,
 		namespace:        namespace,
@@ -83,6 +83,8 @@ func NewClusterReconciler(c client.Client, clusterName, namespace string, runtim
 		orphans:          NewOrphanMigrations(orphanMigrationLimit, logger),
 		now:              time.Now,
 	}
+	healthReconciler.placements = cr.podPlacements
+	return cr
 }
 
 // Close releases resources held by the cluster reconciler, closing all cached
@@ -784,9 +786,10 @@ func (cr *ClusterReconciler) setReplicas(ctx context.Context, primaries, replica
 			return fmt.Errorf("refreshing %s info: %w", replica.Name, err)
 		}
 	}
-	replicas = cr.syncedFollowersFirst(ctx, primaries, replicas, int(replicasPerPrimary))
+	nodes := cr.podPlacements(ctx)
+	replicas = cr.syncedFollowersFirst(ctx, primaries, replicas, int(replicasPerPrimary), nodes)
 
-	for _, a := range planReplicaAssignments(primaries, replicas, int(replicasPerPrimary)) {
+	for _, a := range planReplicaAssignments(primaries, replicas, int(replicasPerPrimary), nodes) {
 		if a.replica.IsReplica() && a.replica.PrimaryID == a.primary.ID {
 			cr.logger.Info("Node already replicating correct primary, skipping",
 				"replica", a.replica.Name, "primary", a.primary.Name)
@@ -800,6 +803,19 @@ func (cr *ClusterReconciler) setReplicas(ctx context.Context, primaries, replica
 			"replica", a.replica.Name, "primary", a.primary.Name)
 	}
 	return nil
+}
+
+// podPlacements returns where the Redis pods run. Without it the replicas are placed as if their nodes did not matter.
+func (cr *ClusterReconciler) podPlacements(ctx context.Context) placements {
+	if cr.client == nil {
+		return nil
+	}
+	nodes, err := kubernetes.GetPodPlacements(ctx, cr.client, cr.clusterName, cr.namespace)
+	if err != nil {
+		cr.logger.Warn("Cannot read the nodes of the pods, placing the replicas without them", "error", err)
+		return nil
+	}
+	return nodes
 }
 
 // clusterAlreadyFormed reports whether the given nodes already make up a fully formed cluster that
@@ -948,6 +964,9 @@ const conditionReplicasLinked = "ReplicasLinked"
 // the next reconciliation cycle refreshes the state.
 func (cr *ClusterReconciler) applyHealthStatus(ctx context.Context, config *redisv1.RedkeyConfig, report *health.Report) {
 	applyHealthConditions(config, report)
+	if msg := setPlacementCondition(config, report.ClusterNodes, cr.podPlacements(ctx)); msg != "" {
+		cr.logger.Warn("A node can take a shard or the majority of the primaries with it", "problems", msg)
+	}
 	if report.Healthy {
 		config.Status.Substatus.Status = ""
 	} else {

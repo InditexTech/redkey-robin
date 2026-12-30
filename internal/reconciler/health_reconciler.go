@@ -60,6 +60,17 @@ type HealthReconciler struct {
 
 	// deferrals are the dead primaries that are kept while a replica that may hold their data does not answer.
 	deferrals takeoverDeferrals
+
+	// placements returns where the Redis pods run, so that a replica is pointed at a primary on another node when
+	// it can be. Nil places them without regard to their nodes.
+	placements func(context.Context) placements
+}
+
+func (hr *HealthReconciler) podPlacements(ctx context.Context) placements {
+	if hr.placements == nil {
+		return nil
+	}
+	return hr.placements(ctx)
 }
 
 // NewHealthReconciler creates a new HealthReconciler.
@@ -1711,9 +1722,10 @@ func (hr *HealthReconciler) remediateReplicaSpread(ctx context.Context, report *
 	}
 
 	// A primary with too many replicas gives up the first ones of the list, whose data the new primary replaces: the ones
-	// that hold a complete copy go last (redkey-robin#237).
+	// that hold a complete copy go last (redkey-robin#237), and among equals the ones on its node go first.
+	nodesOf := hr.podPlacements(ctx)
 	if slices.ContainsFunc(replicas, func(r replicaInfo) bool { return replicaCount[r.primaryID] > desiredReplicasPerPrimary }) {
-		replicas = hr.syncedReplicasLast(ctx, replicas, password)
+		replicas = hr.syncedReplicasLast(ctx, nodesOf.sharedNodeFirst(replicas, primaryIDs), password)
 	}
 
 	// Find primaries with too many replicas (collect excess)
@@ -1744,11 +1756,15 @@ func (hr *HealthReconciler) remediateReplicaSpread(ctx context.Context, report *
 			"available", len(available), "needed", len(needsReplicas))
 	}
 
-	// Reassign replicas
+	// Reassign replicas: which ones move is decided above, the nodes only decide where each one goes.
 	reassignCount := min(len(available), len(needsReplicas))
+	slices.Sort(needsReplicas)
+	slotOf := matchApart(reassignCount, len(needsReplicas), reassignCount, func(r, s int) bool {
+		return nodesOf.apart(available[r].addr, primaryIDs[needsReplicas[s]])
+	})
 	for i := range reassignCount {
 		replica := available[i]
-		targetPrimaryID := needsReplicas[i]
+		targetPrimaryID := needsReplicas[slotOf[i]]
 
 		hr.logger.Info("Reassigning replica to primary",
 			"replica", replica.addr, "replicaID", replica.id,
@@ -1897,16 +1913,17 @@ func (hr *HealthReconciler) remediateExcessPrimaries(
 		}
 
 		demoteEmpty := min(excess, len(emptyPrimaries))
+		slices.Sort(needsReplicas)
+		nodesOf := hr.podPlacements(ctx)
+		slotOf := matchApart(len(emptyPrimaries), len(needsReplicas), demoteEmpty, func(r, s int) bool {
+			return nodesOf.apart(emptyPrimaries[r].addr, primaryIDs[needsReplicas[s]])
+		})
 		demoted := 0
-		for i := range demoteEmpty {
-			if i >= len(needsReplicas) {
-				hr.logger.Warn("No more primaries needing replicas, stopping empty-primary demotion",
-					"demoted", demoted, "remaining", demoteEmpty-demoted)
-				break
+		for i, ep := range emptyPrimaries {
+			if slotOf[i] < 0 {
+				continue
 			}
-
-			ep := emptyPrimaries[i]
-			targetPrimaryID := needsReplicas[i]
+			targetPrimaryID := needsReplicas[slotOf[i]]
 
 			hr.logger.Info("Demoting empty primary to replica",
 				"emptyPrimary", ep.addr, "emptyPrimaryID", ep.id,
@@ -1919,6 +1936,10 @@ func (hr *HealthReconciler) remediateExcessPrimaries(
 			}
 			_ = client.Close()
 			demoted++
+		}
+		if demoted < demoteEmpty {
+			hr.logger.Warn("No more primaries needing replicas, stopping empty-primary demotion",
+				"demoted", demoted, "remaining", demoteEmpty-demoted)
 		}
 
 		hr.logger.Info("Excess primary demotion complete", "demoted", demoted)

@@ -47,9 +47,10 @@ func holdsACopy(ctx context.Context, c *redis.Client) bool {
 // reordered, in the places that they had, so that the ones that hold a complete copy come first. planReplicaAssignments
 // keeps the first followers of a primary and points the others at another one, which replaces their data: moving the
 // first of the list could take away the only complete copy of a shard, and keep a replica that was attached a moment ago
-// (redkey-robin#237). The nodes are only asked when some primary has too many. The roles must be refreshed before.
+// (redkey-robin#237). Among followers with the same copy, the ones on another node than the primary come first. The
+// nodes are only asked when some primary has too many. The roles must be refreshed before.
 func (cr *ClusterReconciler) syncedFollowersFirst(
-	ctx context.Context, primaries, replicas []*redis.Node, replicasPerPrimary int,
+	ctx context.Context, primaries, replicas []*redis.Node, replicasPerPrimary int, nodes placements,
 ) []*redis.Node {
 	places := map[string][]int{}
 	for i, r := range replicas {
@@ -67,6 +68,11 @@ func (cr *ClusterReconciler) syncedFollowersFirst(
 		for _, i := range at {
 			followers = append(followers, replicas[i])
 		}
+		otherNode := make([]bool, len(followers))
+		for i, f := range followers {
+			otherNode[i] = nodes.apart(f.Addr, p.Addr)
+		}
+		followers = partition(followers, otherNode)
 		synced := probeEach(ctx, cr.logger, panics.ReplicaSyncProbe, followers, func(ctx context.Context, n *redis.Node) bool {
 			return holdsACopy(ctx, n.Client())
 		})
