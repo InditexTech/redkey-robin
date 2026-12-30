@@ -135,6 +135,26 @@ func (hr *HealthReconciler) keepDeadOwner(cn redis.ClusterNode, outcome takeover
 	return keep
 }
 
+// keepStaleNode reports whether a stale entry must not be taken over or forgotten: a failing node at the address of a
+// live pod (keepFailingNode), or a slot owner whose pod is not among the serving ones and that still answers with its
+// ID. Such a pod may be terminating while its preStop hook hands the shard over, and taking the shard over as well
+// leaves the replica that the hook chose with a split role (redkey-robin#256). Once it stops answering, its entry is
+// handled as any other stale one.
+func (hr *HealthReconciler) keepStaleNode(
+	ctx context.Context, cn redis.ClusterNode, failing bool, topology []redis.ClusterNode,
+	expectedIPs map[string]struct{}, password string, ephemeral bool,
+) bool {
+	if failing {
+		return hr.keepFailingNode(ctx, cn, topology, expectedIPs, password, ephemeral)
+	}
+	if cn.IP == "" || !redis.OwnsSlots(cn.Slots) || !hr.answersAsEntry(ctx, cn, password) {
+		return false
+	}
+	hr.logger.Info("Not taking over a primary whose pod is not serving while it still answers",
+		"nodeID", cn.ID, "nodeIP", cn.IP, "slots", cn.Slots)
+	return true
+}
+
 // askEntry reports whether the node at the address of a cluster entry answers with the ID of the entry, and the error
 // of asking it.
 func (hr *HealthReconciler) askEntry(ctx context.Context, cn redis.ClusterNode, password string) (bool, error) {
