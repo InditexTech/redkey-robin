@@ -22,6 +22,8 @@ const (
 	// failoverLingerSeconds keeps Redis up after the handover, so that its clients are redirected with MOVED before
 	// their connections are closed.
 	failoverLingerSeconds = 2
+	// failoverMigrationWaitSeconds is how long the hook waits for the slot migrations out of the node to end.
+	failoverMigrationWaitSeconds = 5
 	// failoverGracePeriodSeconds leaves time for the hook and then for the shutdown of Redis, which saves the data of
 	// a persistent node.
 	failoverGracePeriodSeconds = 60
@@ -40,6 +42,11 @@ func FailsOverOnShutdown(spec redisv1.RedkeyConfigSpec) bool {
 // waits for the replica to catch up, so it loses nothing, and it works with cluster-replica-no-failover on. In any
 // other case, or when something fails, the hook ends and the pod stops as it would without it: it always exits 0 and
 // every step is bounded.
+//
+// Before the failover it waits for the slot migrations out of the node to end: Redis crashes when a manual failover
+// arrives after the last data of a migration and before the news that the other node took the slots
+// (redkey-robin#258). Cancelling the migration does not avoid it. One that lasts longer than the wait is left to
+// Redis, which cancels it.
 func FailoverOnShutdownScript(port int, conf string) string {
 	return fmt.Sprintf(`log() {
   { echo "failover-on-shutdown: $*" >/proc/1/fd/1; } 2>/dev/null
@@ -53,13 +60,29 @@ cli() { $t redis-cli "$@" </dev/null 2>/dev/null | tr -d '\r'; }
 set -f
 
 # CLUSTER NODES: id address flags primary ping pong epoch link-state slot...
-set -- $(cli -p %[1]d CLUSTER NODES | grep myself)
-[ $# -gt 8 ] || exit 0
-case ",$3," in *,master,*) ;; *) exit 0 ;; esac
-shift 8
-slots=""
-for s; do case "$s" in \[*) ;; *) slots=1 ;; esac; done
-[ -n "$slots" ] || exit 0
+owns_slots() {
+  set -- $(cli -p %[1]d CLUSTER NODES | grep myself)
+  [ $# -gt 8 ] || return 1
+  case ",$3," in *,master,*) ;; *) return 1 ;; esac
+  shift 8
+  for s; do case "$s" in \[*) ;; *) return 0 ;; esac; done
+  return 1
+}
+# CLUSTER MIGRATION STATUS: one line for each field and each value, "operation", "migrate", "state" and the state.
+migrating() {
+  cli -p %[1]d CLUSTER MIGRATION STATUS ALL | sed -n '/^operation$/{n;/^migrate$/{n;n;p;};}' |
+    grep -qvE '^(completed|failed|canceled)$'
+}
+owns_slots || exit 0
+if migrating; then
+  log "waiting for the slot migrations of this node to end"
+  i=0
+  while migrating && [ $i -lt %[6]d ]; do
+    sleep 0.2
+    i=$((i + 1))
+  done
+  owns_slots || exit 0
+fi
 
 replicas=$(cli -p %[1]d INFO replication |
   sed -n 's/^slave[0-9]*:ip=\([^,]*\),port=\([0-9]*\),state=online,offset=\([0-9]*\).*/\3 \1 \2/p' | sort -rn)
@@ -88,7 +111,8 @@ done <<EOF
 $replicas
 EOF
 exit 0
-`, port, failoverCommandSeconds, failoverWaitSeconds, failoverLingerSeconds, passwordFromConf(conf))
+`, port, failoverCommandSeconds, failoverWaitSeconds, failoverLingerSeconds, passwordFromConf(conf),
+		failoverMigrationWaitSeconds*5)
 }
 
 // applyFailoverOnShutdown adds the preStop hook to the Redis container and gives the pod time to run it. An override

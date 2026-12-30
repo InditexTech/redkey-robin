@@ -64,7 +64,8 @@ var _ = Describe("The preStop hook of a primary (real Redis)", Label("redis"), f
 		GinkgoHelper()
 		requireRedisBinaries()
 		var c *redisServer
-		a, b, c = startUpgradeServer("a", true), startUpgradeServer("b", true), startUpgradeServer("c", true)
+		a, c = startUpgradeServer("a", true), startUpgradeServer("c", true)
+		b = startUpgradeServer("b", true, "enable-debug-command yes")
 		replica = startUpgradeServer("replica", true, extra...)
 		formRedisCluster(ctx, a, b, c)
 		meetRedis(ctx, a, replica)
@@ -151,5 +152,54 @@ var _ = Describe("The preStop hook of a primary (real Redis)", Label("redis"), f
 		// A replica that hangs is still listed online for a while: the command to it is bounded.
 		Expect(took).To(BeNumerically("<", 15*time.Second))
 		Expect(isReplica(ctx, b)).To(BeFalse())
+	})
+
+	// migrateFrom starts the migration of the first slots of b to a.
+	migrateFrom := func(ctx context.Context, a, b *redisServer) {
+		GinkgoHelper()
+		self, ok := knows(viewOf(ctx, b), b.id(ctx))
+		Expect(ok).To(BeTrue())
+		first := redis.OwnedSlotRanges(self.Slots)[0].Start
+		client := goredis.NewClient(&goredis.Options{Addr: a.addr()})
+		DeferCleanup(client.Close)
+		Expect(client.Do(ctx, "CLUSTER", "MIGRATION", "IMPORT", first, first+999).Err()).To(Succeed())
+	}
+
+	It("waits until the node knows that the slots it migrated are gone", func(ctx SpecContext) {
+		a, b, replica := shard(ctx)
+
+		// b has sent everything and does not hear yet that a took the slots, which is when a failover crashes it.
+		dropPackets(ctx, b, 1)
+		migrateFrom(ctx, a, b)
+		eventuallyRedis(func(g Gomega) { g.Expect(a.log()).To(ContainSubstring("completed for slots")) })
+		go func() {
+			defer GinkgoRecover()
+			time.Sleep(time.Second)
+			dropPackets(ctx, b, -1)
+		}()
+		out, _ := runHook(ctx, b)
+
+		Expect(out).To(ContainSubstring("took the shard over"), b.log())
+		Expect(b.log()).NotTo(ContainSubstring("Cancelled due to manual failover"))
+		Expect(isReplica(ctx, replica)).To(BeFalse())
+		Expect(isReplica(ctx, b)).To(BeTrue())
+		expectRedisKeysReadable(ctx, a, keys)
+	})
+
+	It("hands the shard over all the same when a migration takes long", func(ctx SpecContext) {
+		a, b, replica := shard(ctx)
+		client := goredis.NewClient(&goredis.Options{Addr: b.addr()})
+		DeferCleanup(client.Close)
+		Expect(client.ConfigSet(ctx, "rdb-key-save-delay", "1000000").Err()).To(Succeed())
+		migrateFrom(ctx, a, b)
+		eventuallyRedis(func(g Gomega) { g.Expect(b.log()).To(ContainSubstring("Migrate task")) })
+
+		out, took := runHook(ctx, b)
+
+		Expect(out).To(ContainSubstring("took the shard over"), b.log())
+		Expect(b.log()).To(ContainSubstring("Cancelled due to manual failover"))
+		Expect(took).To(BeNumerically("<", 15*time.Second))
+		Expect(isReplica(ctx, replica)).To(BeFalse())
+		expectRedisKeysReadable(ctx, a, keys)
 	})
 })
