@@ -1031,6 +1031,10 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 	// crashed) is a new node that has never heard of its previous ID, while the others keep it, with
 	// no address and with its slots. Read the entries to forget from every node.
 	topology, entries := mergeViews(clusterNodes, append([][]redis.ClusterNode{nil}, views[1:]...), expectedIPs)
+	if hr.resetSplitRoles(ctx, nodes, views, password) {
+		// The reset nodes know no other node now; the next cycle meets them again.
+		return true, hr.waitForGossip(ctx)
+	}
 	liveAt := liveNodeAddresses(views)
 	ordinalOfIP := make(map[string]int, len(nodes))
 	for _, n := range nodes {
@@ -1094,7 +1098,7 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 		if expected && !staleGhost {
 			continue
 		}
-		if staleGhost && hr.keepFailingNode(ctx, cn, topology, expectedIPs, password, ephemeral) {
+		if hr.keepStaleNode(ctx, cn, staleGhost, topology, expectedIPs, password, ephemeral) {
 			continue
 		}
 		ownsSlots := redis.OwnsSlots(cn.Slots)
@@ -1164,18 +1168,25 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 
 	changed := forgot || met
 	if changed {
-		// Wait for gossip convergence before the caller re-evaluates the topology.
-		meetWait := hr.runtimeConfig.ClusterMeetWait()
-		hr.logger.Info("Membership changed, waiting for gossip convergence", "duration", meetWait)
-		select {
-		case <-ctx.Done():
-			return changed, ctx.Err()
-		case <-time.After(meetWait):
+		if err := hr.waitForGossip(ctx); err != nil {
+			return changed, err
 		}
 	}
 
 	hr.logger.Info("Membership healing complete", "forgot", forgot, "forgotSlotOwner", forgotSlotOwner, "met", met)
 	return changed, nil
+}
+
+// waitForGossip waits for the cluster to converge after a membership change, before the caller re-evaluates it.
+func (hr *HealthReconciler) waitForGossip(ctx context.Context) error {
+	meetWait := hr.runtimeConfig.ClusterMeetWait()
+	hr.logger.Info("Membership changed, waiting for gossip convergence", "duration", meetWait)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(meetWait):
+		return nil
+	}
 }
 
 // recoverSlotCoverage covers again the slots of the stale slot owners that were forgotten: onto empty primaries
