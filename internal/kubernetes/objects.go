@@ -282,6 +282,32 @@ func GetServingPodAddresses(ctx context.Context, c client.Client, clusterName, n
 	return podAddresses(ctx, c, clusterName, namespace, true)
 }
 
+// PodPlacement is a pod of the cluster and the Kubernetes node that runs it.
+type PodPlacement struct {
+	Pod  string
+	Node string
+}
+
+// GetPodPlacements returns, by pod IP, the pods of the cluster that are scheduled and have an address.
+func GetPodPlacements(ctx context.Context, c client.Client, clusterName, namespace string) (map[string]PodPlacement, error) {
+	podList := &corev1.PodList{}
+	if err := c.List(ctx, podList,
+		client.InNamespace(namespace),
+		client.MatchingLabels(clusterLabels(clusterName)),
+	); err != nil {
+		return nil, fmt.Errorf("listing cluster pods: %w", err)
+	}
+
+	out := make(map[string]PodPlacement, len(podList.Items))
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		if pod.Status.PodIP != "" && pod.Spec.NodeName != "" && pod.DeletionTimestamp == nil {
+			out[pod.Status.PodIP] = PodPlacement{Pod: pod.Name, Node: pod.Spec.NodeName}
+		}
+	}
+	return out, nil
+}
+
 func podAddresses(
 	ctx context.Context, c client.Client, clusterName, namespace string, skipTerminating bool,
 ) (map[string]string, error) {

@@ -88,7 +88,7 @@ func TestPlanReplicaAssignments(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := assignmentNames(planReplicaAssignments(tc.primaries, tc.replicas, tc.r))
+			got := assignmentNames(planReplicaAssignments(tc.primaries, tc.replicas, tc.r, nil))
 			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
 				t.Fatalf("assignments = %v, want %v", got, tc.want)
 			}
@@ -101,7 +101,7 @@ func TestPlanReplicaAssignmentsNeverMovesAReplicaThatHasRoom(t *testing.T) {
 	primaries := []*redis.Node{primaryNode("p0"), primaryNode("p1"), primaryNode("p2")}
 	replicas := []*redis.Node{replicaNode("r5", "p2"), replicaNode("n1", ""), replicaNode("r3", "p0"),
 		replicaNode("n2", ""), replicaNode("r4", "p1"), replicaNode("n3", "")}
-	got := assignmentNames(planReplicaAssignments(primaries, replicas, 2))
+	got := assignmentNames(planReplicaAssignments(primaries, replicas, 2, nil))
 	for replica, want := range map[string]string{"r3": "p0", "r4": "p1", "r5": "p2"} {
 		if got[replica] != want {
 			t.Fatalf("%s moved to %s, want it to stay on %s", replica, got[replica], want)
@@ -110,10 +110,10 @@ func TestPlanReplicaAssignmentsNeverMovesAReplicaThatHasRoom(t *testing.T) {
 }
 
 func TestPlanReplicaAssignmentsWithoutPrimaries(t *testing.T) {
-	if got := planReplicaAssignments(nil, []*redis.Node{replicaNode("r", "")}, 1); got != nil {
+	if got := planReplicaAssignments(nil, []*redis.Node{replicaNode("r", "")}, 1, nil); got != nil {
 		t.Fatalf("expected no assignments, got %v", got)
 	}
-	if got := planReplicaAssignments([]*redis.Node{primaryNode("p")}, []*redis.Node{replicaNode("r", "")}, 0); got != nil {
+	if got := planReplicaAssignments([]*redis.Node{primaryNode("p")}, []*redis.Node{replicaNode("r", "")}, 0, nil); got != nil {
 		t.Fatalf("expected no assignments without replicas per primary, got %v", got)
 	}
 }
