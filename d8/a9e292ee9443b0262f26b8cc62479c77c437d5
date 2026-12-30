@@ -1,0 +1,16 @@
+go.mod
+  h_daebd220e3f9d7 69
+go.sum
+  h_daebd220e3f9d7 165-166
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "d8a9e292ee9443b0262f26b8cc62479c77c437d5",
+  "prompts": {},
+  "humans": {
+    "h_daebd220e3f9d7": {
+      "author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
