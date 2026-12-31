@@ -811,6 +811,7 @@ func (hr *HealthReconciler) PromoteReplicasOfDeadPrimaries(
 		return false, fmt.Errorf("getting cluster nodes from any of the %d nodes, the first from %s: %w",
 			len(nodes), nodes[0].Addr, viewErrs[0])
 	}
+	live := answering(nodes, views)
 	views = moveToFront(views, first)
 	topology, entries := mergeViews(views[0], append([][]redis.ClusterNode{nil}, views[1:]...), expectedIPs)
 	liveAt := liveNodeAddresses(views)
@@ -826,7 +827,7 @@ func (hr *HealthReconciler) PromoteReplicasOfDeadPrimaries(
 		if _, expected := expectedIPs[cn.IP]; expected && hr.answersAsEntry(ctx, cn, password) {
 			continue
 		}
-		if hr.promoteReplicaOfDeadMaster(ctx, topology, expectedIPs, password, cn.ID) == takeoverPromoted {
+		if hr.takeShardOver(ctx, live, cn, topology, expectedIPs, password) == takeoverPromoted {
 			promoted = true
 		}
 	}
@@ -929,7 +930,9 @@ func mergeViews(
 			}
 			if i, known := index[cn.ID]; known {
 				if topology[i].Slots == "" && cn.Slots != "" {
-					topology[i].Slots = cn.Slots
+					// The epoch goes with the slots: for a node that the seed lists as a replica it is the one of its
+					// primary, and the view that gives it slots can be older than that.
+					topology[i].Slots, topology[i].Epoch = cn.Slots, cn.Epoch
 				}
 				if (topology[i].Primary == "" || topology[i].Primary == "-") && cn.Primary != "" && cn.Primary != "-" {
 					topology[i].Primary = cn.Primary
@@ -1108,9 +1111,9 @@ func (hr *HealthReconciler) HealMembership(ctx context.Context, nodes []health.N
 			// dead node is no longer anyone's master, lets the FORGET below succeed instead of being
 			// rejected with "Can't forget my master". This is the failover Robin performs when Redis'
 			// own auto-failover is stuck (e.g. the replica exceeded cluster-replica-validity-factor).
-			outcome := hr.promoteReplicaOfDeadMaster(ctx, topology, expectedIPs, password, cn.ID)
-			if outcome == takeoverPromoted {
-				hr.logger.Info("Promoted a replica of a slot-owning stale node; deferring forget to next cycle",
+			outcome := hr.takeShardOver(ctx, answering(nodes, views), cn, topology, expectedIPs, password)
+			if outcome == takeoverPromoted || outcome == takeoverAlready {
+				hr.logger.Info("The shard of a slot-owning stale node has a new primary; deferring forget to next cycle",
 					"nodeID", cn.ID, "nodeIP", cn.IP)
 				forgot = true // topology changed — requeue and re-evaluate from the promoted state
 				continue
