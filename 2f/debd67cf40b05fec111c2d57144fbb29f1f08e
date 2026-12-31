@@ -1,0 +1,29 @@
+AGENTS.md
+  s_00d6d1a4b466b8::t_e2706d3957200c 369-372
+CHANGELOG.md
+  s_00d6d1a4b466b8::t_2ff59c7711aa37 25
+internal/reconciler/health_reconciler.go
+  s_00d6d1a4b466b8::t_5c17ea3cd03cc5 814,830,933-935,1114-1116
+internal/reconciler/takeover_deferral.go
+  s_00d6d1a4b466b8::t_c93d9bd3905dc2 15,29-30,182-245
+internal/reconciler/takeover_race_test.go
+  s_00d6d1a4b466b8::t_92d727ba6dae66 1-60
+test/integration/takeover_race_test.go
+  s_00d6d1a4b466b8::t_79ac6ad09736c9 1-119
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "2fdebd67cf40b05fec111c2d57144fbb29f1f08e",
+  "prompts": {},
+  "sessions": {
+    "s_00d6d1a4b466b8": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "b8d45dd9-e1e2-4b1f-9def-70fb5376eeba",
+        "model": "unknown"
+      },
+      "human_author": "Alberto Martínez Pérez <albertompe@ext.inditex.com>"
+    }
+  }
+}
