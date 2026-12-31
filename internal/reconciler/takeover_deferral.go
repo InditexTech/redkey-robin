@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/inditextech/redkey-robin/internal/health"
 	"github.com/inditextech/redkey-robin/internal/redis"
 )
 
@@ -25,6 +26,8 @@ const (
 	takeoverPromoted
 	// takeoverUnverified: a replica that may hold the copy did not say, or did not accept the takeover.
 	takeoverUnverified
+	// takeoverAlready: another node owns the slots of the primary now, so there is nothing to do about them.
+	takeoverAlready
 )
 
 // takeoverDeferral is how long an ephemeral cluster keeps a dead primary that owns slots while a replica of it may hold
@@ -175,4 +178,68 @@ func (hr *HealthReconciler) replicaStateOf(
 	client := hr.clientFactory(clientAddress(cn), password)
 	defer func() { _ = client.Close() }()
 	return client.ReplicaState(opCtx)
+}
+
+// takeShardOver promotes a replica of a dead slot owner (promoteReplicaOfDeadMaster), unless another node has taken its
+// slots since the views were read. Redis elects a replica on its own meanwhile, and asking the dead node whether it
+// still answers takes seconds: the elected replica is no replica any more, so it was discarded as one without a copy and
+// the shard given up for lost, and another replica of the shard could be promoted over the new primary
+// (redkey-robin#260). It is asked again when no replica was promoted, because that takes time too. nodes are the ones
+// that answered.
+func (hr *HealthReconciler) takeShardOver(
+	ctx context.Context, nodes []health.Node, cn redis.ClusterNode, topology []redis.ClusterNode,
+	expectedIPs map[string]struct{}, password string,
+) takeoverOutcome {
+	if hr.takenOver(ctx, nodes, cn, password) {
+		return takeoverAlready
+	}
+	outcome := hr.promoteReplicaOfDeadMaster(ctx, topology, expectedIPs, password, cn.ID)
+	if outcome != takeoverPromoted && hr.takenOver(ctx, nodes, cn, password) {
+		return takeoverAlready
+	}
+	return outcome
+}
+
+// takenOver reports whether every slot of a dead owner belongs to other nodes now: each node is asked for the slots
+// that it owns itself, and it counts with a higher config epoch than the dead one, which is what makes the others
+// accept it as the owner.
+func (hr *HealthReconciler) takenOver(ctx context.Context, nodes []health.Node, dead redis.ClusterNode, password string) bool {
+	views, _ := hr.readNodeViews(ctx, nodes, password)
+	owned := map[int]struct{}{}
+	owners := make([]string, 0, len(views))
+	for _, view := range views {
+		for _, cn := range view {
+			if !strings.Contains(cn.Flags, "myself") || !strings.Contains(cn.Flags, "master") ||
+				cn.ID == dead.ID || cn.Epoch <= dead.Epoch {
+				continue
+			}
+			owners = append(owners, cn.ID)
+			for _, r := range redis.OwnedSlotRanges(cn.Slots) {
+				for s := r.Start; s <= r.End; s++ {
+					owned[s] = struct{}{}
+				}
+			}
+		}
+	}
+	for _, r := range redis.OwnedSlotRanges(dead.Slots) {
+		for s := r.Start; s <= r.End; s++ {
+			if _, ok := owned[s]; !ok {
+				return false
+			}
+		}
+	}
+	hr.logger.Info("The slots of a dead primary have been taken over already",
+		"nodeID", dead.ID, "nodeIP", dead.IP, "slots", dead.Slots, "newerPrimaries", owners)
+	return true
+}
+
+// answering returns the nodes whose view was read.
+func answering(nodes []health.Node, views [][]redis.ClusterNode) []health.Node {
+	out := make([]health.Node, 0, len(nodes))
+	for i, n := range nodes {
+		if views[i] != nil {
+			out = append(out, n)
+		}
+	}
+	return out
 }
