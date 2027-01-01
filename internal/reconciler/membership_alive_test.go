@@ -116,6 +116,8 @@ func (s *stubNode) serve(conn net.Conn) {
 				continue
 			}
 			writeBulk(conn, s.info)
+		case "CLUSTER REPLICATE":
+			_, _ = io.WriteString(conn, "+OK\r\n")
 		case "CLUSTER FAILOVER":
 			reply := s.failoverReply
 			if reply == "" {

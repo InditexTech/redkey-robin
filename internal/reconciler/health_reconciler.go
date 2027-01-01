@@ -5,6 +5,7 @@
 package reconciler
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1679,6 +1680,14 @@ type replicaInfo struct {
 	primaryID string
 }
 
+// listedAddr returns the address at which a node of the view serves its clients.
+func listedAddr(cn redis.ClusterNode) string {
+	if addr, _, ok := strings.Cut(cn.Addr, "@"); ok && strings.HasPrefix(addr, cn.IP+":") {
+		return addr
+	}
+	return fmt.Sprintf("%s:%d", cn.IP, redis.DefaultPort)
+}
+
 // remediateReplicaSpread fixes the replica-to-primary mapping. It returns true when it
 // reshaped the cluster topology (promoted or demoted nodes), signalling the caller to
 // defer the remaining health checks to the next cycle so they run against fresh state.
@@ -1695,11 +1704,11 @@ func (hr *HealthReconciler) remediateReplicaSpread(ctx context.Context, report *
 			continue
 		}
 		if strings.Contains(cn.Flags, "master") {
-			primaryIDs[cn.ID] = cn.IP + ":6379"
+			primaryIDs[cn.ID] = listedAddr(cn)
 		} else if strings.Contains(cn.Flags, "slave") {
 			replicas = append(replicas, replicaInfo{
 				id:        cn.ID,
-				addr:      cn.IP + ":6379",
+				addr:      listedAddr(cn),
 				primaryID: cn.Primary,
 			})
 		}
@@ -1851,7 +1860,8 @@ func (hr *HealthReconciler) RemediateReplicaTopology(ctx context.Context, nodes 
 // surplus primary still holding slots.
 //
 // It prefers demoting EMPTY primaries (no data to move) to replicas of primaries that lack
-// them. When there are no empty primaries to demote but a surplus still holds slots, it
+// them: the slot owners first, and then the empty primaries that stay because there are fewer
+// slot owners than primaries desired (redkey-robin#263). When there are no empty primaries to demote but a surplus still holds slots, it
 // drains the surplus primaries' slots with a weight-0 rebalance so they become empty and
 // can be demoted on a subsequent cycle. This mirrors the old robin's convertNodesToReplica
 // (drain-then-convert) and guarantees the replica-topology gate can always converge instead
@@ -1877,13 +1887,17 @@ func (hr *HealthReconciler) remediateExcessPrimaries(
 		id    string
 		addr  string
 		slots int
+		live  bool
 	}
 	var emptyPrimaries, nonEmptyPrimaries []primaryNode
 	for _, cn := range report.ClusterNodes {
 		if cn.IP == "" || !strings.Contains(cn.Flags, "master") {
 			continue
 		}
-		pn := primaryNode{id: cn.ID, addr: cn.IP + ":6379"}
+		pn := primaryNode{
+			id: cn.ID, addr: listedAddr(cn),
+			live: cn.State == "connected" && !hasAnyFlag(cn.Flags, "fail", "fail?", "noaddr", "handshake"),
+		}
 		// A node with an in-flight migration marker ('[') is treated as non-empty so we
 		// never demote a node mid-migration.
 		if strings.Contains(cn.Slots, "[") {
@@ -1903,57 +1917,68 @@ func (hr *HealthReconciler) remediateExcessPrimaries(
 
 	// Prefer demoting empty primaries: they carry no data, so demotion is instant.
 	if len(emptyPrimaries) > 0 {
-		emptyIDs := make(map[string]struct{}, len(emptyPrimaries))
-		for _, ep := range emptyPrimaries {
-			emptyIDs[ep.id] = struct{}{}
-		}
-
-		// Count replicas of each non-empty primary to find those below the desired count.
 		replicaCount := make(map[string]int)
 		for _, r := range replicas {
-			if _, isTarget := primaryIDs[r.primaryID]; isTarget {
-				replicaCount[r.primaryID]++
-			}
+			replicaCount[r.primaryID]++
 		}
-		var needsReplicas []string
-		for id := range primaryIDs {
-			if _, isEmpty := emptyIDs[id]; isEmpty {
-				continue
+		missingReplicas := func(primaries []primaryNode) []string {
+			var ids []string
+			for _, p := range primaries {
+				for range desiredReplicasPerPrimary - replicaCount[p.id] {
+					ids = append(ids, p.id)
+				}
 			}
-			deficit := desiredReplicasPerPrimary - replicaCount[id]
-			for range deficit {
-				needsReplicas = append(needsReplicas, id)
-			}
+			slices.Sort(ids)
+			return ids
 		}
-
-		demoteEmpty := min(excess, len(emptyPrimaries))
-		slices.Sort(needsReplicas)
 		nodesOf := hr.podPlacements(ctx)
-		slotOf := matchApart(len(emptyPrimaries), len(needsReplicas), demoteEmpty, func(r, s int) bool {
-			return nodesOf.apart(emptyPrimaries[r].addr, primaryIDs[needsReplicas[s]])
-		})
 		demoted := 0
-		for i, ep := range emptyPrimaries {
-			if slotOf[i] < 0 {
-				continue
-			}
-			targetPrimaryID := needsReplicas[slotOf[i]]
+		// demote makes at most limit of the candidates replicas of the primaries in targets, and returns the others.
+		demote := func(candidates []primaryNode, targets []string, limit int) ([]primaryNode, error) {
+			slotOf := matchApart(len(candidates), len(targets), limit, func(r, s int) bool {
+				return nodesOf.apart(candidates[r].addr, primaryIDs[targets[s]])
+			})
+			var left []primaryNode
+			for i, ep := range candidates {
+				if slotOf[i] < 0 {
+					left = append(left, ep)
+					continue
+				}
+				targetPrimaryID := targets[slotOf[i]]
+				hr.logger.Info("Demoting empty primary to replica",
+					"emptyPrimary", ep.addr, "emptyPrimaryID", ep.id,
+					"targetPrimary", targetPrimaryID)
 
-			hr.logger.Info("Demoting empty primary to replica",
-				"emptyPrimary", ep.addr, "emptyPrimaryID", ep.id,
-				"targetPrimary", targetPrimaryID)
-
-			client := hr.clientFactory(ep.addr, password)
-			if err := client.ClusterReplicateGuarded(ctx, targetPrimaryID); err != nil {
+				client := hr.clientFactory(ep.addr, password)
+				err := client.ClusterReplicateGuarded(ctx, targetPrimaryID)
 				_ = client.Close()
-				return false, fmt.Errorf("demoting %s to replica of %s: %w", ep.addr, targetPrimaryID, err)
+				if err != nil {
+					return nil, fmt.Errorf("demoting %s to replica of %s: %w", ep.addr, targetPrimaryID, err)
+				}
+				demoted++
 			}
-			_ = client.Close()
-			demoted++
+			return left, nil
 		}
-		if demoted < demoteEmpty {
-			hr.logger.Warn("No more primaries needing replicas, stopping empty-primary demotion",
-				"demoted", demoted, "remaining", demoteEmpty-demoted)
+
+		// A node that does not answer can neither be demoted nor take a replica. The ones with replicas go last, so
+		// that they are the ones that stay.
+		candidates := slices.DeleteFunc(slices.Clone(emptyPrimaries), func(p primaryNode) bool { return !p.live })
+		slices.SortStableFunc(candidates, func(a, b primaryNode) int {
+			return cmp.Compare(replicaCount[a.id], replicaCount[b.id])
+		})
+		candidates, err := demote(candidates, missingReplicas(nonEmptyPrimaries), excess)
+		if err != nil {
+			return false, err
+		}
+		stay := max(desiredPrimaries-len(nonEmptyPrimaries), 0)
+		if surplus := min(excess-demoted, len(candidates)-stay); surplus > 0 {
+			if _, err := demote(candidates[:surplus], missingReplicas(candidates[surplus:]), surplus); err != nil {
+				return false, err
+			}
+		}
+		if remaining := min(excess, len(emptyPrimaries)) - demoted; remaining > 0 {
+			hr.logger.Warn("Some empty primaries could not be demoted: they do not answer, or no primary needs a replica",
+				"demoted", demoted, "remaining", remaining)
 		}
 
 		hr.logger.Info("Excess primary demotion complete", "demoted", demoted)
