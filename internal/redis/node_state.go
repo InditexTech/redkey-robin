@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net"
 	"strings"
-	"time"
 
 	goredis "github.com/redis/go-redis/v9"
 )
@@ -151,11 +150,9 @@ func (c *Client) ResetToPristineAndShutdown(ctx context.Context) (incomplete, er
 
 	// A connection that go-redis does not retry: SHUTDOWN closes it, and a retry would send the pipeline again to a
 	// node that is gone, or to the one that the kubelet restarted.
-	conn := goredis.NewClient(&goredis.Options{
-		Addr: c.addr, Password: c.password, PoolSize: 1, MaxIdleConns: 1, MaxRetries: -1,
-		DialTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 5 * time.Second,
-		ContextTimeoutEnabled: true,
-	})
+	opts := clientOptions(c.addr, c.password)
+	opts.MaxRetries = -1
+	conn := goredis.NewClient(opts)
 	defer func() { _ = conn.Close() }()
 	if err := conn.Ping(ctx).Err(); err != nil {
 		_ = c.ConfigSet(ctx, "cluster-replica-no-failover", "no")
