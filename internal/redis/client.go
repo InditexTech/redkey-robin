@@ -6,11 +6,13 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -38,20 +40,55 @@ type Client struct {
 // whose event loop is blocked (which accepts the connection and never answers), and every reconcile cycle waited for
 // it several times (redkey-robin#146).
 func NewClient(addr, password string) *Client {
+	opts := clientOptions(addr, password)
+	return &Client{
+		client:   goredis.NewClient(opts),
+		addr:     addr,
+		password: password,
+	}
+}
+
+// clientOptions are the options of every connection to a Redis node. An address that does not answer costs one
+// DialTimeout: go-redis dials five times by default, so a command to a pod that is gone took 25 s, in which Robin
+// repaired nothing (redkey-robin#265).
+func clientOptions(addr, password string) *goredis.Options {
 	opts := &goredis.Options{
 		Addr:                  addr,
 		Password:              password,
 		PoolSize:              1,
 		MaxIdleConns:          1,
 		DialTimeout:           5 * time.Second,
+		DialerRetries:         1,
 		ReadTimeout:           10 * time.Second,
 		WriteTimeout:          5 * time.Second,
 		ContextTimeoutEnabled: true,
 	}
-	return &Client{
-		client:   goredis.NewClient(opts),
-		addr:     addr,
-		password: password,
+	opts.Dialer = redialRefused(goredis.NewDialer(opts))
+	return opts
+}
+
+const (
+	refusedDials     = 5
+	refusedDialPause = 100 * time.Millisecond
+)
+
+type dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// redialRefused dials again, for less than half a second, when the node refuses the connection: it answers at once, and
+// a Redis that is starting listens shortly after. Any other failure is final.
+func redialRefused(dial dialFunc) dialFunc {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		for attempt := 1; ; attempt++ {
+			conn, err := dial(ctx, network, addr)
+			if err == nil || attempt == refusedDials || !errors.Is(err, syscall.ECONNREFUSED) {
+				return conn, err
+			}
+			select {
+			case <-ctx.Done():
+				return nil, err
+			case <-time.After(refusedDialPause):
+			}
+		}
 	}
 }
 
