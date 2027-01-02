@@ -120,6 +120,10 @@ func (cr *ClusterReconciler) handleScalingUp(
 		return reconcileAfterInterval, err
 	}
 
+	if cr.waitForFormerPrimary(ctx, topo.existingPrimaries) {
+		return reconcileAfterWaitInterval, nil
+	}
+
 	plan, schedule, ok := cr.planScaleUpRoles(ctx, config, topo)
 	if !ok {
 		return schedule, nil
@@ -794,6 +798,10 @@ func (cr *ClusterReconciler) handleScalingDown(
 	} else if changed {
 		// Re-evaluate from a clean topology on the next pass.
 		return reconcileImmediately, nil
+	}
+
+	if cr.waitForFormerPrimary(ctx, nodes) {
+		return reconcileAfterWaitInterval, nil
 	}
 
 	if len(nodes) <= targetTotal {
