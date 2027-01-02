@@ -32,3 +32,10 @@ func ReleaseFailoverForTest(ctx context.Context, nodes []health.Node, report *he
 		runtimeconfig.NewRuntimeConfig(), nil)
 	hr.releaseFailover(ctx, nodes, "", report)
 }
+
+// FormerPrimaryForTest returns the primary that claims slots that others have taken over, for the integration tests that
+// run it against real Redis.
+func FormerPrimaryForTest(nodes []*redis.Node) *redis.Node {
+	former, _ := formerPrimary(nodes)
+	return former
+}

@@ -27,6 +27,9 @@ type Node struct {
 	PrimaryID string
 	// Slots is the slot assignment string (e.g. "0-5460").
 	Slots string
+	// ConfigEpoch is the config epoch of the node in its own view: of two nodes that claim the same slots, Redis gives
+	// them to the one with the higher epoch.
+	ConfigEpoch int
 
 	client *Client
 }
@@ -76,6 +79,7 @@ func (n *Node) RefreshInfo(ctx context.Context) error {
 			n.Flags = cn.Flags
 			n.PrimaryID = cn.Primary
 			n.Slots = cn.Slots
+			n.ConfigEpoch = cn.Epoch
 			if cn.IP != "" {
 				n.IP = cn.IP
 			}
